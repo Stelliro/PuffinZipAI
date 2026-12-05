@@ -97,9 +97,16 @@ produced with one of the built-in recipes:
 |---:|---|
 | 1 | tiny |
 | 2 | fast |
-| 3 | text |
-| 4 | binary |
-| 5 | universal |
+| 3 | text-l |
+| 4 | binary-l |
+| 5 | text-s |
+| 6 | binary-s |
+
+The recipes themselves are in [`puffinzip/presets.py`](../puffinzip/presets.py).
+The names `text` and `binary` that the command line accepts are not presets
+but *families*: the encoder replaces them by the `-s` member for frames of up
+to 1 MiB and by the `-l` member for larger ones. A decoder never sees a
+family, only one of the six ids.
 
 **3, model with embedded recipe.** As method 2, but the recipe is stored in
 the frame in the compact binary form of section 6 (at most 4096 bytes).

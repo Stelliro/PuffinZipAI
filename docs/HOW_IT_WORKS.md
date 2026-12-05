@@ -272,12 +272,19 @@ two bytes, the current word, the position in the line together with the byte
 above), one match model, two mixers and one refinement stage.
 
     python -m puffinzip show            # list the built-in recipes
-    python -m puffinzip show text       # print one of them
+    python -m puffinzip show text-s     # print one of them
 
-The built-in recipes are called *presets*: `text`, `binary`, `universal`,
-plus the small `fast` and `tiny`. By default the compressor tries the
-suitable ones on the file (or on a sample of it, if the file is large) and
-keeps whichever produces the fewest bytes.
+The built-in recipes are called *presets*. There are two families: `text`
+(word-aware contexts for language, source code and markup) and `binary`
+(positional and two-dimensional contexts for executables, tables and
+images). Each family has a member for inputs up to 1 MiB (`text-s`,
+`binary-s`) and one for larger inputs (`text-l`, `binary-l`); section 6
+explains why size matters. Two small hand-written presets, `fast` and
+`tiny`, trade compression for speed and memory and are only used on request.
+
+By default the compressor tries the suitable presets on the file (or on a
+sample of it, if the file is large) and keeps whichever produces the fewest
+bytes.
 
 A custom recipe is stored inside the compressed file (about 100 bytes), so a
 file compressed with any recipe can always be decompressed without extra
