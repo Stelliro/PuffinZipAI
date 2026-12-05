@@ -219,6 +219,60 @@ def test_file_api(tmp_path):
         puffinzip.decompress_file(str(empty), str(tmp_path / "x"))
 
 
+def test_file_headers_are_read_without_loading_the_file(tmp_path):
+    data = mixed(60000, 21) + noise(30000, 22) + text(40000, 23)
+    src = tmp_path / "in.bin"
+    src.write_bytes(data)
+    packed = tmp_path / "in.pz"
+    puffinzip.compress_file(str(src), str(packed), block_size=8192)
+    frames = puffinzip.info_file(str(packed))
+    assert frames == puffinzip.info(packed.read_bytes()) and len(frames) == 16
+    assert sum(f["frame_size"] for f in frames) == os.path.getsize(packed)
+    with open(str(packed), "rb") as fh:
+        view = codec._FileView(fh)
+        blob = packed.read_bytes()
+        assert len(view) == len(blob) and view[5:5] == b"" and view[len(blob) - 3:] == blob[-3:]
+        for pos in (0, 1, 4095, 4096, 4097, 20000, 3, len(blob) - 1):
+            assert view[pos] == blob[pos] and view[pos:pos + 5000] == blob[pos:pos + 5000]
+        with pytest.raises(IndexError):
+            view[len(blob)]
+
+
+def test_a_file_that_shrinks_while_it_is_read_is_an_error_not_a_crash(tmp_path, monkeypatch):
+    data = text(40000, 24)
+    src = tmp_path / "in.txt"
+    src.write_bytes(data)
+    packed = tmp_path / "in.pz"
+    puffinzip.compress_file(str(src), str(packed), block_size=8192)
+    size = os.path.getsize(packed)
+    decode = codec._decode_frame
+
+    def cut_then_decode(buf, frame, memory_limit):
+        if os.path.getsize(packed) == size:
+            os.truncate(str(packed), size // 2)             # as if a drive failed in the middle of the work
+        return decode(buf, frame, memory_limit)
+
+    monkeypatch.setattr(codec, "_decode_frame", cut_then_decode)
+    with pytest.raises(puffinzip.CorruptDataError, match="ended early"):
+        puffinzip.decompress_file(str(packed), str(tmp_path / "back.txt"))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_the_input_may_be_a_pipe(tmp_path):
+    import threading
+    data = text(9000, 25)
+    blob = puffinzip.compress(data)
+    pipe = tmp_path / "pipe"
+    os.mkfifo(str(pipe))
+    writer = threading.Thread(target=lambda: pipe.write_bytes(blob))
+    writer.start()
+    try:
+        assert puffinzip.decompress_file(str(pipe), str(tmp_path / "back.txt")) == (len(blob), len(data))
+    finally:
+        writer.join()
+    assert (tmp_path / "back.txt").read_bytes() == data
+
+
 def test_priming_in_two_steps_equals_one_pass():
     """The cached 'primed' model state must be exactly the state a single pass would reach."""
     from puffinzip import kernel, primer, recipe

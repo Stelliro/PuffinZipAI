@@ -944,47 +944,90 @@ def compress_file(src: str, dst: str, preset: Union[str, int, None] = "auto", *,
     return total, written
 
 
+class _FileView:
+    """Read access to an open file, with the two operations the frame code uses:
+    ``view[i]`` (the value of one byte) and ``view[a:b]`` (those bytes).
+
+    A memory map would be less code, but a mapped file that shrinks or becomes
+    unreadable while it is in use (a removable or network drive) ends the whole
+    program.  Here the same situation is an ordinary error.
+    """
+
+    WINDOW = 4096                            # frame headers are read in pieces of this size
+
+    def __init__(self, fh) -> None:
+        self._fh = fh
+        self._lock = threading.Lock()        # the frames may be decoded by several threads
+        self._size = fh.seek(0, os.SEEK_END)
+        self._cache: Tuple[int, bytes] = (0, b"")
+
+    def __len__(self) -> int:
+        return self._size
+
+    def _read(self, pos: int, n: int) -> bytes:
+        with self._lock:
+            self._fh.seek(pos)
+            data = self._fh.read(n)
+        if len(data) != n:
+            raise CorruptDataError("the compressed file ended early (did it change while it was being read?)")
+        return data
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self._size)
+            if step != 1:
+                raise ValueError("only plain slices are supported")
+            return self._read(start, max(0, stop - start))
+        start, window = self._cache
+        offset = key - start
+        if not (0 <= offset < len(window)):
+            if not (0 <= key < self._size):
+                raise IndexError("position outside the file")
+            window = self._read(key, min(self.WINDOW, self._size - key))
+            self._cache = (key, window)
+            offset = 0
+        return window[offset]
+
+
+def _open_view(fh):
+    """What the frame code reads from: the file itself, or all of its content if it cannot seek (a pipe)."""
+    if fh.seekable():
+        return _FileView(fh)
+    return memoryview(fh.read())
+
+
+def info_file(src: str) -> List[Dict[str, Any]]:
+    """Like :func:`info` for a file; reads only the frame headers, so it is quick for any size."""
+    with open(src, "rb") as fin:
+        return [f.as_dict() for f in _walk(_open_view(fin), None)]
+
+
 def decompress_file(src: str, dst: str, *, max_size: Optional[int] = None,
                     memory_limit: Optional[int] = _recipe.DEFAULT_MEMORY_LIMIT, threads: int = 1,
                     progress: Optional[Callable[[int, int], None]] = None) -> Tuple[int, int]:
     """Decompress file ``src`` into ``dst``.  Returns (compressed, original) sizes."""
-    import mmap
-
     _refuse_same_file(src, dst)
-    csize = os.path.getsize(src)
-    if csize == 0:
-        raise CorruptDataError("empty input is not a PuffinZip stream")
     workers = max(1, threads if _jit.HAVE_NUMBA else 1)
     out_total = 0
     with open(src, "rb") as fin:
-        mm = mmap.mmap(fin.fileno(), 0, access=mmap.ACCESS_READ)
-        mv = memoryview(mm)
-        try:
-            frames = _walk(mv, max_size)
-            total = sum(f.n for f in frames)
-            with open(dst, "wb") as fout, ThreadPoolExecutor(max_workers=workers) as pool:
-                pending = []
+        buf = _open_view(fin)
+        csize = len(buf)
+        frames = _walk(buf, max_size)
+        total = sum(f.n for f in frames)
+        with open(dst, "wb") as fout, ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = []
 
-                def drain(limit: int) -> None:
-                    nonlocal out_total
-                    while len(pending) > limit:
-                        part = pending.pop(0).result()
-                        fout.write(part)
-                        out_total += len(part)
-                        if progress:
-                            progress(out_total, total)
+            def drain(limit: int) -> None:
+                nonlocal out_total
+                while len(pending) > limit:
+                    part = pending.pop(0).result()
+                    fout.write(part)
+                    out_total += len(part)
+                    if progress:
+                        progress(out_total, total)
 
-                for f in frames:
-                    pending.append(pool.submit(_decode_frame, mv, f, memory_limit))
-                    drain(workers - 1 if workers > 1 else 0)
-                drain(0)
-        finally:
-            # After an error the traceback may still hold views of the mapping.  The
-            # mapping is then closed by the garbage collector; failing here would
-            # hide the real error.
-            try:
-                mv.release()
-                mm.close()
-            except BufferError:
-                pass
+            for f in frames:
+                pending.append(pool.submit(_decode_frame, buf, f, memory_limit))
+                drain(workers - 1 if workers > 1 else 0)
+            drain(0)
     return csize, out_total

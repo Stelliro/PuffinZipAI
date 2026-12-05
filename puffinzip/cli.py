@@ -294,19 +294,18 @@ def cmd_decompress(a: argparse.Namespace) -> int:
 
 def cmd_info(a: argparse.Namespace) -> int:
     for src in a.files:
-        with open(src, "rb") as fh:
-            data = fh.read()
         try:
-            frames = codec.info(data)
+            frames = codec.info_file(src)
         except codec.PuffinZipError as exc:
             sys.stderr.write(f"puffinzip: {src}: {exc}\n")
             return 1
+        size = sum(f["frame_size"] for f in frames)
         if a.json:
             print(json.dumps({"file": src, "frames": frames}, indent=1))
             continue
         total = sum(f["original_size"] for f in frames)
-        print(f"{src}: {len(frames)} frame(s), {_human(len(data))} compressed, {_human(total)} original"
-              + (f" ({100.0 * len(data) / total:.2f}%)" if total else ""))
+        print(f"{src}: {len(frames)} frame(s), {_human(size)} compressed, {_human(total)} original"
+              + (f" ({100.0 * size / total:.2f}%)" if total else ""))
         for i, f in enumerate(frames):
             extra = []
             if f["filter"] != "none":
