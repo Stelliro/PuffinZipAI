@@ -29,7 +29,13 @@ _SIGNS = _sign_tables()
 
 
 def looks_like_text(arr: np.ndarray) -> bool:
-    """Cheap guess: is this mostly printable text (ASCII or UTF-8)?"""
+    """Cheap guess: is this mostly plain text (prose, source code, markup, tables of numbers)?
+
+    "Text" here means mostly printable ASCII, which also covers UTF-8 in Latin
+    scripts.  Text that is mostly non-ASCII (Chinese, Russian, ...) is not
+    recognised; the encoder then simply tries the general models as well as
+    the text model, so the only cost is a little time.
+    """
     sample = arr[:65536]
     if sample.size == 0:
         return True

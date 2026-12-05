@@ -87,9 +87,16 @@ class _Progress:
             sys.stderr.flush()
 
 
-def _check_output(path: str, force: bool) -> None:
-    if os.path.exists(path) and not force:
-        raise SystemExit(f"puffinzip: {path} already exists (use --force to overwrite)")
+def _check_output(src: str, path: str, force: bool) -> None:
+    if os.path.exists(path):
+        try:
+            same = os.path.samefile(src, path)
+        except OSError:
+            same = False
+        if same:
+            raise SystemExit(f"puffinzip: {src}: the output would overwrite the input")
+        if not force:
+            raise SystemExit(f"puffinzip: {path} already exists (use --force to overwrite)")
 
 
 def _load_recipe(path: Optional[str]):
@@ -129,7 +136,7 @@ def cmd_compress(a: argparse.Namespace) -> int:
             sys.stderr.write(f"puffinzip: {src}: no such file\n")
             status = 1
             continue
-        _check_output(dst, a.force)
+        _check_output(src, dst, a.force)
         prog = _Progress("compressing " + os.path.basename(src), a.quiet)
         t0 = time.time()
         try:
@@ -168,7 +175,7 @@ def cmd_decompress(a: argparse.Namespace) -> int:
             sys.stderr.write(f"puffinzip: {src}: no such file\n")
             status = 1
             continue
-        _check_output(dst, a.force)
+        _check_output(src, dst, a.force)
         prog = _Progress("decompressing " + os.path.basename(src), a.quiet)
         t0 = time.time()
         try:

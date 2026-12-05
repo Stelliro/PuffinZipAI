@@ -780,6 +780,16 @@ def warmup() -> None:
 # files
 # ---------------------------------------------------------------------------
 
+def _refuse_same_file(src: str, dst: str) -> None:
+    """Opening the output truncates it, so writing a file onto itself would destroy the input."""
+    try:
+        same = os.path.exists(dst) and os.path.samefile(src, dst)
+    except OSError:
+        same = False
+    if same:
+        raise ValueError("input and output are the same file: %s" % src)
+
+
 def compress_file(src: str, dst: str, preset: Union[str, int, None] = "auto", *,
                   recipe: Optional[Dict[str, Any]] = None, effort: int = 1,
                   checksum: Union[str, int] = "auto", filter: str = "auto",
@@ -790,13 +800,15 @@ def compress_file(src: str, dst: str, preset: Union[str, int, None] = "auto", *,
     if not (4096 <= block_size <= MAX_FRAME_SIZE):
         raise ValueError("block_size must be between 4096 and %d" % MAX_FRAME_SIZE)
     opts = _Options(preset, recipe, effort, checksum, memory, filter, records, primer)
+    _refuse_same_file(src, dst)
     total = os.path.getsize(src)
     done = 0
     written = 0
     workers = max(1, threads if _jit.HAVE_NUMBA else 1)
     with open(src, "rb") as fin, open(dst, "wb") as fout:
         if total <= block_size:
-            frame = _encode_frame(fin.read(), opts, True)
+            # one frame: exactly the bytes compress() would return for this content
+            frame = _encode_frame(fin.read(), opts, False)
             fout.write(frame)
             if progress:
                 progress(total, total)
@@ -831,33 +843,41 @@ def decompress_file(src: str, dst: str, *, max_size: Optional[int] = None,
     """Decompress file ``src`` into ``dst``.  Returns (compressed, original) sizes."""
     import mmap
 
+    _refuse_same_file(src, dst)
     csize = os.path.getsize(src)
     if csize == 0:
         raise CorruptDataError("empty input is not a PuffinZip stream")
     workers = max(1, threads if _jit.HAVE_NUMBA else 1)
     out_total = 0
     with open(src, "rb") as fin:
-        with mmap.mmap(fin.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            mv = memoryview(mm)
+        mm = mmap.mmap(fin.fileno(), 0, access=mmap.ACCESS_READ)
+        mv = memoryview(mm)
+        try:
+            frames = _walk(mv, max_size)
+            total = sum(f.n for f in frames)
+            with open(dst, "wb") as fout, ThreadPoolExecutor(max_workers=workers) as pool:
+                pending = []
+
+                def drain(limit: int) -> None:
+                    nonlocal out_total
+                    while len(pending) > limit:
+                        part = pending.pop(0).result()
+                        fout.write(part)
+                        out_total += len(part)
+                        if progress:
+                            progress(out_total, total)
+
+                for f in frames:
+                    pending.append(pool.submit(_decode_frame, mv, f, memory_limit))
+                    drain(workers - 1 if workers > 1 else 0)
+                drain(0)
+        finally:
+            # After an error the traceback may still hold views of the mapping.  The
+            # mapping is then closed by the garbage collector; failing here would
+            # hide the real error.
             try:
-                frames = _walk(mv, max_size)
-                total = sum(f.n for f in frames)
-                with open(dst, "wb") as fout, ThreadPoolExecutor(max_workers=workers) as pool:
-                    pending = []
-
-                    def drain(limit: int) -> None:
-                        nonlocal out_total
-                        while len(pending) > limit:
-                            part = pending.pop(0).result()
-                            fout.write(part)
-                            out_total += len(part)
-                            if progress:
-                                progress(out_total, total)
-
-                    for f in frames:
-                        pending.append(pool.submit(_decode_frame, mv, f, memory_limit))
-                        drain(workers - 1 if workers > 1 else 0)
-                    drain(0)
-            finally:
                 mv.release()
+                mm.close()
+            except BufferError:
+                pass
     return csize, out_total

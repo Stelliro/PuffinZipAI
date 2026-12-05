@@ -1,0 +1,203 @@
+"""The container format: strict parsing, damage detection, hostile input."""
+from __future__ import annotations
+
+import random
+
+import pytest
+
+import puffinzip
+from puffinzip import codec, presets, recipe
+from puffinzip.codec import CorruptDataError, MemoryLimitError, PuffinZipError
+
+from pz_samples import noise, records, text
+
+DATA = text(2500, 31)
+
+
+def _blob(**kw):
+    kw.setdefault("checksum", 4)
+    return puffinzip.compress(DATA, **kw)
+
+
+def _decode_or_error(blob, **kw):
+    """Decode; damaged input must either fail cleanly or (rarely) still give the right answer."""
+    try:
+        return puffinzip.decompress(blob, max_size=1 << 20, memory_limit=256 << 20, **kw)
+    except PuffinZipError:
+        return None
+
+
+def test_empty_and_garbage_input():
+    for bad in (b"", b"\x00", b"hello world", b"\xd7", b"\xd7\x00", noise(100, 1)):
+        with pytest.raises(CorruptDataError):
+            puffinzip.decompress(bad)
+        with pytest.raises(CorruptDataError):
+            puffinzip.info(bad)
+
+
+@pytest.mark.parametrize("opts", [{}, {"preset": "tiny", "primer": False}, {"preset": "binary", "records": 5},
+                                  {"block_size": 4096}])
+def test_every_truncation_is_detected(opts):
+    blob = _blob(**opts)
+    for cut in list(range(0, 40)) + list(range(40, len(blob), 37)):
+        out = _decode_or_error(blob[:cut])
+        assert out is None, f"truncation at {cut} of {len(blob)} went unnoticed"
+
+
+def test_bit_flips_are_detected():
+    blob = bytearray(_blob(preset="fast", primer=False))
+    rng = random.Random(5)
+    positions = list(range(0, 12 * 8)) + [rng.randrange(len(blob) * 8) for _ in range(400)]
+    for bit in positions:
+        blob[bit >> 3] ^= 1 << (bit & 7)
+        out = _decode_or_error(bytes(blob))
+        assert out is None or out == DATA
+        blob[bit >> 3] ^= 1 << (bit & 7)
+    assert puffinzip.decompress(bytes(blob)) == DATA
+
+
+def test_trailing_garbage_is_rejected():
+    for opts in ({}, {"block_size": 4096}):
+        blob = _blob(**opts)
+        for extra in (b"\x00", b"\xd7", b"garbage!", blob[:5]):
+            assert _decode_or_error(blob + extra) is None
+
+
+def test_concatenating_streams():
+    """A frame that does not store its payload length runs to the end of the stream.
+
+    Single-frame output omits the length (it saves bytes on small files), so gluing
+    something behind it is an error - never silently wrong data.  Frames of multi-block
+    output all store their length, so such streams can be joined.
+    """
+    a = puffinzip.compress(DATA, block_size=4096)
+    b = puffinzip.compress(DATA[::-1], block_size=4096)
+    assert len(puffinzip.info(a)) == 1 and puffinzip.info(a)[0]["payload_size"] > 0
+    assert _decode_or_error(a + b) is None
+    assert _decode_or_error(a + a) is None
+    multi = puffinzip.compress(DATA * 4, block_size=4096)
+    assert len(puffinzip.info(multi)) == 3
+    assert puffinzip.decompress(multi + multi) == DATA * 8
+    assert puffinzip.decompress(multi + a) == DATA * 5
+    assert _decode_or_error(a + multi) is None
+
+
+def test_header_field_validation():
+    good = _blob(preset="text", primer=False)
+    assert good[0] == codec.MAGIC
+
+    def expect_bad(b):
+        with pytest.raises(PuffinZipError):
+            puffinzip.decompress(bytes(b), max_size=1 << 20)
+
+    b = bytearray(good); b[0] ^= 0xFF; expect_bad(b)                 # magic
+    b = bytearray(good); b[1] |= 0x40; expect_bad(b)                 # format version
+    b = bytearray(good); b[1] |= 0x80; expect_bad(b)
+    n_len = len(codec._varint(len(DATA)))
+    pos_preset = 2 + n_len
+    b = bytearray(good); b[pos_preset] = 0; expect_bad(b)            # preset id 0 does not exist
+    b = bytearray(good); b[pos_preset] = 200; expect_bad(b)
+    # options byte: zero, reserved bits, unknown filter / primer
+    for options in (0x00, 0x40, 0x80, 0x02, 0x03, 0x08, 0x0C):
+        b = bytearray(good)
+        b[1] |= 0x10
+        b[pos_preset:pos_preset] = bytes([options])
+        expect_bad(b)
+    # shrink out of range, record length out of range
+    for tail in (bytes([0x10, 0]), bytes([0x10, 16]), bytes([0x20, 0]), bytes([0x20, 1]),
+                 bytes([0x20]) + codec._varint(65536), bytes([0x20, 0x80, 0x00])):
+        b = bytearray(good)
+        b[1] |= 0x10
+        b[pos_preset:pos_preset] = tail
+        expect_bad(b)
+    # non-canonical length varint
+    b = bytearray(good)
+    b[2:2 + n_len] = codec._varint(len(DATA))[:-1] + bytes([good[2 + n_len - 1] | 0x80, 0x00])
+    expect_bad(b)
+
+
+def test_stored_and_fill_frames_are_validated():
+    stored = puffinzip.compress(noise(300, 2), checksum=4)
+    assert puffinzip.info(stored)[0]["method"] == "stored"
+    assert _decode_or_error(stored[:-1]) is None
+    assert _decode_or_error(stored + b"x") is None
+    b = bytearray(stored); b[1] |= 0x10; assert _decode_or_error(bytes(b)) is None       # options on a stored frame
+    fill = puffinzip.compress(b"q" * 5000, checksum=4)
+    assert puffinzip.info(fill)[0]["method"] == "fill"
+    assert _decode_or_error(fill[:-1]) is None and _decode_or_error(fill + b"q") is None
+    b = bytearray(fill); b[-1] ^= 1; assert _decode_or_error(bytes(b)) is None            # checksum catches it
+
+
+def test_size_bombs_are_refused():
+    # a model frame that claims far more output than its payload could ever describe
+    hdr = bytes([codec.MAGIC, codec.M_PRESET]) + codec._varint(1 << 30) + bytes([presets.PRESET_IDS["tiny"]])
+    with pytest.raises(CorruptDataError):
+        puffinzip.decompress(hdr + b"\x00" * 10)
+    with pytest.raises(CorruptDataError):
+        puffinzip.decompress(bytes([codec.MAGIC, codec.M_FILL]) + codec._varint((1 << 30) + 1) + b"x")
+    # a legitimate highly compressible stream still honours max_size
+    big = puffinzip.compress(b"ab" * 50000)
+    with pytest.raises(MemoryLimitError):
+        puffinzip.decompress(big, max_size=1000)
+    assert len(puffinzip.decompress(big, max_size=100000)) == 100000
+    fill = puffinzip.compress(b"\x00" * (1 << 20), block_size=1 << 18)
+    with pytest.raises(MemoryLimitError):
+        puffinzip.decompress(fill, max_size=(1 << 20) - 1)
+
+
+def test_memory_limit_is_enforced():
+    blob = puffinzip.compress(text(200000, 3), "universal", primer=False)
+    with pytest.raises(MemoryLimitError):
+        puffinzip.decompress(blob, memory_limit=1 << 20)
+    assert len(puffinzip.decompress(blob, memory_limit=None)) == 200000
+    # an embedded recipe asking for absurd tables is stopped by the same limit
+    rec = {"models": [{"ctx": [["byte", 1], ["byte", 2]], "bits": 24}] * 30,
+           "apms": [{"ctx": [["byte", 1]], "size": 1 << 22, "hashed": True, "weight": 4}], "mix_weight": 12}
+    huge = puffinzip.compress(text(4000, 4), recipe=rec, memory=8 << 30)
+    assert puffinzip.info(huge)[0]["method"] == "model+recipe"
+    with pytest.raises(MemoryLimitError):
+        puffinzip.decompress(huge, memory_limit=64 << 20)
+
+
+def test_info_reports_frames():
+    blob = puffinzip.compress(records(30000, 16, 7), "binary", records=16, block_size=8192, primer=True)
+    frames = puffinzip.info(blob)
+    assert len(frames) == 4 and sum(f["original_size"] for f in frames) == 30000
+    assert frames[0]["offset"] == 0 and frames[-1]["offset"] + frames[-1]["frame_size"] == len(blob)
+    assert all(f["record_length"] == 16 and f["primer"] for f in frames if f["method"] == "model")
+
+
+def test_embedded_recipe_bytes_are_validated():
+    rng = random.Random(8)
+    good = recipe.to_bytes(presets.get("fast"))
+    for _ in range(300):
+        raw = bytearray(good)
+        for _k in range(rng.randint(1, 4)):
+            raw[rng.randrange(len(raw))] = rng.randrange(256)
+        hdr = bytes([codec.MAGIC, codec.M_RECIPE]) + codec._varint(50) + codec._varint(len(raw)) + bytes(raw)
+        try:
+            puffinzip.decompress(hdr + noise(40, rng.random()), max_size=4096, memory_limit=64 << 20)
+        except PuffinZipError:
+            pass
+
+
+def test_random_streams_never_crash():
+    rng = random.Random(9)
+    base = puffinzip.compress(text(600, 10), "tiny", primer=False)
+    for i in range(1500):
+        if i % 3 == 0:
+            blob = bytes([codec.MAGIC]) + rng.randbytes(rng.randint(1, 60))
+        elif i % 3 == 1:
+            b = bytearray(base)
+            for _k in range(rng.randint(1, 5)):
+                b[rng.randrange(min(len(b), 12))] = rng.randrange(256)
+            blob = bytes(b)
+        else:
+            b = bytearray(base)
+            del b[rng.randrange(len(b)):][: rng.randint(1, 9)]
+            b[rng.randrange(len(b))] ^= 1 << rng.randrange(8)
+            blob = bytes(b)
+        try:
+            puffinzip.decompress(blob, max_size=1 << 16, memory_limit=32 << 20)
+        except PuffinZipError:
+            pass

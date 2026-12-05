@@ -1,0 +1,206 @@
+"""Round trips: whatever goes in must come out, for every option."""
+from __future__ import annotations
+
+import os
+
+import numpy as np
+import pytest
+
+import puffinzip
+from puffinzip import codec, presets
+
+from pz_samples import code, mixed, noise, records, text
+
+SMALL = [
+    b"", b"\x00", b"a", b"ab", b"\xff" * 2, b"\x00" * 1000, b"abc" * 500, bytes(range(256)),
+    text(1), text(17), text(300), text(5000), records(999, 12), noise(1), noise(64), noise(3000),
+    mixed(7000, 3), b"\n" * 300, b"line one\nline two\n" * 40, ("naïve café – ¿qué? 日本語のテキスト " * 20).encode(),
+]
+
+
+@pytest.mark.parametrize("i", range(len(SMALL)))
+def test_auto_roundtrip_small(i):
+    data = SMALL[i]
+    blob = puffinzip.compress(data)
+    assert puffinzip.decompress(blob) == data
+    assert len(blob) <= len(data) + 8          # never noticeably larger than the input
+
+
+@pytest.mark.parametrize("preset", sorted(presets.PRESET_IDS))
+@pytest.mark.parametrize("kind", ["text", "records", "mixed", "noise"])
+def test_every_preset(preset, kind):
+    data = {"text": text(6000, 1), "records": records(6000, 16, 2), "mixed": mixed(6000, 3),
+            "noise": noise(2000, 4)}[kind]
+    for prim in (False, True):
+        blob = puffinzip.compress(data, preset, primer=prim)
+        assert puffinzip.decompress(blob) == data
+        info = puffinzip.info(blob)[0]
+        if info["method"] == "model":
+            assert info["preset"] == preset and info["primer"] is prim
+
+
+@pytest.mark.parametrize("effort", [0, 1, 2])
+def test_effort_levels(effort):
+    for data in (text(20000, 5), records(20000, 20, 6), code(60000)):
+        blob = puffinzip.compress(data, effort=effort)
+        assert puffinzip.decompress(blob) == data
+
+
+@pytest.mark.parametrize("checksum", ["auto", 0, 1, 2, 4, True, False, None])
+def test_checksum_options(checksum):
+    data = text(3000, 7)
+    blob = puffinzip.compress(data, checksum=checksum)
+    assert puffinzip.decompress(blob) == data
+    if checksum == "auto":
+        expect = 2
+    elif checksum is True:
+        expect = 4
+    elif not checksum:
+        expect = 0
+    else:
+        expect = checksum
+    assert puffinzip.info(blob)[0]["check_bytes"] == expect
+
+
+def test_text_compresses_well():
+    data = text(60000, 8)
+    blob = puffinzip.compress(data)
+    import zlib
+    assert len(blob) < len(zlib.compress(data, 9))
+
+
+def test_fill_and_stored_frames():
+    blob = puffinzip.compress(b"z" * 100000)
+    assert len(blob) <= 10 and puffinzip.info(blob)[0]["method"] == "fill"
+    rnd = noise(5000, 9)
+    blob = puffinzip.compress(rnd)
+    assert puffinzip.info(blob)[0]["method"] == "stored" and len(blob) <= len(rnd) + 8
+    assert puffinzip.decompress(blob) == rnd
+
+
+def test_x86_filter_roundtrip():
+    data = code(150000)
+    for flt in ("auto", "none", "x86"):
+        blob = puffinzip.compress(data, "fast", filter=flt, primer=False)
+        assert puffinzip.decompress(blob) == data
+        if flt != "auto" and puffinzip.info(blob)[0]["method"] == "model":
+            assert puffinzip.info(blob)[0]["filter"] == flt
+
+
+def test_record_mode_detected_and_forced():
+    data = records(120000, 24, 11)
+    auto = puffinzip.compress(data)
+    assert puffinzip.decompress(auto) == data
+    assert puffinzip.info(auto)[0]["record_length"] == 24
+    off = puffinzip.compress(data, records=0)
+    assert puffinzip.info(off)[0]["record_length"] == 0
+    assert len(auto) < len(off)
+    for r in (2, 7, 24, 4096, 65535):
+        blob = puffinzip.compress(data[:20000], "binary", records=r, primer=False)
+        assert puffinzip.info(blob)[0]["record_length"] == r
+        assert puffinzip.decompress(blob) == data[:20000]
+        blob = puffinzip.compress(data[:20000], "binary", records=r, primer=True)
+        assert puffinzip.decompress(blob) == data[:20000]
+
+
+def test_primer_helps_small_text():
+    data = b"Thank you for your message. I will get back to you as soon as possible.\n"
+    with_p = puffinzip.compress(data, primer=True)
+    without = puffinzip.compress(data, primer=False)
+    assert puffinzip.decompress(with_p) == data and puffinzip.decompress(without) == data
+    assert len(with_p) < len(without) - 10
+
+
+def test_blocks_and_threads_give_identical_output():
+    data = mixed(70000, 12) + text(60000, 13)
+    one = puffinzip.compress(data, block_size=16384, threads=1)
+    many = puffinzip.compress(data, block_size=16384, threads=4)
+    assert one == many
+    assert len(puffinzip.info(one)) == (len(data) + 16383) // 16384
+    assert puffinzip.decompress(one) == data
+    assert puffinzip.decompress(one, threads=3) == data
+
+
+def test_deterministic_output():
+    data = text(30000, 14)
+    assert puffinzip.compress(data) == puffinzip.compress(data)
+
+
+def test_input_types():
+    data = text(4000, 15)
+    ref = puffinzip.compress(data)
+    assert puffinzip.compress(bytearray(data)) == ref
+    assert puffinzip.compress(memoryview(data)) == ref
+    assert puffinzip.compress(np.frombuffer(data, np.uint8)) == ref
+    assert puffinzip.decompress(bytearray(ref)) == data
+    assert puffinzip.decompress(memoryview(ref)) == data
+    words = np.arange(1000, dtype=np.uint32)
+    assert puffinzip.decompress(puffinzip.compress(words)) == words.tobytes()
+
+
+def test_custom_recipe_is_embedded():
+    rec = {"models": [{"ctx": [["byte", 1]]}, {"ctx": [["byte", 1], ["byte", 2]]},
+                      {"ctx": [["above", 0, 2, 240], ["col"]]}, {"ctx": [["word"], ["line", 3]]}],
+           "mixers": [{"ctx": [], "bit": "order"}, {"ctx": [["byte", 1]], "size": 256, "bit": "order_bitpos"}],
+           "final": "order", "match": [{"minlen": 4, "bits": 16, "rate": 5}, {"minlen": 12, "bits": 16, "rate": 6}]}
+    data = text(9000, 16)
+    blob = puffinzip.compress(data, recipe=rec)
+    info = puffinzip.info(blob)[0]
+    assert info["method"] == "model+recipe" and info["preset"] == "custom recipe"
+    assert puffinzip.decompress(blob) == data
+
+
+def test_memory_option_shrinks_tables():
+    data = text(300000, 17)
+    blob = puffinzip.compress(data, "universal", memory=4 << 20)
+    assert puffinzip.info(blob)[0]["table_shrink"] > 0
+    assert puffinzip.decompress(blob) == data
+
+
+def test_bad_arguments():
+    for kwargs in ({"preset": "nope"}, {"effort": 5}, {"checksum": 3}, {"filter": "arm"}, {"records": 1},
+                   {"records": 70000}, {"primer": "yes"}, {"block_size": 10}, {"memory": 5}, {"preset": 99}):
+        with pytest.raises((ValueError, KeyError)):
+            puffinzip.compress(b"data" * 100, **kwargs)
+
+
+def test_file_api(tmp_path):
+    data = mixed(90000, 18) + text(50000, 19)
+    src = tmp_path / "in.bin"
+    src.write_bytes(data)
+    for threads, block in ((1, 1 << 20), (3, 32768)):
+        dst = tmp_path / f"out{threads}.pz"
+        back = tmp_path / f"back{threads}.bin"
+        calls = []
+        n, c = puffinzip.compress_file(str(src), str(dst), block_size=block, threads=threads,
+                                       progress=lambda a, b: calls.append((a, b)))
+        assert n == len(data) and c == os.path.getsize(dst) and calls and calls[-1] == (n, n)
+        c2, n2 = puffinzip.decompress_file(str(dst), str(back), threads=threads)
+        assert (c2, n2) == (c, n) and back.read_bytes() == data
+        assert puffinzip.decompress(dst.read_bytes()) == data
+    empty = tmp_path / "empty"
+    empty.write_bytes(b"")
+    puffinzip.compress_file(str(empty), str(tmp_path / "empty.pz"))
+    puffinzip.decompress_file(str(tmp_path / "empty.pz"), str(tmp_path / "empty.back"))
+    assert (tmp_path / "empty.back").read_bytes() == b""
+    with pytest.raises(puffinzip.CorruptDataError):
+        puffinzip.decompress_file(str(empty), str(tmp_path / "x"))
+
+
+def test_priming_in_two_steps_equals_one_pass():
+    """The cached 'primed' model state must be exactly the state a single pass would reach."""
+    from puffinzip import kernel, primer, recipe
+    data = np.array(np.frombuffer(text(3000, 20), np.uint8))
+    prim = primer.get(1)
+    skip = int(prim.size)
+    for name in ("tiny", "universal", "binary"):
+        rec = presets.get(name)
+        comp = recipe.compile_recipe(rec, data.size + skip, 0, validated=True)
+        comp.P[kernel.P_SKIP] = skip
+        dst = np.zeros(data.size + 64, np.uint8)
+        used = codec._run(0, np.concatenate((prim, data)), data.size + skip, dst, comp, 0, dst.size)
+        single = dst[:used].tobytes()
+        codec._SNAPSHOTS.clear()
+        fresh = codec._model_encode(data, data.size, ("p", presets.PRESET_IDS[name]), rec, 0, data.size + 64, 1, 0)
+        cached = codec._model_encode(data, data.size, ("p", presets.PRESET_IDS[name]), rec, 0, data.size + 64, 1, 0)
+        assert single == fresh == cached
