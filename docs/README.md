@@ -6,6 +6,9 @@ See the main [README](../README.md) for installation, quick start, and project o
 
 | Document | Description |
 |----------|-------------|
+| [HOW_IT_WORKS.md](HOW_IT_WORKS.md) | The PuffinZip compressor explained from the beginning |
+| [RESULTS.md](RESULTS.md) | Benchmark results and how they were measured |
+| [FORMAT.md](FORMAT.md) | The `.pz` file format |
 | [WEBUI_GUIDE.md](WEBUI_GUIDE.md) | Web UI usage & API reference |
 | [HYBRID_COMPRESSION_GUIDE.md](HYBRID_COMPRESSION_GUIDE.md) | Hybrid compression engine architecture |
 | [changelog.md](changelog.md) | Development changelog |

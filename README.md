@@ -1,10 +1,77 @@
 # PuffinZipAI
 
-**AI-driven compression research platform** — populations of Q-learning and Dueling-DQN agents explore compression strategies, breed across dual gene pools, and are scored against real baselines (gzip, bz2, lzma, zlib, zstd).
+**AI-driven compression research.** Two things live in this repository:
 
-> **Working Prototype · v0.9.10** · [PolyForm Noncommercial 1.0.0](LICENSE)
+1. **PuffinZip** ([`puffinzip/`](puffinzip)) — a compressor that *learns while it compresses*. It predicts every bit of a file with many small models whose opinions are combined by an online-trained neural mixer, and the model designs ("recipes") were found by evolutionary search. On five public benchmark sets it produces smaller files than gzip, bzip2, xz, zstd and brotli on **every one of the 45 files**.
+2. **The original research platform** ([`puffinzip_ai/`](puffinzip_ai), Web UI) — populations of Q-learning and Dueling-DQN agents that explore compression strategies, breed across dual gene pools, and are scored against real baselines. It is described [further down](#the-original-research-platform).
+
+> [PolyForm Noncommercial 1.0.0](LICENSE)
+
+## PuffinZip: the compressor
+
+Compressed size as a percentage of the original (lower is better):
+
+| benchmark set | gzip -9 | bzip2 -9 | xz -9e | zstd -22 | brotli 11 | **PuffinZip** | saving against the best other |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Canterbury | 25.9 % | 19.3 % | 17.5 % | 18.4 % | 17.5 % | **12.1 %** | 30.7 % smaller |
+| Calgary | 32.6 % | 26.6 % | 27.2 % | 28.3 % | 26.3 % | **20.6 %** | 21.9 % smaller |
+| Large Canterbury | 28.7 % | 23.2 % | 22.9 % | 22.8 % | 22.4 % | **19.1 %** | 14.7 % smaller |
+| Silesia | 31.9 % | 25.7 % | 22.9 % | 24.7 % | 23.4 % | **18.1 %** | 20.9 % smaller |
+| enwik8 | 36.5 % | 29.0 % | 24.8 % | 25.3 % | 25.7 % | **19.8 %** | 20.3 % smaller |
+
+Sizes in bytes, every file, speed, and how the numbers were obtained: **[docs/RESULTS.md](docs/RESULTS.md)**.
+
+The price is time. PuffinZip handles roughly half a megabyte per second per processor core, for compressing *and* for decompressing, and needs up to 512 MiB of memory. Use it when size matters more than speed.
+
+### Try it
+
+```bash
+pip install numpy numba          # Numba makes it about 1000x faster; the code also runs without it
+
+python -m puffinzip selftest                 # check that everything works on this machine
+python -m puffinzip compress myfile          # writes myfile.pz
+python -m puffinzip decompress myfile.pz     # restores myfile
+python -m puffinzip bench some_folder        # compare with gzip, bzip2 and xz on your own files
+python -m puffinzip evolve some_folder       # evolve a model for your own kind of data
+python -m puffinzip show text-code           # look inside a built-in model
+```
+
+From Python:
+
+```python
+import puffinzip
+
+blob = puffinzip.compress(data)              # bytes in, bytes out
+assert puffinzip.decompress(blob) == data
+```
+
+### How it works, in four sentences
+
+Compression is prediction: whatever can be predicted does not have to be written down. PuffinZip runs a dozen predictors side by side (the last few bytes, the current word, the column in a table, long repeats, ...) and a small neural network learns, bit by bit, which of them to trust for the file at hand. An arithmetic coder turns the predictions into the shortest possible output. Which predictors to run is a piece of data called a *recipe*, and an evolutionary search improves recipes by measuring real compressed bytes.
+
+**[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)** explains all of it from the beginning, with no background assumed, including why the original system could not get files below half their size. [docs/FORMAT.md](docs/FORMAT.md) specifies the file format.
+
+### What is in the package
+
+| file | what it does |
+|------|--------------|
+| `kernel.py` | the predictor and the arithmetic coder (compiled by Numba) |
+| `recipe.py`, `presets.py` | recipes: models described as data, and the built-in ones |
+| `codec.py` | file format and the automatic choice of model and options |
+| `analysis.py`, `filters.py`, `primer.py` | record detection, the filter for x86 machine code, the built-in primer |
+| `evolve.py` | the evolutionary search over recipes |
+| `bench.py` | honest benchmarks against the standard compressors |
+| `cli.py` | the `python -m puffinzip` command line |
+
+Tests: `pip install pytest`, then `python -m pytest tests` (about two minutes).
+
+---
+
+## The original research platform
+
+> **Working Prototype · v0.9.10**
 >
-> Experimental research project. Discovered strategies do **not** currently beat established compressors; the platform is a testbed for whether RL + evolutionary search can learn useful compression behaviours.
+> Experimental research project. The strategies this platform discovers do **not** beat established compressors ([why](docs/HOW_IT_WORKS.md#2-why-the-first-puffinzipai-could-not-get-below-half)); it remains a testbed for whether RL + evolutionary search can learn useful compression behaviours. The compressor above is a separate package and does not use it.
 
 <p align="center">
   <img src="docs/assets/webui-dashboard.png" alt="PuffinZipAI WebUI dashboard — KPIs, generation progress chart, run presets" width="920">
@@ -141,7 +208,9 @@ PuffinZipAI/
 ├── start.bat / start.sh         # Universal launchers
 ├── webui_server.py              # Flask dashboard + deep-dive API
 ├── main_cli.py / run_gui.py     # CLI & Tkinter entry points
-├── puffinzip_ai/                # Core package
+├── puffinzip/                   # PuffinZip compressor (see above)
+├── tests/                       # Tests for the compressor
+├── puffinzip_ai/                # Core package of the original platform
 │   ├── evolution_core/          # Optimiser, breeding, agents
 │   ├── gpu_core/                # CuPy / CUDA agents & RLE
 │   ├── nn_core/                 # Dueling DQN
@@ -157,7 +226,10 @@ PuffinZipAI/
 
 | Document | Description |
 |----------|-------------|
-| [CODEBASE_INDEX.md](CODEBASE_INDEX.md) | Architecture & API map |
+| [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) | PuffinZip explained from the beginning |
+| [docs/RESULTS.md](docs/RESULTS.md) | PuffinZip benchmark results and how they were measured |
+| [docs/FORMAT.md](docs/FORMAT.md) | The `.pz` file format |
+| [CODEBASE_INDEX.md](CODEBASE_INDEX.md) | Architecture & API map of the original platform |
 | [docs/WEBUI_GUIDE.md](docs/WEBUI_GUIDE.md) | Web UI usage |
 | [docs/CLOUDFLARE_TUNNEL_GUIDE.md](docs/CLOUDFLARE_TUNNEL_GUIDE.md) | Public HTTPS tunnel |
 | [docs/HYBRID_COMPRESSION_GUIDE.md](docs/HYBRID_COMPRESSION_GUIDE.md) | Hybrid engine notes |

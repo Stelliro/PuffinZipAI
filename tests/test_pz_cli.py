@@ -9,6 +9,7 @@ import sys
 import pytest
 
 import puffinzip
+from puffinzip import presets
 from puffinzip import cli
 
 from pz_samples import records, text
@@ -172,9 +173,35 @@ def test_selftest_and_module_entry_point():
                           text=True, timeout=600)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "all good" in proc.stdout
+    assert "reference frames: this machine reads and writes exactly the same bytes" in proc.stdout
     proc = subprocess.run([sys.executable, "-m", "puffinzip", "--version"], cwd=ROOT, capture_output=True,
                           text=True, timeout=120)
     assert proc.returncode == 0 and puffinzip.__version__ in proc.stdout
+
+
+def test_reference_frames_of_the_selftest(monkeypatch):
+    """The frames shipped for the self-test decode, are reproduced exactly, and a difference is reported."""
+    from puffinzip import _reference, cli
+
+    assert len(_reference.FRAMES) >= 6
+    names = set()
+    for name, kind, n, seed, opts, needs_primer, hexblob in _reference.FRAMES:
+        data = _reference.sample(kind, n, seed)
+        assert len(data) == n and data == _reference.sample(kind, n, seed)
+        blob = bytes.fromhex(hexblob)
+        info = puffinzip.info(blob)[0]
+        assert info["method"] == "model" and info["primer"] == needs_primer
+        names.add(info["preset"])
+        if needs_primer and not puffinzip.HAVE_NUMBA:
+            continue
+        assert puffinzip.decompress(blob) == data
+        assert puffinzip.compress(data, **opts) == blob
+    assert names == set(presets.PRESET_IDS)                 # every built-in model is covered
+    # a machine that computes something else must not pass
+    frame = list(_reference.FRAMES[0])
+    frame[6] = frame[6][:-2] + ("00" if frame[6][-2:] != "00" else "01")
+    monkeypatch.setattr(_reference, "FRAMES", [tuple(frame)])
+    assert cli.main(["selftest"]) == 1
 
 
 def test_no_command_prints_help(capsys):

@@ -325,6 +325,32 @@ def cmd_selftest(a: argparse.Namespace) -> int:
         ok &= good
         print(f"  {name:9s} {len(data):6d} -> {len(blob):6d} bytes (zlib -9: {len(zlib.compress(data, 9)):6d})  "
               + ("ok" if good else "ROUND TRIP FAILED"))
+    # Frames written by the reference implementation: this machine must read them, and write the same bytes.
+    from . import _reference
+
+    same = True
+    checked = 0
+    for name, kind, n, seed, opts, needs_primer, hexblob in _reference.FRAMES:
+        if needs_primer and not _jit.HAVE_NUMBA:
+            continue                                  # (reading the primer takes too long without Numba)
+        data = _reference.sample(kind, n, seed)
+        blob = bytes.fromhex(hexblob)
+        try:
+            reads = codec.decompress(blob) == data
+        except codec.PuffinZipError:
+            reads = False
+        writes = codec.compress(data, **opts) == blob
+        checked += 1
+        if not (reads and writes):
+            same = False
+            print(f"  reference frame '{name}': " + ("" if reads else "DECODES DIFFERENTLY ")
+                  + ("" if writes else "ENCODES DIFFERENTLY"))
+    if same:
+        print(f"  {checked} reference frames: this machine reads and writes exactly the same bytes as the reference")
+    else:
+        print("  This machine computes different predictions than the reference implementation.\n"
+              "  Files written here may not be readable elsewhere - please report this.")
+    ok &= same
     print("all good" if ok else "FAILED")
     return 0 if ok else 1
 

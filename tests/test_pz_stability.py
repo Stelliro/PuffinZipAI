@@ -269,9 +269,32 @@ def _regenerate(path: str) -> None:
     print("wrote", path)
 
 
+def _regenerate_reference() -> None:
+    """Rewrite the frames that ``python -m puffinzip selftest`` checks (puffinzip/_reference.py)."""
+    from puffinzip import _reference as ref
+
+    lines = []
+    for name, kind, n, seed, opts, needs_primer, _old in ref.FRAMES:
+        data = ref.sample(kind, n, seed)
+        blob = puffinzip.compress(data, **opts)
+        assert puffinzip.decompress(blob) == data and puffinzip.info(blob)[0]["method"] == "model"
+        hexed = blob.hex()
+        lines.append("    (%r, %r, %d, %d, %r, %r,\n" % (name, kind, n, seed, opts, needs_primer)
+                     + "\n".join('     "%s"' % hexed[i:i + 96] for i in range(0, len(hexed), 96)) + "),")
+    path = ref.__file__
+    with open(path) as fh:
+        src = fh.read()
+    begin, end = "    # BEGIN REFERENCE FRAMES (generated)\n", "    # END REFERENCE FRAMES\n"
+    i, j = src.index(begin) + len(begin), src.index(end)
+    with open(path, "w") as fh:
+        fh.write(src[:i] + "\n".join(lines) + "\n" + src[j:])
+    print("wrote", path)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] != ["--regenerate"]:
         sys.exit(__doc__)
     if not puffinzip.HAVE_NUMBA:
         sys.exit("regenerate with Numba installed (the pure-Python kernel gives the same bytes, but takes very long)")
     _regenerate(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pz_golden.py"))
+    _regenerate_reference()

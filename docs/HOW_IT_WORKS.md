@@ -69,16 +69,17 @@ agents to choose between a handful of methods: run-length encoding (RLE) in a
 few variants, and pipelines of transforms such as BWT, move-to-front and
 delta. Measured in real bytes on real files, the best of those methods gave:
 
-| file | RLE | best pipeline | gzip | xz |
-|---|---:|---:|---:|---:|
-| Python source, 103 KB | 85.0 % | 76.8 % | 21.1 % | 19.2 % |
-| English text, 35 KB | 99.7 % | 100.3 % | 34.5 % | 32.6 % |
-| JSON, 8 KB | 96.1 % | 49.4 % | 18.7 % | 17.3 % |
-| JavaScript, 51 KB | 82.2 % | 81.1 % | 21.9 % | 20.9 % |
-| Markdown, 137 KB | 98.8 % | 99.6 % | 33.3 % | 29.4 % |
-| HTML, 37 KB | 73.2 % | 60.2 % | 17.2 % | 16.1 % |
+| file | RLE | best pipeline | gzip | xz | new compressor |
+|---|---:|---:|---:|---:|---:|
+| Python source, 103 KB | 85.0 % | 76.8 % | 21.1 % | 19.2 % | 13.3 % |
+| English text, 35 KB | 99.7 % | 100.3 % | 34.5 % | 32.6 % | 22.4 % |
+| JSON, 8 KB | 96.1 % | 49.4 % | 18.7 % | 17.3 % | 11.8 % |
+| JavaScript, 51 KB | 82.2 % | 81.1 % | 21.9 % | 20.9 % | 14.7 % |
+| Markdown, 137 KB | 98.8 % | 99.6 % | 33.3 % | 29.4 % | 21.9 % |
+| HTML, 37 KB | 73.2 % | 60.2 % | 17.2 % | 16.1 % | 10.4 % |
 
-(compressed size as a percentage of the original; lower is better)
+(compressed size as a percentage of the original; lower is better. The last
+column is the compressor this guide describes.)
 
 "It wasn't even getting half" was an accurate observation. The reasons are
 structural, so no amount of training could have fixed them:
@@ -342,8 +343,9 @@ between 170 and 1,400 changed recipes. Some of the changes that survived:
   for the others, so each model adapts at its own speed;
 * a learning rate for the mixer that starts high and then falls.
 
-No single change is worth much. Together they made the output 2 to 5 %
-smaller than the hand-written starting points.
+No single change is worth much. Together they made the output about 3 %
+smaller than the hand-written starting points on large files that the search
+had never seen, and about 1 % smaller on small ones.
 
 ### Checking the result on files the search never saw
 
@@ -392,14 +394,17 @@ encoder measures, for every distance at once, how often a byte equals the
 byte that far back (`analysis.py`). If one distance stands out, it is
 recorded as the record length, and the "column" and "byte above" contexts
 then refer to records instead of text lines. The same recipe becomes a 2-D
-model. On the scanned-fax image in the Canterbury benchmark this was the
-difference between losing to xz and beating it by a third.
+model. On the scanned-fax image in the Canterbury benchmark (`ptt5`) this is
+the difference between 42,564 bytes, which loses to xz, and 27,342 bytes,
+which beats xz by almost a third.
 
 **The x86 filter.** Machine code contains many `CALL` instructions that
 store the *distance* to their target. Ten calls to one function from ten
 places have ten different byte patterns. The filter replaces distances by
 absolute addresses, so they become identical and predictable. The decoder
-undoes it exactly (`filters.py` explains why this is always reversible).
+undoes it exactly (`filters.py` explains why this is always reversible). On
+`ooffice`, a program library in the Silesia benchmark, it makes the output
+13 % smaller.
 
 **The primer.** A model that starts with empty tables knows nothing, so the
 first kilobytes of every file compress poorly, and small files are all
@@ -408,7 +413,8 @@ built-in 36 KB text containing typical English, other languages, source
 code in several programming languages, and common data formats
 (`primer.py`). Nothing is output for it. Encoder and decoder both do this,
 so both start with the same experience. A 92-byte English sentence shrinks
-to 26 bytes instead of 66, and typical 10 KB text files get 10-20 % smaller.
+to 29 bytes instead of 68 (gzip makes it 95 bytes: longer than the
+original), and text files of 5 to 20 KB get about 13 % smaller on average.
 
 ---
 
@@ -416,15 +422,20 @@ to 26 bytes instead of 66, and typical 10 KB text files get 10-20 % smaller.
 
 Context mixing buys compression with computing time.
 
-| | PuffinZip | xz -9 | zstd -19 |
+| | PuffinZip | xz -9e | zstd -22 |
 |---|---|---|---|
-| compress speed | about 0.3-0.7 MB/s per core | ~2-5 MB/s | ~3-10 MB/s |
-| decompress speed | same as compressing | ~100 MB/s | ~1000 MB/s |
-| memory | up to 512 MiB by default, the same to decompress | 65 MiB to decompress | ~10 MiB to decompress |
+| compress speed | 0.4-0.7 MB/s per core | 1-3 MB/s | 1-4 MB/s |
+| decompress speed | 0.4-0.7 MB/s per core | about 100 MB/s | 500-1300 MB/s |
+| memory | up to 512 MiB by default, the same to decompress | 65 MiB to decompress | up to 128 MiB to decompress |
 
-(rough figures on one core of a current desktop; see RESULTS.md for measured
-values)
+(measured on one core of a 2.7 GHz server processor with files of 1 MB and
+more; details in [RESULTS.md](RESULTS.md). Small files take longer per byte,
+because several models are tried: about a third of a second for a 10 KB
+file.)
 
+* The two hand-written presets are quicker: `fast` runs at about 1.2 MB/s
+  and `tiny` at about 1.5 MB/s with only 4 MiB of memory, for outputs 4 %
+  and 12 % larger than the default on a 4 MB text.
 * Files larger than 64 MiB are split into blocks that are compressed
   independently, so several cores can work at once (`--threads`). Smaller
   blocks (`--block-mb 16`) give more parallel speed and cost a few percent
