@@ -26,6 +26,9 @@ Implementation notes
 * The model is *data driven*: which contexts, mixers and refinement stages
   exist is described by arrays produced from a recipe
   (see :mod:`puffinzip.recipe`).  That is what the evolutionary search tunes.
+* Everything is written out inside one function on purpose.  Helper functions
+  that receive arrays make Numba insert reference counting into the inner
+  loops, which costs more than the modelling itself.
 
 The techniques (binary context mixing, bit-history states, logistic mixing,
 secondary estimation, match models) were pioneered in Matt Mahoney's PAQ
@@ -41,7 +44,7 @@ F_BYTE = 0       # a = distance k >= 1, b = bit mask        -> hist[pos - k] & b
 F_WORD = 1       # hash of the word being typed
 F_PWORD = 2      # hash of the previous word
 F_COL = 3        # column in the current line (capped at 255)
-F_ABOVE = 4      # a = column offset + 8                    -> byte in the previous line
+F_ABOVE = 4      # a = column offset + 8                    -> byte in the previous line (| 256)
 F_POSMOD = 5     # a = modulus                              -> pos % a
 F_EBYTE = 6      # byte predicted by match model 0 (| 256), 0 if none
 F_MLEN = 7       # quantised length of match model 0
@@ -49,8 +52,13 @@ F_CONST = 8      # a
 F_CLASS = 9      # a = distance k                           -> character class of hist[pos - k]
 F_FIELD = 10     # a = delimiter index 0..4                 -> delimiters seen in this line
 F_PWORD2 = 11    # hash of the word before the previous word
+F_LINE = 12      # a = k                                    -> hash of the first k bytes of this line
+F_IND1 = 13      # the two bytes that most recently followed the previous byte's value
+F_IND2 = 14      # the two bytes that most recently followed the previous two bytes
+F_DELTA = 15     # a, b = distances                         -> (hist[pos - a] - hist[pos - b]) & 255
+NUM_FEATURES = 16
 
-# ---- slots of the feature scratch vector ``fs`` ---------------------------
+# ---- slots of the feature state vector ``fs`` ------------------------------
 FS_WORD = 0
 FS_PWORD = 1
 FS_PWORD2 = 2
@@ -60,6 +68,8 @@ FS_EB = 5
 FS_LQ = 6
 FS_FIELD0 = 7    # .. FS_FIELD0 + 4
 FS_SIZE = 16
+
+IND_SIZE = 256 + 65536        # tables behind F_IND1 / F_IND2
 
 # ---- slots of the parameter vector ``P`` ----------------------------------
 P_ND = 0         # number of direct (un-hashed) models; they come first
@@ -78,9 +88,19 @@ P_VERIFY = 12    # longest backward verification of a match candidate
 P_CLEN = 13      # decode: number of valid bytes in src
 P_DCAP = 14      # encode: capacity of dst
 P_WORDMODE = 15  # 0 letters, 1 letters+digits, 2 letters+digits+underscore
-P_SIZE = 16
+P_NF = 16        # number of distinct context features
+P_USE_IND = 17   # 1 if F_IND1 / F_IND2 are used (their tables are then maintained)
+P_NINP = 18      # NIN rounded up to a multiple of 8 (stride of a weight set)
+P_SIZE = 20
 
 WMAX = (1 << 24) - 1          # mixer weights saturate at +-256.0 (16.16 fixed point)
+
+# Array indices that are computed (rather than counted by a loop) are and-ed
+# with this mask.  It never changes a value - all indices are non-negative -
+# but it lets the compiler *prove* that, which removes the hidden "negative
+# index" handling Numba would otherwise add and makes the mixer loops
+# vectorisable (about three times faster).
+IDX = 0x3FFFFFFFFFFFFFFF
 
 
 @njit(inline="always")
@@ -93,100 +113,15 @@ def _mix32(h):
     return h
 
 
-@njit(inline="always")
-def _find_bucket(T, off, mask, h, prio):
-    """Locate (or claim) the 16-byte bucket for hash ``h``.
-
-    A bucket is ``[check byte][15 bit-history states]``.  The fifteen states
-    form the binary tree over the next four bits, so one cache line serves a
-    whole nibble.  Three neighbouring buckets are probed; if none carries the
-    check byte the one holding the least evidence is recycled.
-    """
-    chk = (h >> 24) & 255
-    b0 = h & mask
-    i0 = off + (b0 << 4)
-    if T[i0] == chk:
-        return i0
-    i1 = off + ((b0 ^ 1) << 4)
-    if T[i1] == chk:
-        return i1
-    i2 = off + ((b0 ^ 2) << 4)
-    if T[i2] == chk:
-        return i2
-    p0 = prio[T[i0 + 1]]
-    p1 = prio[T[i1 + 1]]
-    p2 = prio[T[i2 + 1]]
-    if p1 < p0:
-        i0 = i1
-        p0 = p1
-    if p2 < p0:
-        i0 = i2
-    for k in range(16):
-        T[i0 + k] = 0
-    T[i0] = chk
-    return i0
-
-
-@njit(inline="always")
-def _feat(f, a, b, pos, hist, fs, cls):
-    """Evaluate one context feature at byte position ``pos``."""
-    v = 0
-    if f == 0:
-        if pos >= a:
-            v = hist[pos - a] & b
-    elif f == 1:
-        v = fs[0]
-    elif f == 2:
-        v = fs[1]
-    elif f == 3:
-        v = pos - fs[3]
-        if v > 255:
-            v = 255
-    elif f == 4:
-        idx = fs[4] + (pos - fs[3]) + a - 8
-        if idx >= fs[4] and idx < fs[3]:
-            v = hist[idx]
-    elif f == 5:
-        v = pos % a
-    elif f == 6:
-        v = fs[5]
-    elif f == 7:
-        v = fs[6]
-    elif f == 8:
-        v = a
-    elif f == 9:
-        if pos >= a:
-            v = cls[hist[pos - a]]
-    elif f == 10:
-        v = fs[7 + a]
-    elif f == 11:
-        v = fs[2]
-    return v
-
-
-@njit(inline="always")
-def _ctx_value(nt, terms, k, pos, hist, fs, cls):
-    """Value of a selector / APM context: raw for one term, hashed for several."""
-    if nt == 0:
-        return 0
-    if nt == 1:
-        return _feat(terms[k, 0, 0], terms[k, 0, 1], terms[k, 0, 2], pos, hist, fs, cls)
-    h = 0x1B873593
-    for t in range(nt):
-        v = _feat(terms[k, t, 0], terms[k, t, 1], terms[k, t, 2], pos, hist, fs, cls)
-        h = ((h + v + 1) * 0x2F0B3A55) & 0xFFFFFFFF
-        h ^= h >> 15
-    return _mix32(h)
-
-
 @njit
 def cm_run(mode, src, n, dst, P,
-           T, m_bits, m_off, m_nt, m_lim, m_terms, sm_p, sm_n,
+           fdef, fv, ind,
+           T, m_mask, m_off, m_nt, m_lim, m_terms, smt,
            nex, prio, stretch, squash, recip, cls,
            MT, mm_cfg, mm_p, mm_st,
-           W, s_nt, s_terms, s_nb, s_bk, s_off, W2,
-           A, a_nt, a_terms, a_nb, a_kind, a_rate, a_wt, a_off,
-           bptr, hsh, sidx, xin, selb, wbase, dk, pk, ab, aidx, fs):
+           W, s_nt, s_raw, s_terms, s_mask, s_bk, s_off, W2,
+           A, a_nt, a_raw, a_terms, a_mask, a_kind, a_rate, a_wt, a_off,
+           bptr, hsh, chkv, sidx, xin, selb, wbase, dk, pk, ab, aidx, fs):
     """Encode (``mode`` 0) ``src[:n]`` into ``dst`` or decode (``mode`` 1) into ``dst[:n]``.
 
     Returns
@@ -212,6 +147,9 @@ def cm_run(mode, src, n, dst, P,
     clen = P[13]
     dcap = P[14]
     wordmode = P[15]
+    NF = P[16]
+    use_ind = P[17]
+    NINP = P[18]
 
     hist = src
     if mode == 1:
@@ -265,53 +203,160 @@ def cm_run(mode, src, n, dst, P,
             fs[5] = mm_st[0, 2]
             fs[6] = mm_st[0, 3]
 
+        # ---- evaluate every distinct context feature once ------------------
+        col = pos - fs[3]
+        for f in range(NF):
+            fid = fdef[f, 0]
+            a = fdef[f, 1]
+            b = fdef[f, 2]
+            v = 0
+            if fid == 0:
+                if pos >= a:
+                    v = hist[pos - a] & b
+            elif fid == 1:
+                v = fs[0]
+            elif fid == 2:
+                v = fs[1]
+            elif fid == 3:
+                v = col
+                if v > 255:
+                    v = 255
+            elif fid == 4:
+                idx = fs[4] + col + a - 8
+                if idx >= fs[4] and idx < fs[3]:
+                    v = hist[idx] | 256
+            elif fid == 5:
+                v = pos % a
+            elif fid == 6:
+                v = fs[5]
+            elif fid == 7:
+                v = fs[6]
+            elif fid == 8:
+                v = a
+            elif fid == 9:
+                if pos >= a:
+                    v = cls[hist[pos - a]]
+            elif fid == 10:
+                v = fs[7 + a]
+            elif fid == 11:
+                v = fs[2]
+            elif fid == 12:
+                m = col
+                if m > a:
+                    m = a
+                h = m
+                ls = fs[3]
+                for t in range(m):
+                    h = ((h + hist[ls + t] + 1) * 0x2F0B3A55) & 0xFFFFFFFF
+                v = h
+            elif fid == 13:
+                if pos >= 1:
+                    v = ind[hist[pos - 1]]
+            elif fid == 14:
+                if pos >= 2:
+                    v = ind[256 + ((hist[pos - 2] << 8) | hist[pos - 1])]
+            elif fid == 15:
+                if pos >= a and pos >= b:
+                    v = (int(hist[pos - a]) - int(hist[pos - b])) & 255
+            fv[f] = v
+
         # ---- contexts for this byte ----------------------------------------
         for i in range(ND):
             ctx = 0
             for t in range(m_nt[i]):
-                v = _feat(m_terms[i, t, 0], m_terms[i, t, 1], m_terms[i, t, 2], pos, hist, fs, cls)
-                ctx = (ctx << 8) | (v & 255)
-            ctx &= (1 << m_bits[i]) - 1
-            bptr[i] = m_off[i] + (ctx << 8)
+                ctx = (ctx << 8) | (fv[m_terms[i, t] & 255] & 255)
+            bptr[i] = m_off[i] + ((ctx & m_mask[i]) << 8)
         for i in range(ND, NM):
             h = ((i + 1) * 0x3D4D51CB) & 0xFFFFFFFF
             for t in range(m_nt[i]):
-                v = _feat(m_terms[i, t, 0], m_terms[i, t, 1], m_terms[i, t, 2], pos, hist, fs, cls)
-                h = ((h + v + 1) * 0x2F0B3A55) & 0xFFFFFFFF
+                h = ((h + fv[m_terms[i, t] & 255] + 1) * 0x2F0B3A55) & 0xFFFFFFFF
                 h ^= h >> 15
-            h = _mix32(h)
-            hsh[i] = h
-            bptr[i] = _find_bucket(T, m_off[i], (1 << m_bits[i]) - 1, h, prio)
+            hsh[i] = _mix32(h)
         for k in range(K):
-            selb[k] = _ctx_value(s_nt[k], s_terms, k, pos, hist, fs, cls) % s_nb[k]
+            nt = s_nt[k]
+            v = 0
+            if nt == 1 and s_raw[k] != 0:
+                v = fv[s_terms[k, 0] & 255]
+            elif nt > 0:
+                h = 0x1B873593
+                for t in range(nt):
+                    h = ((h + fv[s_terms[k, t] & 255] + 1) * 0x2F0B3A55) & 0xFFFFFFFF
+                    h ^= h >> 15
+                v = _mix32(h)
+            selb[k] = v & s_mask[k]
         for k in range(NA):
-            v = _ctx_value(a_nt[k], a_terms, k, pos, hist, fs, cls)
+            nt = a_nt[k]
+            v = 0
+            if nt == 1 and a_raw[k] != 0:
+                v = fv[a_terms[k, 0] & 255]
+            elif nt > 0:
+                h = 0x1B873593
+                for t in range(nt):
+                    h = ((h + fv[a_terms[k, t] & 255] + 1) * 0x2F0B3A55) & 0xFFFFFFFF
+                    h ^= h >> 15
+                v = _mix32(h)
             if a_kind[k] == 0:
-                v = v % a_nb[k]
+                v = v & a_mask[k]
             ab[k] = v
 
         c0 = 1                      # bits of the current byte so far, with a leading 1
         for bp in range(8):
-            if bp == 4:
-                # second nibble: move every hashed model to its next bucket
-                for i in range(ND, NM):
-                    h = _mix32((hsh[i] + c0 * 0x2545F491) & 0xFFFFFFFF)
-                    bptr[i] = _find_bucket(T, m_off[i], (1 << m_bits[i]) - 1, h, prio)
             sb = bp & 3
+            if sb == 0:
+                # Start of a nibble: every hashed model moves to the 16-byte
+                # bucket of its context.  A bucket is [check byte][15 states];
+                # the states form the binary tree over the next four bits, so
+                # one cache line serves a whole nibble.  Three neighbouring
+                # buckets are probed; if none carries the check byte, the one
+                # holding the least evidence is recycled.
+                #
+                # Pass 1 only *touches* every bucket.  The loads do not depend
+                # on each other, so the processor fetches all of them from
+                # memory at the same time instead of one after another.
+                touch = 0
+                for i in range(ND, NM):
+                    h = hsh[i]
+                    if bp == 4:
+                        h = _mix32((h + c0 * 0x2545F491) & 0xFFFFFFFF)
+                    i0 = (m_off[i] + ((h & m_mask[i]) << 4)) & IDX
+                    bptr[i] = i0
+                    chkv[i] = (h >> 24) & 255
+                    touch += T[i0]
+                fs[15] = touch
+                for i in range(ND, NM):
+                    chk = chkv[i]
+                    i0 = bptr[i] & IDX
+                    if T[i0] != chk:
+                        i1 = i0 ^ 16
+                        i2 = i0 ^ 32
+                        if T[i1] == chk:
+                            i0 = i1
+                        elif T[i2] == chk:
+                            i0 = i2
+                        else:
+                            p0 = prio[T[i0 + 1]]
+                            p1 = prio[T[i1 + 1]]
+                            if p1 < p0:
+                                i0 = i1
+                                p0 = p1
+                            if prio[T[i2 + 1]] < p0:
+                                i0 = i2
+                            for z in range(1, 16):
+                                T[i0 + z] = 0
+                            T[i0] = chk
+                    bptr[i] = i0
             slot = (1 << sb) | (c0 & ((1 << sb) - 1))
 
             # ---- gather the models' predictions (as logits) ---------------
-            j = 0
             for i in range(ND):
-                si = bptr[i] + c0
+                si = (bptr[i] + c0) & IDX
                 sidx[i] = si
-                xin[j] = stretch[sm_p[i, T[si]] >> 10]
-                j += 1
+                xin[i] = stretch[smt[(i << 8) | T[si]] >> 20]
             for i in range(ND, NM):
-                si = bptr[i] + slot
+                si = (bptr[i] + slot) & IDX
                 sidx[i] = si
-                xin[j] = stretch[sm_p[i, T[si]] >> 10]
-                j += 1
+                xin[i] = stretch[smt[(i << 8) | T[si]] >> 20]
+            j = NM
             ms = 0
             for q in range(NMM):
                 eb = mm_st[q, 2]
@@ -345,10 +390,10 @@ def cm_run(mode, src, n, dst, P,
                     sv = sv * 33 + ms
                 elif bk == 4:
                     sv = (sv * 33 + ms) * 8 + bp
-                wb = s_off[k] + sv * NIN
+                wb = (s_off[k] + sv * NINP) & IDX
                 wbase[k] = wb
                 dot = 0
-                for jj in range(NIN):
+                for jj in range(NINP):
                     dot += xin[jj] * W[wb + jj]
                 d = dot >> 16
                 if d > 2047:
@@ -364,7 +409,7 @@ def cm_run(mode, src, n, dst, P,
                 pm = pk[0]
             else:
                 if final_sel == 1:
-                    wb2 = c0 * K
+                    wb2 = (c0 * K) & IDX
                 elif final_sel == 2:
                     wb2 = bp * K
                 else:
@@ -386,11 +431,11 @@ def cm_run(mode, src, n, dst, P,
             p = w_mix * pm
             for k in range(NA):
                 if a_kind[k] == 0:
-                    ai = a_off[k] + ((ab[k] << 8) | c0) * 33 + j0
+                    ai = (a_off[k] + ((ab[k] << 8) | c0) * 33 + j0) & IDX
                 else:
                     hh = (((ab[k] + c0 * 0x2545F491) & 0xFFFFFFFF) * 0x2F0B3A55) & 0xFFFFFFFF
                     hh ^= hh >> 15
-                    ai = a_off[k] + (hh & (a_nb[k] - 1)) * 33 + j0
+                    ai = (a_off[k] + (hh & a_mask[k]) * 33 + j0) & IDX
                 aidx[k] = ai
                 p += a_wt[k] * ((A[ai] * (128 - wgt) + A[ai + 1] * wgt) >> 7)
             p = (p + 8) >> 4
@@ -427,19 +472,19 @@ def cm_run(mode, src, n, dst, P,
 
             # ---- learn: mixers ----------------------------------------------
             for k in range(K):
-                err = ((y << 16) - pk[k]) * lr
-                wb = wbase[k]
-                for jj in range(NIN):
-                    w = W[wb + jj] + ((xin[jj] * err + 0x200000) >> 22)
+                err = (((y << 16) - pk[k]) * lr) >> 10
+                wb = wbase[k] & IDX
+                for jj in range(NINP):
+                    w = W[wb + jj] + ((xin[jj] * err + 2048) >> 12)
                     if w > 16777215:
                         w = 16777215
                     elif w < -16777215:
                         w = -16777215
                     W[wb + jj] = w
             if K > 1:
-                err = ((y << 16) - pm) * lr2
+                err = (((y << 16) - pm) * lr2) >> 10
                 for k in range(K):
-                    w = W2[wb2 + k] + ((dk[k] * err + 0x200000) >> 22)
+                    w = W2[wb2 + k] + ((dk[k] * err + 2048) >> 12)
                     if w > 16777215:
                         w = 16777215
                     elif w < -16777215:
@@ -448,14 +493,17 @@ def cm_run(mode, src, n, dst, P,
 
             # ---- learn: context models --------------------------------------
             for i in range(NM):
-                si = sidx[i]
+                si = sidx[i] & IDX
                 s = T[si]
-                pp = sm_p[i, s]
-                cnt = sm_n[i, s]
-                sm_p[i, s] = pp + ((((y << 22) - pp) * recip[cnt]) >> 16)
+                sj = (i << 8) | s
+                tv = smt[sj]                 # 22-bit probability and 10-bit hit count in one word
+                pp = tv >> 10
+                cnt = tv & 1023
+                pp += (((y << 22) - pp) * recip[cnt]) >> 16
                 if cnt < m_lim[i]:
-                    sm_n[i, s] = cnt + 1
-                T[si] = nex[s, y]
+                    cnt += 1
+                smt[sj] = (pp << 10) | cnt
+                T[si] = nex[(s << 1) | y]
 
             # ---- learn: match models ----------------------------------------
             for q in range(NMM):
@@ -472,15 +520,15 @@ def cm_run(mode, src, n, dst, P,
 
             # ---- learn: APM stages -------------------------------------------
             for k in range(NA):
-                ai = aidx[k]
+                ai = aidx[k] & IDX
                 if wgt >= 64:
                     ai += 1
                 r = a_rate[k]
-                t = A[ai]
+                av = A[ai]
                 if y == 1:
-                    A[ai] = t + ((65534 + (1 << r) - t) >> r)
+                    A[ai] = av + ((65534 + (1 << r) - av) >> r)
                 else:
-                    A[ai] = t + ((0 - t) >> r)
+                    A[ai] = av + ((0 - av) >> r)
 
             c0 = (c0 << 1) | y
 
@@ -489,6 +537,13 @@ def cm_run(mode, src, n, dst, P,
         if mode == 1:
             dst[pos] = c
         np1 = pos + 1
+
+        if use_ind != 0 and pos >= 1:
+            c1 = hist[pos - 1]
+            ind[c1] = ((ind[c1] << 8) | c) & 0xFFFF
+            if pos >= 2:
+                jx = 256 + ((hist[pos - 2] << 8) | c1)
+                ind[jx] = ((ind[jx] << 8) | c) & 0xFFFF
 
         isw = False
         if (c >= 97 and c <= 122) or c >= 128:

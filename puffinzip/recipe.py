@@ -17,12 +17,12 @@ Schema (all keys optional except ``models``)::
          "limit": 255,                 # adaptation limit of its probability map
          "direct": false}              # true: exact table instead of hashing
       ],
-      "match": [{"minlen": 6, "bits": 20, "rate": 6}],     # 0..2
+      "match": [{"minlen": 6, "bits": 22, "rate": 6}],     # 0..2
       "mixers": [{"ctx": [], "size": 1, "bit": "c0"}],     # 1..8 weight-set selectors
       "final": "none",                 # selector of the 2nd layer: none | c0 | bitpos
       "apms": [{"ctx": [], "size": 1, "rate": 6, "weight": 4, "hashed": false}],
       "mix_weight": 2,                 # mix_weight + sum(apm weights) must be 16
-      "lr": [56, 20, 12],              # learning rate: start, end, decay shift
+      "lr": [112, 112, 0],             # learning rate: start, end, decay shift
       "lr2": 8, "winit": 9830, "wordmode": 0, "verify": 400,
       "states": {"cap": [50, 30, 18, 12, 9, 7, 6], "lb_total": 8, "seq_len": 3}
     }
@@ -33,11 +33,15 @@ Context terms
 ``["word"]`` ``["pword"]`` ``["pword2"]``  hash of the current / previous / second previous word
 ``["col"]``                              column within the current line
 ``["above", off]``                       byte of the previous line at column ``col + off``
-``["posmod", m]``                        file position modulo ``m`` (fixed-width records)
-``["ebyte"]`` ``["mlen"]``               byte predicted by the match model / its length class
-``["class", k]``                         character class of the k-th previous byte
+``["line", k]``                          hash of the first ``k`` bytes of the current line
 ``["field", d]``                         number of delimiters seen in this line
                                          (d: 0 ``,`` 1 TAB 2 space 3 ``;`` 4 ``|``)
+``["class", k]``                         character class of the k-th previous byte
+``["posmod", m]``                        file position modulo ``m`` (fixed-width records)
+``["delta", a, b]``                      difference between the a-th and b-th previous bytes
+``["ind1"]`` ``["ind2"]``                what followed the last occurrences of the previous
+                                         byte / the previous two bytes ("indirect" context)
+``["ebyte"]`` ``["mlen"]``               byte predicted by the match model / its length class
 ``["const", a]``                         a constant (decorrelates otherwise equal contexts)
 """
 from __future__ import annotations
@@ -53,20 +57,26 @@ from . import tables
 
 RECIPE_FORMAT = 1
 
-# name -> (feature id, number of parameters, byte_valued)
-FEATURES: Dict[str, Tuple[int, int, bool]] = {
-    "byte": (K.F_BYTE, 2, True),
-    "word": (K.F_WORD, 0, False),
-    "pword": (K.F_PWORD, 0, False),
-    "col": (K.F_COL, 0, True),
-    "above": (K.F_ABOVE, 1, True),
-    "posmod": (K.F_POSMOD, 1, False),
-    "ebyte": (K.F_EBYTE, 0, False),
-    "mlen": (K.F_MLEN, 0, True),
-    "const": (K.F_CONST, 1, False),
-    "class": (K.F_CLASS, 1, True),
-    "field": (K.F_FIELD, 1, True),
-    "pword2": (K.F_PWORD2, 0, False),
+# name -> (feature id, number of parameters, byte_valued, raw)
+#   byte_valued: the low 8 bits are meaningful on their own (allowed in direct models)
+#   raw:         small values that can select a table row without hashing
+FEATURES: Dict[str, Tuple[int, int, bool, bool]] = {
+    "byte": (K.F_BYTE, 2, True, True),
+    "word": (K.F_WORD, 0, False, False),
+    "pword": (K.F_PWORD, 0, False, False),
+    "col": (K.F_COL, 0, True, True),
+    "above": (K.F_ABOVE, 1, True, True),
+    "posmod": (K.F_POSMOD, 1, False, True),
+    "ebyte": (K.F_EBYTE, 0, False, True),
+    "mlen": (K.F_MLEN, 0, True, True),
+    "const": (K.F_CONST, 1, False, False),
+    "class": (K.F_CLASS, 1, True, True),
+    "field": (K.F_FIELD, 1, True, True),
+    "pword2": (K.F_PWORD2, 0, False, False),
+    "line": (K.F_LINE, 1, False, False),
+    "ind1": (K.F_IND1, 0, False, False),
+    "ind2": (K.F_IND2, 0, False, False),
+    "delta": (K.F_DELTA, 2, True, True),
 }
 _FEATURE_BY_ID = {v[0]: k for k, v in FEATURES.items()}
 
@@ -81,12 +91,16 @@ MAX_TERMS = 8
 MAX_MATCH = 2
 MAX_MIXERS = 8
 MAX_APMS = 4
+MAX_DISTINCT_FEATURES = 200
 MIN_HASH_BITS = 6
 MAX_HASH_BITS = 24
 MAX_DISTANCE = 65535
 MAX_SELECTOR_SETS = 1 << 20          # weight sets per mixer
 MAX_APM_DIRECT = 1024
 DEFAULT_MEMORY_LIMIT = 2 << 30       # refuse to build models larger than this unless told otherwise
+
+SIZE_SLACK = 2                       # buckets = input length / 4 unless the recipe asks for fewer
+MAX_SHRINK = 15
 
 
 class RecipeError(ValueError):
@@ -106,6 +120,12 @@ def _int(v: Any, lo: int, hi: int, what: str) -> int:
     return v
 
 
+def _pow2(v: int, what: str) -> int:
+    if v & (v - 1):
+        raise RecipeError(f"{what}: {v} is not a power of two")
+    return v
+
+
 def _norm_term(term: Any, what: str) -> List[Any]:
     if isinstance(term, str):
         term = [term]
@@ -114,7 +134,7 @@ def _norm_term(term: Any, what: str) -> List[Any]:
     name = term[0]
     if name not in FEATURES:
         raise RecipeError(f"{what}: unknown context feature {name!r}")
-    _fid, npar, _ = FEATURES[name]
+    npar = FEATURES[name][1]
     args = list(term[1:])
     if name == "byte":
         if len(args) == 1:
@@ -136,6 +156,14 @@ def _norm_term(term: Any, what: str) -> List[Any]:
         return [name, _int(args[0], 1, MAX_DISTANCE, f"{what}: class distance")]
     if name == "field":
         return [name, _int(args[0], 0, 4, f"{what}: field delimiter")]
+    if name == "line":
+        return [name, _int(args[0], 1, 16, f"{what}: line prefix length")]
+    if name == "delta":
+        a = _int(args[0], 1, MAX_DISTANCE, f"{what}: delta distance")
+        b = _int(args[1], 1, MAX_DISTANCE, f"{what}: delta distance")
+        if a == b:
+            raise RecipeError(f"{what}: delta needs two different distances")
+        return [name, a, b]
     return [name]
 
 
@@ -153,15 +181,18 @@ def _byte_valued(ctx: List[List[Any]]) -> bool:
     return all(FEATURES[t[0]][2] for t in ctx)
 
 
+def _keys(d: Any, allowed: set, what: str) -> None:
+    if not isinstance(d, dict):
+        raise RecipeError(f"{what}: must be a dict")
+    extra = set(d) - allowed
+    if extra:
+        raise RecipeError(f"{what}: unknown key(s) {sorted(extra)}")
+
+
 def validate(recipe: Dict[str, Any]) -> Dict[str, Any]:
     """Check a recipe and return a normalised deep copy with all defaults filled in."""
-    if not isinstance(recipe, dict):
-        raise RecipeError("a recipe must be a dict")
-    known = {"name", "description", "models", "match", "mixers", "final", "apms", "mix_weight",
-             "lr", "lr2", "winit", "wordmode", "verify", "states"}
-    extra = set(recipe) - known
-    if extra:
-        raise RecipeError(f"unknown recipe key(s): {sorted(extra)}")
+    _keys(recipe, {"name", "description", "models", "match", "mixers", "final", "apms", "mix_weight",
+                   "lr", "lr2", "winit", "wordmode", "verify", "states"}, "recipe")
     out: Dict[str, Any] = {}
     if "name" in recipe:
         out["name"] = str(recipe["name"])[:64]
@@ -174,10 +205,7 @@ def validate(recipe: Dict[str, Any]) -> Dict[str, Any]:
     nm = []
     for i, m in enumerate(models):
         what = f"models[{i}]"
-        if not isinstance(m, dict):
-            raise RecipeError(f"{what}: must be a dict")
-        if set(m) - {"ctx", "bits", "limit", "direct"}:
-            raise RecipeError(f"{what}: unknown key(s) {sorted(set(m) - {'ctx', 'bits', 'limit', 'direct'})}")
+        _keys(m, {"ctx", "bits", "limit", "direct"}, what)
         ctx = _norm_ctx(m.get("ctx"), what)
         direct = bool(m.get("direct", False))
         if direct and (len(ctx) > 2 or not _byte_valued(ctx)):
@@ -187,16 +215,15 @@ def validate(recipe: Dict[str, Any]) -> Dict[str, Any]:
         nm.append({"ctx": ctx, "bits": bits, "limit": limit, "direct": direct})
     out["models"] = nm
 
-    match = recipe.get("match", [{"minlen": 6, "bits": 20, "rate": 6}])
+    match = recipe.get("match", [{"minlen": 6, "bits": 22, "rate": 6}])
     if not isinstance(match, (list, tuple)) or len(match) > MAX_MATCH:
         raise RecipeError(f"'match' must be a list of at most {MAX_MATCH} entries")
     mm = []
     for i, m in enumerate(match):
         what = f"match[{i}]"
-        if not isinstance(m, dict) or set(m) - {"minlen", "bits", "rate"}:
-            raise RecipeError(f"{what}: must be a dict with minlen/bits/rate")
+        _keys(m, {"minlen", "bits", "rate"}, what)
         mm.append({"minlen": _int(m.get("minlen", 6), 2, 32, f"{what}: minlen"),
-                   "bits": _int(m.get("bits", 20), 8, MAX_HASH_BITS, f"{what}: bits"),
+                   "bits": _int(m.get("bits", 22), 8, MAX_HASH_BITS, f"{what}: bits"),
                    "rate": _int(m.get("rate", 6), 2, 10, f"{what}: rate")})
     out["match"] = mm
 
@@ -206,13 +233,12 @@ def validate(recipe: Dict[str, Any]) -> Dict[str, Any]:
     ns = []
     for i, s in enumerate(mixers):
         what = f"mixers[{i}]"
-        if not isinstance(s, dict) or set(s) - {"ctx", "size", "bit"}:
-            raise RecipeError(f"{what}: must be a dict with ctx/size/bit")
+        _keys(s, {"ctx", "size", "bit"}, what)
         ctx = _norm_ctx(s.get("ctx"), what)
         bit = s.get("bit", "c0")
-        if bit not in BIT_KINDS:
+        if not isinstance(bit, str) or bit not in BIT_KINDS:
             raise RecipeError(f"{what}: 'bit' must be one of {sorted(BIT_KINDS)}")
-        size = _int(s.get("size", 256 if ctx else 1), 1, 65536, f"{what}: size")
+        size = _pow2(_int(s.get("size", 256 if ctx else 1), 1, 65536, f"{what}: size"), f"{what}: size")
         if not ctx:
             size = 1
         if size * _BIT_MULT[BIT_KINDS[bit]] > MAX_SELECTOR_SETS:
@@ -221,7 +247,7 @@ def validate(recipe: Dict[str, Any]) -> Dict[str, Any]:
     out["mixers"] = ns
 
     final = recipe.get("final", "none")
-    if final not in FINAL_KINDS:
+    if not isinstance(final, str) or final not in FINAL_KINDS:
         raise RecipeError(f"'final' must be one of {sorted(FINAL_KINDS)}")
     out["final"] = final
 
@@ -231,16 +257,14 @@ def validate(recipe: Dict[str, Any]) -> Dict[str, Any]:
     na = []
     for i, a in enumerate(apms):
         what = f"apms[{i}]"
-        if not isinstance(a, dict) or set(a) - {"ctx", "size", "rate", "weight", "hashed"}:
-            raise RecipeError(f"{what}: must be a dict with ctx/size/rate/weight/hashed")
+        _keys(a, {"ctx", "size", "rate", "weight", "hashed"}, what)
         ctx = _norm_ctx(a.get("ctx"), what)
         hashed = bool(a.get("hashed", False))
         if hashed:
-            size = _int(a.get("size", 65536), 256, 1 << 22, f"{what}: size")
-            if size & (size - 1):
-                raise RecipeError(f"{what}: a hashed APM size must be a power of two")
+            size = _pow2(_int(a.get("size", 65536), 256, 1 << 22, f"{what}: size"), f"{what}: size")
         else:
-            size = _int(a.get("size", 256 if ctx else 1), 1, MAX_APM_DIRECT, f"{what}: size")
+            size = _pow2(_int(a.get("size", 256 if ctx else 1), 1, MAX_APM_DIRECT, f"{what}: size"),
+                         f"{what}: size")
             if not ctx:
                 size = 1
         na.append({"ctx": ctx, "size": size,
@@ -254,7 +278,7 @@ def validate(recipe: Dict[str, Any]) -> Dict[str, Any]:
         raise RecipeError("mix_weight plus the APM weights must add up to 16")
     out["mix_weight"] = mix_weight
 
-    lr = recipe.get("lr", [56, 20, 12])
+    lr = recipe.get("lr", [112, 112, 0])
     if not isinstance(lr, (list, tuple)) or len(lr) != 3:
         raise RecipeError("'lr' must be [start, end, shift]")
     lr_start = _int(lr[0], 1, 1024, "lr start")
@@ -268,8 +292,7 @@ def validate(recipe: Dict[str, Any]) -> Dict[str, Any]:
     out["verify"] = _int(recipe.get("verify", 400), 32, 65535, "verify")
 
     st = recipe.get("states", {})
-    if not isinstance(st, dict) or set(st) - {"cap", "lb_total", "seq_len"}:
-        raise RecipeError("'states' must be a dict with cap/lb_total/seq_len")
+    _keys(st, {"cap", "lb_total", "seq_len"}, "states")
     cap = st.get("cap", list(tables.DEFAULT_STATE_PARAMS[0]))
     if not isinstance(cap, (list, tuple)) or not (1 <= len(cap) <= 16):
         raise RecipeError("states.cap must be a list of 1..16 integers")
@@ -281,7 +304,34 @@ def validate(recipe: Dict[str, Any]) -> Dict[str, Any]:
     except ValueError as exc:
         raise RecipeError(str(exc)) from None
     out["states"] = {"cap": cap, "lb_total": lb_total, "seq_len": seq_len}
+
+    if len(_distinct_features(out)) > MAX_DISTINCT_FEATURES:
+        raise RecipeError(f"more than {MAX_DISTINCT_FEATURES} distinct context terms")
     return out
+
+
+def _all_contexts(r: Dict[str, Any]) -> List[List[List[Any]]]:
+    return [m["ctx"] for m in r["models"]] + [s["ctx"] for s in r["mixers"]] + [a["ctx"] for a in r["apms"]]
+
+
+def _term_key(term: List[Any]) -> Tuple[int, int, int]:
+    fid = FEATURES[term[0]][0]
+    a = term[1] if len(term) > 1 else 0
+    b = term[2] if len(term) > 2 else 0
+    if term[0] == "above":
+        a += 8
+    return fid, a, b
+
+
+def _distinct_features(r: Dict[str, Any]) -> Dict[Tuple[int, int, int], int]:
+    """Every distinct context term of a recipe -> its slot in the feature table."""
+    seen: Dict[Tuple[int, int, int], int] = {}
+    for ctx in _all_contexts(r):
+        for term in ctx:
+            key = _term_key(term)
+            if key not in seen:
+                seen[key] = len(seen)
+    return seen
 
 
 # ---------------------------------------------------------------------------
@@ -314,8 +364,7 @@ def _get_varint(data: bytes, pos: int) -> Tuple[int, int]:
 def _put_ctx(buf: bytearray, ctx: List[List[Any]]) -> None:
     buf.append(len(ctx))
     for t in ctx:
-        fid, npar, _ = FEATURES[t[0]]
-        buf.append(fid)
+        buf.append(FEATURES[t[0]][0])
         if t[0] == "above":
             _put_varint(buf, t[1] + 8)
         else:
@@ -349,7 +398,7 @@ def _get_ctx(data: bytes, pos: int) -> Tuple[List[List[Any]], int]:
 
 
 def to_bytes(recipe: Dict[str, Any]) -> bytes:
-    """Serialise a recipe compactly (typically 40-120 bytes)."""
+    """Serialise a recipe compactly (typically 60-150 bytes)."""
     r = validate(recipe)
     buf = bytearray([RECIPE_FORMAT])
     buf.append(len(r["models"]))
@@ -386,68 +435,74 @@ def to_bytes(recipe: Dict[str, Any]) -> bytes:
 def from_bytes(data: bytes) -> Dict[str, Any]:
     """Inverse of :func:`to_bytes`; validates everything it reads."""
     data = bytes(data)
-    try:
-        if not data or data[0] != RECIPE_FORMAT:
-            raise RecipeError("unsupported recipe format")
-        pos = 1
-        r: Dict[str, Any] = {}
+    if not data or data[0] != RECIPE_FORMAT:
+        raise RecipeError("unsupported recipe format")
+    pos = 1
+    r: Dict[str, Any] = {}
 
-        def byte() -> int:
-            nonlocal pos
-            if pos >= len(data):
-                raise RecipeError("truncated recipe")
-            pos += 1
-            return data[pos - 1]
+    def byte() -> int:
+        nonlocal pos
+        if pos >= len(data):
+            raise RecipeError("truncated recipe")
+        pos += 1
+        return data[pos - 1]
 
-        models = []
-        for _ in range(byte()):
-            direct = byte()
-            bits = byte()
-            limit, pos = _get_varint(data, pos)
-            ctx, pos = _get_ctx(data, pos)
-            models.append({"ctx": ctx, "bits": bits, "limit": limit, "direct": bool(direct)})
-        r["models"] = models
-        match = []
-        for _ in range(byte()):
-            match.append({"minlen": byte(), "bits": byte(), "rate": byte()})
-        r["match"] = match
-        mixers = []
-        for _ in range(byte()):
-            bit = byte()
-            size, pos = _get_varint(data, pos)
-            ctx, pos = _get_ctx(data, pos)
-            if bit not in _BIT_KIND_NAMES:
-                raise RecipeError("bad mixer bit kind")
-            mixers.append({"ctx": ctx, "size": size, "bit": _BIT_KIND_NAMES[bit]})
-        r["mixers"] = mixers
-        final = byte()
-        if final not in _FINAL_NAMES:
-            raise RecipeError("bad final selector")
-        r["final"] = _FINAL_NAMES[final]
-        apms = []
-        for _ in range(byte()):
-            hashed = byte()
-            size, pos = _get_varint(data, pos)
-            rate = byte()
-            weight = byte()
-            ctx, pos = _get_ctx(data, pos)
-            apms.append({"ctx": ctx, "size": size, "rate": rate, "weight": weight, "hashed": bool(hashed)})
-        r["apms"] = apms
-        r["mix_weight"] = byte()
-        vals = []
-        for _ in range(7):
-            v, pos = _get_varint(data, pos)
-            vals.append(v)
-        r["lr"] = vals[0:3]
-        r["lr2"], r["winit"], r["wordmode"], r["verify"] = vals[3:7]
-        ncap = byte()
-        cap = [byte() for _ in range(ncap)]
-        r["states"] = {"cap": cap, "lb_total": byte(), "seq_len": byte()}
-        if pos != len(data):
-            raise RecipeError("trailing bytes after recipe")
-    except IndexError:
-        raise RecipeError("truncated recipe") from None
-    return validate(r)
+    def flag() -> bool:
+        v = byte()
+        if v > 1:
+            raise RecipeError("bad flag in recipe")
+        return bool(v)
+
+    models = []
+    for _ in range(byte()):
+        direct = flag()
+        bits = byte()
+        limit, pos = _get_varint(data, pos)
+        ctx, pos = _get_ctx(data, pos)
+        models.append({"ctx": ctx, "bits": bits, "limit": limit, "direct": direct})
+    r["models"] = models
+    match = []
+    for _ in range(byte()):
+        match.append({"minlen": byte(), "bits": byte(), "rate": byte()})
+    r["match"] = match
+    mixers = []
+    for _ in range(byte()):
+        bit = byte()
+        size, pos = _get_varint(data, pos)
+        ctx, pos = _get_ctx(data, pos)
+        if bit not in _BIT_KIND_NAMES:
+            raise RecipeError("bad mixer bit kind")
+        mixers.append({"ctx": ctx, "size": size, "bit": _BIT_KIND_NAMES[bit]})
+    r["mixers"] = mixers
+    final = byte()
+    if final not in _FINAL_NAMES:
+        raise RecipeError("bad final selector")
+    r["final"] = _FINAL_NAMES[final]
+    apms = []
+    for _ in range(byte()):
+        hashed = flag()
+        size, pos = _get_varint(data, pos)
+        rate = byte()
+        weight = byte()
+        ctx, pos = _get_ctx(data, pos)
+        apms.append({"ctx": ctx, "size": size, "rate": rate, "weight": weight, "hashed": hashed})
+    r["apms"] = apms
+    r["mix_weight"] = byte()
+    vals = []
+    for _ in range(7):
+        v, pos = _get_varint(data, pos)
+        vals.append(v)
+    r["lr"] = vals[0:3]
+    r["lr2"], r["winit"], r["wordmode"], r["verify"] = vals[3:7]
+    ncap = byte()
+    cap = [byte() for _ in range(ncap)]
+    r["states"] = {"cap": cap, "lb_total": byte(), "seq_len": byte()}
+    if pos != len(data):
+        raise RecipeError("trailing bytes after recipe")
+    out = validate(r)
+    if to_bytes(out) != data:
+        raise RecipeError("recipe is not in canonical form")
+    return out
 
 
 def to_json(recipe: Dict[str, Any], indent: int = 2) -> str:
@@ -458,26 +513,26 @@ def from_json(text: str) -> Dict[str, Any]:
     return validate(json.loads(text))
 
 
+def _ctx_str(ctx: List[List[Any]]) -> str:
+    if not ctx:
+        return "-"
+    return " ".join(t[0] + ("(" + ",".join(str(a) for a in t[1:]) + ")" if len(t) > 1 else "") for t in ctx)
+
+
 def describe(recipe: Dict[str, Any]) -> str:
     """One line per component - handy for logs and for the evolution report."""
     r = validate(recipe)
-
-    def ctx_s(ctx):
-        if not ctx:
-            return "-"
-        return " ".join(t[0] + ("(" + ",".join(str(a) for a in t[1:]) + ")" if len(t) > 1 else "") for t in ctx)
-
     lines = []
     for i, m in enumerate(r["models"]):
         kind = "direct" if m["direct"] else f"hash 2^{m['bits']}"
-        lines.append(f"model {i:2d}: {ctx_s(m['ctx']):40s} [{kind}, limit {m['limit']}]")
+        lines.append(f"model {i:2d}: {_ctx_str(m['ctx']):44s} [{kind}, limit {m['limit']}]")
     for i, m in enumerate(r["match"]):
         lines.append(f"match {i}: minlen {m['minlen']}, 2^{m['bits']} slots, rate {m['rate']}")
     for i, s in enumerate(r["mixers"]):
-        lines.append(f"mixer {i}: weights chosen by {ctx_s(s['ctx'])} x {s['bit']} ({s['size']} sets)")
+        lines.append(f"mixer {i}: weights chosen by {_ctx_str(s['ctx'])} x {s['bit']} ({s['size']} sets)")
     lines.append(f"final mixer selector: {r['final']}")
     for i, a in enumerate(r["apms"]):
-        lines.append(f"apm {i}: {ctx_s(a['ctx'])} ({'hashed ' if a['hashed'] else ''}{a['size']}), "
+        lines.append(f"apm {i}: {_ctx_str(a['ctx'])} ({'hashed ' if a['hashed'] else ''}{a['size']}), "
                      f"rate {a['rate']}, weight {a['weight']}/16")
     lines.append(f"mixer output weight {r['mix_weight']}/16; lr {r['lr']}, lr2 {r['lr2']}, winit {r['winit']}, "
                  f"wordmode {r['wordmode']}")
@@ -490,38 +545,6 @@ def describe(recipe: Dict[str, Any]) -> str:
 
 def _ceil_log2(n: int) -> int:
     return max(0, (max(1, n) - 1).bit_length())
-
-
-def _ctx_array(ctxs: List[List[List[Any]]]) -> Tuple[np.ndarray, np.ndarray]:
-    nt = np.array([len(c) for c in ctxs], np.int64) if ctxs else np.zeros(0, np.int64)
-    maxt = max([1] + [len(c) for c in ctxs])
-    terms = np.zeros((max(1, len(ctxs)), maxt, 3), np.int64)
-    for i, ctx in enumerate(ctxs):
-        for t, term in enumerate(ctx):
-            fid = FEATURES[term[0]][0]
-            a = term[1] if len(term) > 1 else 0
-            b = term[2] if len(term) > 2 else 0
-            if term[0] == "above":
-                a += 8
-            terms[i, t, 0] = fid
-            terms[i, t, 1] = a
-            terms[i, t, 2] = b
-    return nt, terms
-
-
-class Compiled:
-    """A recipe instantiated for one input length: configuration + fresh model state."""
-
-    __slots__ = ("P", "args", "memory")
-
-    def __init__(self, P, args, memory):
-        self.P = P
-        self.args = args
-        self.memory = memory
-
-
-SIZE_SLACK = 2          # buckets = input length / 4 unless the recipe asks for fewer
-MAX_SHRINK = 15
 
 
 def hash_bits_for(max_bits: int, n: int, shrink: int = 0) -> int:
@@ -539,6 +562,10 @@ def match_bits_for(max_bits: int, n: int, shrink: int = 0) -> int:
     return max(8, min(int(max_bits), _ceil_log2(n)) - int(shrink))
 
 
+def _uses_ind(r: Dict[str, Any]) -> bool:
+    return any(t[0] in ("ind1", "ind2") for ctx in _all_contexts(r) for t in ctx)
+
+
 def memory_estimate(recipe: Dict[str, Any], n: int, shrink: int = 0, *, validated: bool = False) -> int:
     """Bytes of model state needed to code ``n`` bytes with ``recipe``."""
     r = recipe if validated else validate(recipe)
@@ -550,12 +577,44 @@ def memory_estimate(recipe: Dict[str, Any], n: int, shrink: int = 0, *, validate
             total += (1 << hash_bits_for(m["bits"], n, shrink)) * 16
     for m in r["match"]:
         total += (1 << match_bits_for(m["bits"], n, shrink)) * 4
-    nin = len(r["models"]) + len(r["match"]) + 1
+    ninp = (len(r["models"]) + len(r["match"]) + 1 + 7) & ~7
     for s in r["mixers"]:
-        total += s["size"] * _BIT_MULT[BIT_KINDS[s["bit"]]] * nin * 4
+        total += s["size"] * _BIT_MULT[BIT_KINDS[s["bit"]]] * ninp * 4
     for a in r["apms"]:
         total += (a["size"] if a["hashed"] else a["size"] * 256) * 33 * 2
+    if _uses_ind(r):
+        total += K.IND_SIZE * 4
     return total
+
+
+class Compiled:
+    """A recipe instantiated for one input length: configuration + fresh model state."""
+
+    __slots__ = ("P", "args", "memory")
+
+    def __init__(self, P, args, memory):
+        self.P = P
+        self.args = args
+        self.memory = memory
+
+
+def _aligned_zeros(size: int) -> np.ndarray:
+    """A zeroed uint8 array whose start is 64-byte aligned (buckets then share cache lines)."""
+    base = np.zeros(size + 64, np.uint8)
+    shift = (-base.ctypes.data) % 64
+    return base[shift:shift + size]
+
+
+def _term_table(ctxs: List[List[List[Any]]], slots: Dict[Tuple[int, int, int], int]):
+    nt = np.zeros(max(1, len(ctxs)), np.int64)
+    raw = np.zeros(max(1, len(ctxs)), np.int64)
+    terms = np.zeros((max(1, len(ctxs)), max([1] + [len(c) for c in ctxs])), np.int64)
+    for i, ctx in enumerate(ctxs):
+        nt[i] = len(ctx)
+        raw[i] = 1 if len(ctx) == 1 and FEATURES[ctx[0][0]][3] else 0
+        for t, term in enumerate(ctx):
+            terms[i, t] = slots[_term_key(term)]
+    return nt, raw, terms
 
 
 def compile_recipe(recipe: Dict[str, Any], n: int, shrink: int = 0, *, validated: bool = False,
@@ -573,24 +632,35 @@ def compile_recipe(recipe: Dict[str, Any], n: int, shrink: int = 0, *, validated
 
     # direct models first: the kernel indexes them differently
     models = [m for m in r["models"] if m["direct"]] + [m for m in r["models"] if not m["direct"]]
+    mixers = r["mixers"]
+    apms = r["apms"]
+    slots = _distinct_features({"models": models, "mixers": mixers, "apms": apms})
+    nf = len(slots)
+    fdef = np.zeros((max(1, nf), 3), np.int64)
+    for key, idx in slots.items():
+        fdef[idx] = key
+    fv = np.zeros(max(1, nf), np.int64)
+    use_ind = _uses_ind(r)
+    ind = np.zeros(K.IND_SIZE if use_ind else 1, np.int32)
+
     nd = sum(1 for m in models if m["direct"])
     nmod = len(models)
-    m_bits = np.zeros(nmod, np.int64)
+    m_mask = np.zeros(nmod, np.int64)
     m_off = np.zeros(nmod, np.int64)
     m_lim = np.array([m["limit"] for m in models], np.int64)
     off = 0
     for i, m in enumerate(models):
         m_off[i] = off
         if m["direct"]:
-            m_bits[i] = 8 * len(m["ctx"])
-            off += (1 << int(m_bits[i])) * 256
+            bits = 8 * len(m["ctx"])
+            off += (1 << bits) * 256
         else:
-            m_bits[i] = hash_bits_for(m["bits"], n, shrink)
-            off += (1 << int(m_bits[i])) * 16
-    T = np.zeros(off, np.uint8)
-    m_nt, m_terms = _ctx_array([m["ctx"] for m in models])
-    sm_p = np.tile(sm.init_p, (nmod, 1)).astype(np.int32)
-    sm_n = np.zeros((nmod, 256), np.int32)
+            bits = hash_bits_for(m["bits"], n, shrink)
+            off += (1 << bits) * 16
+        m_mask[i] = (1 << bits) - 1
+    T = _aligned_zeros(off)
+    m_nt, _unused, m_terms = _term_table([m["ctx"] for m in models], slots)
+    smt = (np.tile(sm.init_p, nmod).astype(np.uint32) << np.uint32(10))
 
     nmm = len(r["match"])
     mm_cfg = np.zeros((max(1, nmm), 4), np.int64)
@@ -606,34 +676,37 @@ def compile_recipe(recipe: Dict[str, Any], n: int, shrink: int = 0, *, validated
     mm_st = np.zeros((max(1, nmm), 6), np.int64)
 
     nin = nmod + nmm + 1
-    sels = r["mixers"]
-    nk = len(sels)
-    s_nt, s_terms = _ctx_array([s["ctx"] for s in sels])
-    s_nb = np.array([s["size"] for s in sels], np.int64)
-    s_bk = np.array([BIT_KINDS[s["bit"]] for s in sels], np.int64)
+    ninp = (nin + 7) & ~7           # weight sets are padded to a multiple of 8 inputs
+    nk = len(mixers)
+    s_nt, s_raw, s_terms = _term_table([s["ctx"] for s in mixers], slots)
+    s_mask = np.array([s["size"] - 1 for s in mixers], np.int64)
+    s_bk = np.array([BIT_KINDS[s["bit"]] for s in mixers], np.int64)
     s_off = np.zeros(nk, np.int64)
     off = 0
-    for k, s in enumerate(sels):
+    for k, s in enumerate(mixers):
         s_off[k] = off
-        off += s["size"] * _BIT_MULT[BIT_KINDS[s["bit"]]] * nin
+        off += s["size"] * _BIT_MULT[BIT_KINDS[s["bit"]]] * ninp
     W = np.full(off, r["winit"], np.int32)
     W2 = np.full(256 * nk, 65536 // nk, np.int32)
 
-    apms = r["apms"]
     na = len(apms)
-    a_nt, a_terms = _ctx_array([a["ctx"] for a in apms])
-    a_nb = np.array([a["size"] for a in apms], np.int64) if na else np.zeros(1, np.int64)
-    a_kind = np.array([1 if a["hashed"] else 0 for a in apms], np.int64) if na else np.zeros(1, np.int64)
-    a_rate = np.array([a["rate"] for a in apms], np.int64) if na else np.zeros(1, np.int64)
-    a_wt = np.array([a["weight"] for a in apms], np.int64) if na else np.zeros(1, np.int64)
+    a_nt, a_raw, a_terms = _term_table([a["ctx"] for a in apms], slots)
+    a_mask = np.zeros(max(1, na), np.int64)
+    a_kind = np.zeros(max(1, na), np.int64)
+    a_rate = np.zeros(max(1, na), np.int64)
+    a_wt = np.zeros(max(1, na), np.int64)
     a_off = np.zeros(max(1, na), np.int64)
     sq = tables.squash()
     base = np.array([int(sq[min(4095, max(1, j * 128))]) for j in range(33)], np.uint16)
     off = 0
     for k, a in enumerate(apms):
+        a_mask[k] = a["size"] - 1
+        a_kind[k] = 1 if a["hashed"] else 0
+        a_rate[k] = a["rate"]
+        a_wt[k] = a["weight"]
         a_off[k] = off
         off += (a["size"] if a["hashed"] else a["size"] * 256) * 33
-    A = np.tile(base, max(1, off // 33)).astype(np.uint16) if off else np.zeros(33, np.uint16)
+    A = np.tile(base, max(1, off // 33)).astype(np.uint16)
 
     P = np.zeros(K.P_SIZE, np.int64)
     P[K.P_ND] = nd
@@ -648,17 +721,22 @@ def compile_recipe(recipe: Dict[str, Any], n: int, shrink: int = 0, *, validated
     P[K.P_W_MIX] = r["mix_weight"]
     P[K.P_VERIFY] = r["verify"]
     P[K.P_WORDMODE] = r["wordmode"]
+    P[K.P_NF] = nf
+    P[K.P_USE_IND] = 1 if use_ind else 0
+    P[K.P_NINP] = ninp
 
     scratch = (np.zeros(nmod, np.int64), np.zeros(nmod, np.int64), np.zeros(nmod, np.int64),
-               np.zeros(nin, np.int32), np.zeros(nk, np.int64), np.zeros(nk, np.int64),
+               np.zeros(nmod, np.int64), np.zeros(ninp, np.int32), np.zeros(nk, np.int64), np.zeros(nk, np.int64),
                np.zeros(nk, np.int32), np.zeros(nk, np.int64),
                np.zeros(max(1, na), np.int64), np.zeros(max(1, na), np.int64),
                np.zeros(K.FS_SIZE, np.int64))
-    args = (T, m_bits, m_off, m_nt, m_lim, m_terms, sm_p, sm_n,
-            sm.nex, sm.prio, tables.stretch(), sq, tables.recip(), tables.byte_classes(),
+    args = (fdef, fv, ind,
+            T, m_mask, m_off, m_nt, m_lim, m_terms, smt,
+            np.ascontiguousarray(sm.nex.reshape(-1)), sm.prio, tables.stretch(), sq, tables.recip(),
+            tables.byte_classes(),
             MT, mm_cfg, mm_p, mm_st,
-            W, s_nt, s_terms, s_nb, s_bk, s_off, W2,
-            A, a_nt, a_terms, a_nb, a_kind, a_rate, a_wt, a_off) + scratch
+            W, s_nt, s_raw, s_terms, s_mask, s_bk, s_off, W2,
+            A, a_nt, a_raw, a_terms, a_mask, a_kind, a_rate, a_wt, a_off) + scratch
     return Compiled(P, args, need)
 
 
