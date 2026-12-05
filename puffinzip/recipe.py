@@ -370,7 +370,7 @@ def _get_varint(data: bytes, pos: int) -> Tuple[int, int]:
     v = 0
     shift = 0
     while True:
-        if pos >= len(data) or shift > 35:
+        if pos >= len(data) or shift > 28:
             raise RecipeError("truncated or malformed recipe")
         b = data[pos]
         pos += 1

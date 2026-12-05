@@ -111,3 +111,19 @@ def test_state_arrays_cover_everything_that_changes():
         if i in recipe.STATE_INDEX or i >= scratch_from or i == 1:      # 1 = fv, the feature scratch table
             continue
         assert not changed, f"kernel modified argument {i}, which is not part of the saved state"
+
+
+def test_recipe_examples_in_the_documentation_are_valid():
+    import json
+    import os
+    import re
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(root, "docs", "HOW_IT_WORKS.md")
+    with open(path, encoding="utf-8") as fh:
+        blocks = re.findall(r"```json\n(.*?)```", fh.read(), re.S)
+    assert blocks, "the guide should show at least one recipe"
+    for block in blocks:
+        rec = recipe.validate(json.loads(block))
+        comp = recipe.compile_recipe(rec, 1000, 0, validated=True)
+        assert comp.memory > 0

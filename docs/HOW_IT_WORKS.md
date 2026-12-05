@@ -1,0 +1,467 @@
+# How PuffinZip works
+
+This guide assumes no background in data compression. It explains the one idea
+the whole compressor is built on, why the first version of this project could
+not get files below half their size, and what each part of the new compressor
+does. The code lives in the [`puffinzip/`](../puffinzip) folder; file names in
+`code font` point at the place where each idea is implemented.
+
+Measured results are in [RESULTS.md](RESULTS.md). The exact file format is in
+[FORMAT.md](FORMAT.md).
+
+---
+
+## 1. The one idea: compression is prediction
+
+Try to guess the next letter:
+
+    The quick brown fo_
+
+You are almost certain it is `x`. Now try this one:
+
+    q8#Zv!m2_
+
+No idea. That difference *is* compression. Whatever you can predict does not
+need to be written down in full, because the reader could have guessed it too.
+
+Claude Shannon made this exact in 1948: if an event has probability `p`, the
+cheapest possible way to write it down costs
+
+    cost in bits = log2(1 / p)
+
+| the predictor says the next bit is right with probability | cost of that bit |
+|---:|---:|
+| 50 % (a coin flip, no idea) | 1.000 bit |
+| 90 % | 0.152 bit |
+| 99 % | 0.0145 bit |
+| 1 % (it was confidently wrong) | 6.64 bits |
+
+So a hundred bits that are each predicted with 99 % confidence cost about one
+and a half bits in total. And a confident wrong guess is expensive, which is
+why a good predictor must also know *how sure* it is.
+
+Every compressor is therefore two things:
+
+1. a **predictor** that, before each piece of data, says how likely each
+   possibility is, and
+2. a **coder** that turns those probabilities into as few bits as possible.
+
+Part 2 is a solved problem (section 3). All the difference between a weak
+compressor and a strong one is in part 1. PuffinZip spends its effort there.
+
+Two consequences worth knowing:
+
+* **Random data cannot be compressed.** Nothing about it is predictable, so
+  every bit costs one bit. Already-compressed files (zip, jpg, mp4) look
+  random and will not shrink again. PuffinZip notices this and stores such
+  data as it is, with a few bytes of overhead.
+* **No compressor shrinks everything.** There are more possible files of 1000
+  bytes than files shorter than 1000 bytes, so some inputs must grow. A good
+  compressor makes the files people really have smaller, and the rest only a
+  few bytes larger.
+
+---
+
+## 2. Why the first PuffinZipAI could not get below half
+
+The original system (still in this repository under `puffinzip_ai/`) trained
+agents to choose between a handful of methods: run-length encoding (RLE) in a
+few variants, and pipelines of transforms such as BWT, move-to-front and
+delta. Measured in real bytes on real files, the best of those methods gave:
+
+| file | RLE | best pipeline | gzip | xz |
+|---|---:|---:|---:|---:|
+| Python source, 103 KB | 85.0 % | 76.8 % | 21.1 % | 19.2 % |
+| English text, 35 KB | 99.7 % | 100.3 % | 34.5 % | 32.6 % |
+| JSON, 8 KB | 96.1 % | 49.4 % | 18.7 % | 17.3 % |
+| JavaScript, 51 KB | 82.2 % | 81.1 % | 21.9 % | 20.9 % |
+| Markdown, 137 KB | 98.8 % | 99.6 % | 33.3 % | 29.4 % |
+| HTML, 37 KB | 73.2 % | 60.2 % | 17.2 % | 16.1 % |
+
+(compressed size as a percentage of the original; lower is better)
+
+"It wasn't even getting half" was an accurate observation. The reasons are
+structural, so no amount of training could have fixed them:
+
+1. **Run-length encoding only shortens repeats of one character**
+   (`aaaaaa` → `6a`). Real files hardly contain such runs. Their redundancy
+   is of a different kind: words that come back, syntax, fields that follow
+   a pattern.
+2. **Transforms rearrange data; they do not shrink it.** BWT, move-to-front
+   and delta coding make data *more predictable* (many small numbers, many
+   repeats). Something then has to turn "more predictable" into "fewer
+   bits". That something is an entropy coder (section 3), and the pipelines
+   did not have one.
+3. **The agents could only pick a method for a whole input.** Choosing among
+   five methods can never be better than the best of the five.
+4. **The training data hid the problem.** The benchmark strings were
+   synthetic and full of long runs of digits, which is the one case where RLE
+   shines (0.1 % on those, 85 % on real source code).
+
+What was right about the original project, and is kept: describing a
+compression method as a *recipe*, improving recipes by *evolution*, and
+judging everything against real compressors on a *gold standard* benchmark.
+The new compressor keeps all three and replaces the part underneath.
+
+---
+
+## 3. Turning predictions into bits: arithmetic coding
+
+How can a bit cost 0.0145 bits? You cannot write a fraction of a bit, but you
+can let many predictions share the output. Arithmetic coding does it like
+this.
+
+Picture the number line from 0 to 1. To encode a bit, split the current range
+in two parts whose sizes match the prediction, and keep the part that belongs
+to the bit that really occurred. Then repeat inside that part.
+
+Example: the predictor says "80 % chance of a 1" three times, and the bits are
+1, 1, 0.
+
+    start          [0.000, 1.000)
+    bit 1 (80 %)   [0.000, 0.800)     keep the lower 80 %
+    bit 1 (80 %)   [0.000, 0.640)     keep the lower 80 % of that
+    bit 0 (20 %)   [0.512, 0.640)     keep the upper 20 % of that
+
+Any number inside the final range identifies the three bits, for example
+0.5625, which is `0.1001` in binary. Likely bits shrink the range a little
+and cost little; unlikely bits shrink it a lot. The final width is
+0.8 × 0.8 × 0.2 = 0.128, and writing down a number that precise takes
+log2(1 / 0.128) ≈ 2.97 bits: exactly Shannon's cost.
+
+The decoder plays the same game in reverse. It has the number, asks the *same
+predictor* for the same 80 %, sees in which part the number lies, and so
+learns the bit. This is the key requirement of the whole design: **the decoder
+must be able to make exactly the same predictions as the encoder**, so a
+prediction may only depend on data that has already been decoded.
+
+In the code (`kernel.py`) the range is kept as two 48-bit integers, and
+probabilities are 16-bit integers. Whenever the top bytes of both ends agree,
+that byte is final and is written out. The loss compared with the theoretical
+minimum is far below 0.1 %.
+
+---
+
+## 4. The predictor
+
+PuffinZip predicts **one bit at a time**: for every bit of the file it
+produces a probability that the bit is a 1. Working with bits keeps each
+prediction a single number and lets every part of the model be small and
+fast. A byte is eight predictions in a row, each one knowing the bits of the
+byte seen so far.
+
+The method is called *context mixing*. It has three layers.
+
+### 4.1 Context models: "what happened the last time things looked like this?"
+
+A *context* is some part of what came before. The simplest useful one is the
+previous byte: after `q`, the next letter is very likely `u`. A context model
+keeps a table that answers "in this context, which bits followed before?"
+
+PuffinZip runs many such models side by side, each looking at the past
+through a different window:
+
+* the last 1, 2, 3, 4, 6 ... bytes (called order-1, order-2, ...): long
+  contexts are rare but very precise when they match;
+* the current word, and the word before it: text is made of words;
+* bytes with gaps between them (for example the bytes 2 and 3 positions
+  back, or 4 and 8 back): binary data has fields at fixed distances;
+* the column in the current line and the byte directly above: tables,
+  listings and images are two-dimensional;
+* and others, listed in `recipe.py`.
+
+For each context the table stores one byte, a *bit-history state*. It
+summarises which bits were seen in that context: roughly how many zeros and
+ones, and which came last (243 possible states, generated in `tables.py`). A
+second small table, which is learned while compressing, turns each state into
+a probability. This matters because the right probability for "seen 3 ones
+and no zeros" depends on the data: in some files that means 99 %, in others
+70 %. The model measures it instead of assuming it.
+
+Contexts are turned into table positions by hashing. Each slot carries a
+check value so that two different contexts landing on the same slot are
+usually noticed.
+
+### 4.2 The mixer: a small neural network that learns as it goes
+
+Now there are a dozen or more predictions for the same bit, and they
+disagree. Which one should be trusted? That depends on the file and even on
+the place within the file. The mixer learns it.
+
+Each prediction `p` is first *stretched*: `stretch(p) = ln(p / (1 - p))`.
+That turns probabilities into numbers where confident predictions are large
+(99 % → +4.6, 50 % → 0, 1 % → −4.6). The mixer computes a weighted sum and
+squashes it back into a probability:
+
+    p_final = squash( w1·stretch(p1) + w2·stretch(p2) + ... )
+    squash(x) = 1 / (1 + e^-x)
+
+After the real bit is known, every weight is nudged in the direction that
+would have made the prediction better:
+
+    w_i  +=  rate × (bit − p_final) × stretch(p_i)
+
+This is a one-neuron neural network trained by gradient descent, on the very
+file being compressed, one bit at a time. Models that are right gain weight;
+models that are wrong lose it. The decoder performs the same updates, so
+nothing about the weights has to be stored in the file.
+
+PuffinZip does not use one set of weights but several, chosen by small
+contexts (for example: which bit of the byte is being predicted, whether a
+long repeat is currently being followed, how many models recognise the
+current situation). Several such mixers run in parallel and a second, final
+mixer combines their outputs. This two-layer arrangement was worth about 2 %
+in experiments.
+
+### 4.3 Second opinions: probability refinement
+
+The mixer's output passes through one or more refinement stages (called APM
+or SSE). Each is a table indexed by a small context and by the probability
+itself. It learns corrections such as "when the model says 90 % in this
+context, it is really 96 %". Worth just under 1 %.
+
+### 4.4 The match model: long repeats
+
+One more predictor looks for the longest earlier occurrence of the bytes just
+seen and predicts that history repeats itself: the next byte will be the one
+that followed last time. The longer the match, the more confident it is. This
+handles long repeated passages that are beyond the reach of the fixed-length
+contexts.
+
+### 4.5 Putting it together
+
+For every bit:
+
+1. each context model looks up its state and gives a probability;
+2. the mixers combine them;
+3. the refinement stages adjust the result;
+4. the arithmetic coder spends `log2(1/p)` bits on the real bit;
+5. every table and weight involved is updated with the real bit.
+
+The decoder does exactly the same five steps, which is why decompression
+takes as long as compression. That is the price of this family of
+compressors (section 8).
+
+---
+
+## 5. Recipes: the model is data, not code
+
+Which contexts to use is the most important design decision, and the right
+answer differs between English text, source code, executables and images. So
+in PuffinZip the list of models is not written into the program. It is a
+*recipe*: a small piece of data that the kernel interprets.
+
+```json
+{
+  "models": [
+    {"ctx": [], "direct": true},
+    {"ctx": [["byte", 1]], "direct": true},
+    {"ctx": [["byte", 1], ["byte", 2]]},
+    {"ctx": [["word"], ["byte", 1]]},
+    {"ctx": [["col"], ["above", 0]]}
+  ],
+  "match": [{"minlen": 6}],
+  "mixers": [{"ctx": [], "bit": "c0"}, {"ctx": [["byte", 1]], "bit": "none"}],
+  "apms": [{"ctx": [["byte", 1]], "weight": 4}],
+  "mix_weight": 12
+}
+```
+
+Read it as: five context models (no context, the previous byte, the previous
+two bytes, the current word, the position in the line together with the byte
+above), one match model, two mixers and one refinement stage.
+
+    python -m puffinzip show            # list the built-in recipes
+    python -m puffinzip show text       # print one of them
+
+The built-in recipes are called *presets*: `text`, `binary`, `universal`,
+plus the small `fast` and `tiny`. By default the compressor tries the
+suitable ones on the file (or on a sample of it, if the file is large) and
+keeps whichever produces the fewest bytes.
+
+A custom recipe is stored inside the compressed file (about 100 bytes), so a
+file compressed with any recipe can always be decompressed without extra
+files.
+
+---
+
+## 6. Evolution: letting the computer design the model
+
+Because a recipe is data, a program can change it and see what happens. This
+is the part of the original PuffinZipAI idea that works well, once the score
+is honest:
+
+1. start from the current best recipes;
+2. make a changed copy: add a context model, remove one, change which bytes
+   a model looks at, change a mixer, a table size, a learning rate, or
+   combine parts of two good recipes;
+3. compress a set of sample files with it and count the **real output
+   bytes**;
+4. keep the change if the total got smaller, otherwise drop it;
+5. repeat for as long as you like.
+
+Details that keep the search honest and useful (`evolve.py`):
+
+* The score is the number of bytes actually produced. There is no proxy
+  measure that could be gamed.
+* Bigger models are slower, so the score includes a small penalty for model
+  size, and there is a hard limit. Otherwise evolution would simply keep
+  adding models.
+* A candidate that is clearly behind after the first few samples is
+  abandoned early, which lets the search try many more candidates.
+* The built-in presets were evolved on one set of files and are reported on
+  *different* files (the public benchmark sets). Tuning on the files you
+  report on would give flattering numbers that do not carry over.
+
+You can run it on your own data:
+
+    python -m puffinzip evolve folder_with_typical_files --minutes 30
+    python -m puffinzip compress --recipe evolved/best.json somefile
+
+If your files are all of one kind (logs of one program, one sensor format,
+one game's save files), a recipe evolved for them will usually beat the
+general presets.
+
+---
+
+## 7. Three helpers the encoder decides about
+
+These are decided once per file by the encoder, which is allowed to look at
+the whole input first. The decision is written into the file header, so the
+decoder just follows it. Each one is kept only if a trial shows that the
+output really gets smaller.
+
+**Record detection (2-D mode).** Images and tables of fixed-size records
+repeat with a fixed period: the pixel above is `width` bytes back. The
+encoder measures, for every distance at once, how often a byte equals the
+byte that far back (`analysis.py`). If one distance stands out, it is
+recorded as the record length, and the "column" and "byte above" contexts
+then refer to records instead of text lines. The same recipe becomes a 2-D
+model. On the scanned-fax image in the Canterbury benchmark this was the
+difference between losing to xz and beating it by a third.
+
+**The x86 filter.** Machine code contains many `CALL` instructions that
+store the *distance* to their target. Ten calls to one function from ten
+places have ten different byte patterns. The filter replaces distances by
+absolute addresses, so they become identical and predictable. The decoder
+undoes it exactly (`filters.py` explains why this is always reversible).
+
+**The primer.** A model that starts with empty tables knows nothing, so the
+first kilobytes of every file compress poorly, and small files are all
+"first kilobytes". For inputs up to 1 MiB the model therefore first reads a
+built-in 36 KB text containing typical English, other languages, source
+code in several programming languages, and common data formats
+(`primer.py`). Nothing is output for it. Encoder and decoder both do this,
+so both start with the same experience. A 92-byte English sentence shrinks
+to 26 bytes instead of 66, and typical 10 KB text files get 10-20 % smaller.
+
+---
+
+## 8. What it costs
+
+Context mixing buys compression with computing time.
+
+| | PuffinZip | xz -9 | zstd -19 |
+|---|---|---|---|
+| compress speed | about 0.3-0.7 MB/s per core | ~2-5 MB/s | ~3-10 MB/s |
+| decompress speed | same as compressing | ~100 MB/s | ~1000 MB/s |
+| memory | up to 512 MiB by default, the same to decompress | 65 MiB to decompress | ~10 MiB to decompress |
+
+(rough figures on one core of a current desktop; see RESULTS.md for measured
+values)
+
+* Files larger than 64 MiB are split into blocks that are compressed
+  independently, so several cores can work at once (`--threads`). Smaller
+  blocks (`--block-mb 16`) give more parallel speed and cost a few percent
+  of compression, because every block starts learning from scratch.
+* The speed above needs [Numba](https://numba.pydata.org), which compiles the
+  kernel to machine code (`pip install numba`). Without it the same code runs
+  in plain Python, about a thousand times slower. It produces exactly the
+  same bytes, so files are interchangeable.
+
+Use PuffinZip when size matters more than time: archives, backups you rarely
+read, sending something over a slow link, or simply to see how far prediction
+can go. Use zstd or xz when you need speed.
+
+---
+
+## 9. Honest limits
+
+* It does not compress what is already compressed or encrypted.
+* It is much slower than the standard tools, in both directions.
+* The decompressor needs as much memory as the compressor used.
+* There are stronger compressors of the same family (PAQ8, cmix). They use
+  hundreds of models and are 10 to 1000 times slower still.
+* The format is new and has one implementation. A checksum protects every
+  block, but for anything precious keep a copy in a standard format until
+  you trust it.
+
+---
+
+## 10. Where the ideas come from
+
+None of the fundamental ideas here are new, and none of the code is copied:
+everything in `puffinzip/` was written for this project from the published
+descriptions of these techniques.
+
+* **Information theory, cost = log2(1/p):** Claude Shannon, 1948.
+* **Arithmetic coding:** Jorma Rissanen and Richard Pasco (1976); practical
+  forms by G. N. N. Martin (1979) and Witten, Neal and Cleary (1987).
+* **Context modelling (PPM):** John Cleary and Ian Witten (1984).
+* **Context mixing, bit-history states, logistic mixing, match models, the
+  overall architecture of predicting bits and mixing many models:** Matt
+  Mahoney's PAQ series (from 2002), in particular the compact `lpaq1`
+  (2007), and his ZPAQ format, which also describes its model as data
+  stored in the archive. Mahoney's book *Data Compression Explained* is the
+  best free introduction to all of this.
+* **Sparse contexts:** Serge Osnach (PAQ3N).
+* **Secondary estimation (APM/SSE):** Charles Bloom (PPMZ) and Dmitry
+  Shkarin (PPMd, PPMonstr).
+* **Analysis of mixing:** Christopher Mattern; Byron Knoll and Nando de
+  Freitas ("A Machine Learning Perspective on Predictive Coding with PAQ8",
+  2012); Knoll's `cmix`.
+* **The E8/E9 transform for x86 code:** used in many compressors (LZX,
+  7-Zip's BCJ filters by Igor Pavlov, PAQ).
+* **Giving the compressor prior knowledge:** Brotli's built-in dictionary
+  (Jyrki Alakuijala and Zoltán Szabadka) and zstd's dictionaries (Yann
+  Collet). PuffinZip's primer is the same idea expressed as "experience"
+  for a learning model instead of a dictionary.
+
+What is specific to PuffinZip: the recipe-driven kernel in which contexts,
+mixers and refinement stages are all data; the evolutionary search over
+recipes scored by real output bytes; detecting record lengths in the encoder
+and handing them to the model through the header; the primer; and an
+implementation whose compiled and pure-Python versions produce identical
+bytes.
+
+---
+
+## 11. Glossary
+
+**bit / byte** A bit is a 0 or a 1. A byte is 8 bits (a number from 0 to 255).
+
+**bits per byte (bpb)** Compressed size × 8 / original size. Plain data is 8;
+English text compresses to about 2 with good compressors.
+
+**context** The part of the already-seen data that a model looks at to make
+its prediction.
+
+**order-N** A context made of the last N bytes.
+
+**hash table** A table indexed by a scrambled number computed from the
+context, so that huge numbers of possible contexts fit into limited memory.
+
+**entropy coder** The part that turns probabilities into bits (here:
+arithmetic coding).
+
+**mixer** The small neural network that combines the models' predictions.
+
+**APM / SSE** A refinement stage that corrects the mixer's probability.
+
+**recipe / preset** The description of which models to run. Presets are the
+recipes built into the program.
+
+**frame** One independently compressed block inside a `.pz` file.
+
+**round trip** Compressing and decompressing again. A compressor is only
+correct if the round trip returns exactly the original bytes, always.

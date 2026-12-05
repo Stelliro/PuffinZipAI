@@ -110,6 +110,10 @@ def test_header_field_validation():
         b[1] |= 0x10
         b[pos_preset:pos_preset] = tail
         expect_bad(b)
+    # a length field longer than five bytes
+    b = bytearray(good)
+    b[2:2 + n_len] = bytes([0x80, 0x80, 0x80, 0x80, 0x80, 0x01])
+    expect_bad(b)
     # non-canonical length varint
     b = bytearray(good)
     b[2:2 + n_len] = codec._varint(len(DATA))[:-1] + bytes([good[2 + n_len - 1] | 0x80, 0x00])

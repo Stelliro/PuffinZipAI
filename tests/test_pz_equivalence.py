@@ -58,6 +58,13 @@ CASES = [
     ("tiny-primer", text(200, 9), {"preset": "tiny", "primer": True}),
 ]
 
+# recipes nobody would write, to catch arithmetic that only agrees for sensible settings
+import pz_recipegen  # noqa: E402
+
+for _name, _data, _rec, _reclen, _memory in pz_recipegen.cases(21, 24, 700):
+    CASES.append((_name, _data, {"recipe": _rec, "primer": False, "records": _reclen, "memory": _memory,
+                                 "checksum": 4}))
+
 CHILD = r"""
 import json, sys, hashlib
 sys.path.insert(0, sys.argv[1])
@@ -71,9 +78,28 @@ for name, data, opts in T.CASES:
     mine = puffinzip.compress(data, **opts)
     theirs = bytes.fromhex(blobs[name])
     back = puffinzip.decompress(theirs)
-    out[name] = {"sha": hashlib.sha256(mine).hexdigest(), "size": len(mine), "decoded_ok": back == data}
+    out[name] = {"sha": hashlib.sha256(mine).hexdigest(), "size": len(mine), "decoded_ok": back == data,
+                 "raw": T.raw_model_output(data, opts)}
 print(json.dumps(out))
 """
+
+
+def raw_model_output(data, opts):
+    """Hash of what the model itself produces (the frame may have fallen back to 'stored')."""
+    import numpy as np
+    from puffinzip import codec, presets, recipe
+
+    if "recipe" in opts:
+        rec = recipe.validate(opts["recipe"])
+    elif opts.get("preset"):
+        rec = presets.get(opts["preset"])
+    else:
+        return ""
+    arr = np.array(np.frombuffer(data, np.uint8))
+    shrink = codec._pick_shrink(rec, len(data), opts.get("memory", codec.DEFAULT_MEMORY))
+    reclen = opts.get("records", 0) if isinstance(opts.get("records", 0), int) else 0
+    payload = codec._model_encode(arr, len(data), None, rec, shrink, 16 * len(data) + 64, 0, reclen)
+    return "none" if payload is None else hashlib.sha256(bytes(payload)).hexdigest()
 
 
 @pytest.mark.skipif(not puffinzip.HAVE_NUMBA, reason="Numba is not installed: there is only one kernel to test")
@@ -95,6 +121,7 @@ def test_compiled_and_pure_python_kernels_agree(tmp_path):
         assert r["decoded_ok"], f"{name}: the pure-Python decoder could not read the compiled encoder's output"
         assert r["size"] == len(blobs[name]) and r["sha"] == hashlib.sha256(blobs[name]).hexdigest(), \
             f"{name}: the two kernels produced different bytes"
+        assert r["raw"] == raw_model_output(data, opts), f"{name}: the two kernels' model output differs"
 
 
 def test_no_jit_switch_is_respected():

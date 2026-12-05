@@ -53,7 +53,7 @@ M_RECIPE = 3
 METHOD_NAMES = {M_STORED: "stored", M_FILL: "fill", M_PRESET: "model", M_RECIPE: "model+recipe"}
 
 MAX_FRAME_SIZE = 1 << 30              # original bytes per frame
-DEFAULT_BLOCK_SIZE = 16 << 20         # inputs larger than this are split into frames
+DEFAULT_BLOCK_SIZE = 64 << 20         # inputs larger than this are split into frames
 DEFAULT_MEMORY = 512 << 20            # model memory the encoder may use per frame
 MAX_RECIPE_BYTES = 4096
 MAX_RECORD_LENGTH = analysis.MAX_RECORD_LENGTH
@@ -113,7 +113,7 @@ def _read_varint(buf, pos: int, end: int) -> Tuple[int, int]:
                 raise CorruptDataError("non-canonical length encoding")
             return v, pos
         shift += 7
-        if shift > 35:
+        if shift > 28:                      # five bytes hold 35 bits, more than any field needs
             raise CorruptDataError("length field too long")
 
 
@@ -716,7 +716,9 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
     primer : ``"auto"`` lets the model read a built-in piece of typical text
         first when the input is small enough for that to matter (it makes
         small files noticeably smaller); ``True`` / ``False`` force it.
-    block_size : larger inputs are split into independent frames of this size.
+    block_size : larger inputs are split into independent frames of this size
+        (64 MiB by default).  Bigger blocks compress better because the model
+        keeps what it has learned; smaller blocks let more threads work at once.
     memory : model memory (bytes) the encoder may use per frame.  The decoder
         needs the same amount.
     threads : frames are compressed in parallel when more than one is given.

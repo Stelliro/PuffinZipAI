@@ -204,3 +204,24 @@ def test_priming_in_two_steps_equals_one_pass():
         fresh = codec._model_encode(data, data.size, ("p", presets.PRESET_IDS[name]), rec, 0, data.size + 64, 1, 0)
         cached = codec._model_encode(data, data.size, ("p", presets.PRESET_IDS[name]), rec, 0, data.size + 64, 1, 0)
         assert single == fresh == cached
+
+
+def test_cached_primer_state_is_valid_for_other_lengths():
+    """The primed model is cached per size class, not per exact length.
+
+    A state primed while compressing one input must give byte-identical output
+    for an input of another length in the same size class.
+    """
+    from puffinzip import codec
+
+    for preset in ("tiny", "text", "binary"):
+        a, b = text(3000, 41), text(9000, 42)           # with the primer: 39,480 and 45,480 bytes
+        codec._SNAPSHOTS.clear()
+        cold = puffinzip.compress(b, preset, primer=True)
+        codec._SNAPSHOTS.clear()
+        puffinzip.compress(a, preset, primer=True)      # fills the cache from a different length
+        warm = puffinzip.compress(b, preset, primer=True)
+        assert cold == warm
+        codec._SNAPSHOTS.clear()
+        assert puffinzip.decompress(warm) == b          # and a decoder with an empty cache agrees
+        assert puffinzip.decompress(cold) == b          # ... as does one with a warm cache
