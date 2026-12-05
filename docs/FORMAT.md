@@ -99,11 +99,10 @@ produced with one of the built-in recipes:
 |---:|---|---|
 | 1 | tiny | very little memory and time (hand-written) |
 | 2 | fast | a quick result (hand-written) |
-| 3 | text-small | small text files of any kind |
-| 4 | text-code | source code, markup, structured text |
-| 5 | text-prose | long running text in a natural language |
-| 6 | binary-small | small binary files |
-| 7 | binary-large | executables, tables, images |
+| 3 | text-code | source code, markup, structured text |
+| 4 | text-prose | text in a natural language |
+| 5 | binary-small | small binary files |
+| 6 | binary-large | executables, tables, images |
 
 The recipes themselves are in [`puffinzip/presets.py`](../puffinzip/presets.py).
 "Made for" only says what a recipe was designed or evolved for; any preset
@@ -111,7 +110,7 @@ decodes any data. The names `text` and `binary` that the command line accepts
 are not presets but *families*: the encoder replaces them by one of the
 family's members, chosen by a trial on the data (which members are tried
 depends on the frame size, see `presets.candidates`). A decoder never sees a
-family, only one of the seven ids.
+family, only one of the six ids.
 
 **3, model with embedded recipe.** As method 2, but the recipe is stored in
 the frame in the compact binary form of section 6 (at most 4096 bytes).

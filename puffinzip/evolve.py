@@ -47,7 +47,7 @@ COST_APM = 2.5
 
 
 #: presets a search starts from when no seeds are given
-DEFAULT_SEEDS = ("text-code", "binary-large", "text-small", "binary-small", "text-prose")
+DEFAULT_SEEDS = ("text-code", "binary-large", "text-prose", "binary-small")
 
 
 def complexity(rec: Dict[str, Any]) -> float:

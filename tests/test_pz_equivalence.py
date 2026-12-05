@@ -48,7 +48,7 @@ CUSTOM = {
 CASES = [
     ("tiny-text", text(700, 1), {"preset": "tiny", "primer": False}),
     ("fast-text", text(1500, 2), {"preset": "fast", "primer": False}),
-    ("text-small", text(1500, 3), {"preset": "text-small", "primer": False}),
+    ("text-prose", text(1500, 3), {"preset": "text-prose", "primer": False}),
     ("text-prose-mixed", mixed(1500, 4), {"preset": "text-prose", "primer": False}),
     ("text-code", text(1300, 11), {"preset": "text-code", "primer": False}),
     ("binary-small-records", records(1600, 16, 5), {"preset": "binary-small", "primer": False, "records": 16}),

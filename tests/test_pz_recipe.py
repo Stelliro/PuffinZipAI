@@ -12,8 +12,8 @@ from puffinzip.recipe import RecipeError
 
 def test_presets_are_valid_and_serialise():
     assert sorted(presets.PRESET_IDS) == ["binary-large", "binary-small", "fast", "text-code", "text-prose",
-                                          "text-small", "tiny"]
-    assert sorted(presets.PRESET_IDS.values()) == [1, 2, 3, 4, 5, 6, 7]
+                                          "tiny"]
+    assert sorted(presets.PRESET_IDS.values()) == [1, 2, 3, 4, 5, 6]
     assert presets.ALL_NAMES == sorted(presets.PRESET_IDS) + ["binary", "text"]
     for pid, rec in presets.PRESETS.items():
         assert recipe.validate(rec) == rec
@@ -102,7 +102,7 @@ def test_table_sizes_follow_input_length():
 def test_state_arrays_cover_everything_that_changes():
     """Running the kernel may only modify the arrays listed in STATE_INDEX (plus scratch)."""
     from puffinzip import codec, kernel
-    rec = presets.get("text-small")
+    rec = presets.get("text-prose")
     data = np.frombuffer(bytes(range(256)) * 8 + b"some text to learn from, some text to learn from\n" * 20, np.uint8)
     comp = recipe.compile_recipe(rec, data.size, 0, validated=True)
     before = [a.copy() for a in comp.args]
@@ -134,12 +134,12 @@ def test_recipe_examples_in_the_documentation_are_valid():
 
 def test_families_and_their_candidates():
     limit, small = presets.TIER_LIMIT, presets.SMALL_BINARY_LIMIT
-    assert presets.FAMILIES == {"text": ("text-code", "text-small", "text-prose"),
+    assert presets.FAMILIES == {"text": ("text-code", "text-prose"),
                                 "binary": ("binary-large", "binary-small")}
     assert {m for members in presets.FAMILIES.values() for m in members} == set(presets.PRESET_IDS) - {"tiny", "fast"}
     # which members are worth trying depends on the size of the input
-    assert presets.candidates("text", 1) == presets.candidates("text", limit) == ["text-code", "text-small"]
-    assert presets.candidates("text", limit + 1) == presets.candidates("text") == ["text-code", "text-prose"]
+    for n in (None, 1, small, limit, limit + 1, 1 << 30):
+        assert presets.candidates("text", n) == ["text-code", "text-prose"]
     assert presets.candidates("binary", small) == ["binary-small", "binary-large"]
     assert presets.candidates("binary", small + 1) == presets.candidates("binary", limit) == ["binary-large", "binary-small"]
     assert presets.candidates("binary", limit + 1) == presets.candidates("binary") == ["binary-large"]
@@ -149,7 +149,7 @@ def test_families_and_their_candidates():
             assert cands and len(set(cands)) == len(cands) and set(cands) <= set(members)
             assert presets.resolve(family, n) == presets.PRESET_IDS[cands[0]]
             assert presets.get(family, n) is presets.get(cands[0])
-    assert presets.get(3) is presets.get("text-small") and presets.get("tiny", 10) is presets.get(1)
+    assert presets.get(3) is presets.get("text-code") and presets.get("tiny", 10) is presets.get(1)
     for bad in ("universal", "TEXT", "", "text-m"):
         with pytest.raises(KeyError):
             presets.resolve(bad)

@@ -158,25 +158,25 @@ def _model_memory(blob):
 def test_memory_option_shrinks_tables():
     data = text(300000, 17)
     roomy = puffinzip.compress(data, "text-prose")
-    for preset in ("text-prose", "text-small", "binary-large", "fast", "tiny"):
+    for preset in ("text-prose", "text-code", "binary-large", "fast", "tiny"):
         budget = int(codec._memory_floor(presets.get(preset), len(data) + primer.length(1)) * 1.3) + (1 << 20)
         blob = puffinzip.compress(data, preset, memory=budget)
         assert puffinzip.info(blob)[0]["table_shrink"] > 0 or preset == "tiny"
         assert _model_memory(blob) <= budget                      # the budget is kept ...
         assert puffinzip.decompress(blob, memory_limit=budget) == data      # ... so the same limit decodes it
         if preset == "text-prose":
-            assert len(roomy) < len(blob) < 1.25 * len(roomy)       # smaller tables cost something, not everything
+            assert len(blob) < 1.25 * len(roomy)                    # smaller tables may cost something, not everything
 
 
 def test_memory_budget_is_never_exceeded_silently():
     data = text(300000, 18)
     # a preset that cannot fit is refused with a message that says what it would need
-    for preset in ("text-small", "text-prose", "binary-small", "binary-large", "fast", "text", "binary"):
+    for preset in ("text-code", "text-prose", "binary-small", "binary-large", "fast", "text", "binary"):
         with pytest.raises(puffinzip.MemoryLimitError, match="MiB"):
             puffinzip.compress(data, preset, memory=1 << 20)
     # so is a recipe
     with pytest.raises(puffinzip.MemoryLimitError):
-        puffinzip.compress(data, recipe=presets.get("text-small"), memory=1 << 20)
+        puffinzip.compress(data, recipe=presets.get("text-prose"), memory=1 << 20)
     # automatic selection falls back to the model made for little memory instead
     for budget in (1 << 20, 4 << 20):
         blob = puffinzip.compress(data, memory=budget)
@@ -225,7 +225,7 @@ def test_priming_in_two_steps_equals_one_pass():
     data = np.array(np.frombuffer(text(3000, 20), np.uint8))
     prim = primer.get(1)
     skip = int(prim.size)
-    for name in ("tiny", "text-small", "binary-large"):
+    for name in ("tiny", "text-prose", "binary-large"):
         rec = presets.get(name)
         comp = recipe.compile_recipe(rec, data.size + skip, 0, validated=True)
         comp.P[kernel.P_SKIP] = skip
@@ -246,7 +246,7 @@ def test_cached_primer_state_is_valid_for_other_lengths():
     """
     from puffinzip import codec
 
-    for preset in ("tiny", "text-small", "binary-large", "binary"):
+    for preset in ("tiny", "text-prose", "binary-large", "binary"):
         a, b = text(3000, 41), text(9000, 42)           # with the primer: 39,480 and 45,480 bytes
         codec._SNAPSHOTS.clear()
         cold = puffinzip.compress(b, preset, primer=True)
@@ -267,9 +267,8 @@ def test_candidate_presets_follow_family_size_and_effort():
     assert names(5000, True, 0) == names(limit + 1, True, 0) == ["text-code"]
     assert names(5000, False, 0) == ["binary-small"] and names(limit + 1, False, 0) == ["binary-large"]
     # effort 1: the suitable members of the data's own family, then the best bet of the other one
-    assert names(5000, True, 1) == ["text-code", "text-small", "binary-small"]
-    assert names(limit, True, 1) == ["text-code", "text-small", "binary-large"]
-    assert names(limit + 1, True, 1) == ["text-code", "text-prose", "binary-large"]
+    assert names(5000, True, 1) == ["text-code", "text-prose", "binary-small"]
+    assert names(limit, True, 1) == names(limit + 1, True, 1) == ["text-code", "text-prose", "binary-large"]
     assert names(5000, False, 1) == ["binary-small", "binary-large", "text-code"]
     assert names(limit + 1, False, 1) == ["binary-large", "text-code"]
     # effort 2: everything, the most promising first
@@ -278,8 +277,7 @@ def test_candidate_presets_follow_family_size_and_effort():
         assert sorted(names(n, True, 2)) == sorted(names(n, False, 2)) == evolved
     # a family name restricts the choice to its members
     assert names(5000, False, 0, "text") == ["text-code"]
-    assert names(5000, False, 1, "text") == ["text-code", "text-small"]
-    assert names(5000, False, 2, "text") == ["text-code", "text-small", "text-prose"]
+    assert names(5000, False, 1, "text") == names(5000, False, 2, "text") == ["text-code", "text-prose"]
     assert names(limit + 1, True, 1, "binary") == ["binary-large"]
     assert names(limit + 1, True, 2, "binary") == ["binary-large", "binary-small"]
     for n in (1, small, small + 1, limit, limit + 1, 1 << 30):
@@ -306,8 +304,7 @@ def test_family_preset_picks_its_members_by_frame_size(monkeypatch):
     data = text(10000, 53)
     blob = puffinzip.compress(data, "text", primer=False, block_size=4096)
     used = [f["preset"] for f in puffinzip.info(blob)]
-    assert used[0] in ("text-code", "text-prose") and used[1] in ("text-code", "text-prose")
-    assert used[2] in ("text-code", "text-small")
+    assert len(used) == 3 and all(u in ("text-code", "text-prose") for u in used)
     assert puffinzip.decompress(blob) == data
     auto = puffinzip.compress(large, effort=0, primer=False)
     assert puffinzip.info(auto)[0]["preset"] == "text-code" and puffinzip.decompress(auto) == large

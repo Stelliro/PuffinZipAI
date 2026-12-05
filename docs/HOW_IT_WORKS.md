@@ -271,20 +271,26 @@ Read it as: five context models (no context, the previous byte, the previous
 two bytes, the current word, the position in the line together with the byte
 above), one match model, two mixers and one refinement stage.
 
-    python -m puffinzip show            # list the built-in recipes
-    python -m puffinzip show text-s     # print one of them
+    python -m puffinzip show              # list the built-in recipes
+    python -m puffinzip show text-prose   # print one of them
 
-The built-in recipes are called *presets*. There are two families: `text`
-(word-aware contexts for language, source code and markup) and `binary`
-(positional and two-dimensional contexts for executables, tables and
-images). Each family has a member for inputs up to 1 MiB (`text-s`,
-`binary-s`) and one for larger inputs (`text-l`, `binary-l`); section 6
-explains why size matters. Two small hand-written presets, `fast` and
-`tiny`, trade compression for speed and memory and are only used on request.
+The built-in recipes are called *presets*. Four of them were designed by the
+search that the next section describes:
 
-By default the compressor tries the suitable presets on the file (or on a
-sample of it, if the file is large) and keeps whichever produces the fewest
-bytes.
+| preset | typically wins on |
+|---|---|
+| `text-code` | source code, HTML and XML, configuration files, logs, tables written as text |
+| `text-prose` | books, articles, notes: text in a natural language |
+| `binary-large` | executables, databases, tables of numbers, images |
+| `binary-small` | small programs and libraries, bytecode (up to about 100 KB) |
+
+Two small hand-written presets, `fast` and `tiny`, trade compression for
+speed and memory and are only used on request.
+
+You do not have to choose. By default the compressor tries the presets that
+suit the input (on all of it when it is small, on a sample otherwise) and
+keeps whichever produces the fewest bytes. The names `text` and `binary`
+restrict that choice to one group.
 
 A custom recipe is stored inside the compressed file (about 100 bytes), so a
 file compressed with any recipe can always be decompressed without extra
@@ -316,9 +322,50 @@ Details that keep the search honest and useful (`evolve.py`):
   adding models.
 * A candidate that is clearly behind after the first few samples is
   abandoned early, which lets the search try many more candidates.
-* The built-in presets were evolved on one set of files and are reported on
-  *different* files (the public benchmark sets). Tuning on the files you
-  report on would give flattering numbers that do not carry over.
+* With `--balance` every sample file has the same influence on the score,
+  whatever its size and however well it compresses. Without it the largest
+  and least compressible files decide everything.
+
+### What the search found
+
+The four evolved presets came out of runs of 20 to 55 minutes each on a
+four-core machine. Each run started from a recipe written by hand and tried
+between 170 and 1,400 changed recipes. Some of the changes that survived:
+
+* a second match model that waits for long repeats (12 bytes or more) next
+  to the one that reacts to short ones;
+* mixer weights chosen by what the match model expects next, and by the kind
+  of the last two characters (letter, digit, space, punctuation);
+* contexts nobody had written down, such as "the word before this one,
+  together with the column in the line";
+* higher counting limits for contexts that are very stable and lower limits
+  for the others, so each model adapts at its own speed;
+* a learning rate for the mixer that starts high and then falls.
+
+No single change is worth much. Together they made the output 2 to 5 %
+smaller than the hand-written starting points.
+
+### Checking the result on files the search never saw
+
+A search will happily learn the quirks of the files it is scored on. A
+recipe that is 2 % better on its training files may be 1 % worse on yours.
+So three separate sets of files were used:
+
+1. a **training set**, which the search is scored on;
+2. a **validation set** of other files, used to decide which of the
+   recipes coming out of the searches to keep;
+3. the public **benchmark sets**, which are only used to report results.
+
+The validation set changed the plan twice. The first idea was "one model for
+small files, one for large files". Validation showed something else: the
+recipe evolved on large pieces of many kinds of text also beat the
+small-file recipe on most small files, while a recipe evolved on books beat
+both on natural language of any size. So the text presets are split by kind
+of text, not by size. Validation also showed that the search had made a few
+tables smaller than is good for files much larger than its training pieces;
+those were set back to full size.
+
+[RESULTS.md](RESULTS.md) has the numbers.
 
 You can run it on your own data:
 
