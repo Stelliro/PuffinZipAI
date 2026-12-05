@@ -48,10 +48,11 @@ CUSTOM = {
 CASES = [
     ("tiny-text", text(700, 1), {"preset": "tiny", "primer": False}),
     ("fast-text", text(1500, 2), {"preset": "fast", "primer": False}),
-    ("text-text", text(1500, 3), {"preset": "text", "primer": False}),
-    ("universal-mixed", mixed(1500, 4), {"preset": "universal", "primer": False}),
-    ("binary-records", records(1600, 16, 5), {"preset": "binary", "primer": False, "records": 16}),
-    ("binary-code-x86", code(1500), {"preset": "binary", "primer": False, "filter": "x86"}),
+    ("text-s-text", text(1500, 3), {"preset": "text-s", "primer": False}),
+    ("text-l-mixed", mixed(1500, 4), {"preset": "text-l", "primer": False}),
+    ("binary-s-records", records(1600, 16, 5), {"preset": "binary-s", "primer": False, "records": 16}),
+    ("binary-l-code-x86", code(1500), {"preset": "binary-l", "primer": False, "filter": "x86"}),
+    ("family-text", text(1200, 10), {"preset": "text", "primer": False}),
     ("custom-recipe", text(900, 6) + records(600, 12, 7), {"recipe": CUSTOM, "primer": False, "records": 12}),
     ("auto-small", text(300, 8), {"primer": False}),
     ("one-byte", b"x", {"primer": False}),
@@ -92,7 +93,7 @@ def raw_model_output(data, opts):
     if "recipe" in opts:
         rec = recipe.validate(opts["recipe"])
     elif opts.get("preset"):
-        rec = presets.get(opts["preset"])
+        rec = presets.get(opts["preset"], len(data))
     else:
         return ""
     arr = np.array(np.frombuffer(data, np.uint8))

@@ -260,15 +260,15 @@ def cmd_evolve(a: argparse.Namespace) -> int:
     if a.start:
         seeds = []
         for item in a.start:
-            seeds.append(presets.get(item) if item in presets.PRESET_IDS else _load_recipe(item))
+            seeds.append(presets.get(item) if item in presets.ALL_NAMES else _load_recipe(item))
     limit = None
     if seeds is None:
-        base = max(evolve.complexity(presets.get(n)) for n in ("universal", "text", "binary"))
+        base = max(evolve.complexity(presets.get(n)) for n in evolve.DEFAULT_SEEDS)
     else:
         base = max(evolve.complexity(_recipe.validate(s)) for s in seeds)
     limit = base * a.max_slowdown
     report = evolve.evolve(samples, seeds, minutes=a.minutes, workers=a.workers, max_complexity=limit,
-                           seed=a.seed, out_dir=a.out, log=lambda m: print(m, flush=True))
+                           seed=a.seed, balance=a.balance, out_dir=a.out, log=lambda m: print(m, flush=True))
     print()
     print(_recipe.describe(report["recipe"]))
     print()
@@ -286,7 +286,14 @@ def cmd_show(a: argparse.Namespace) -> int:
             print(f"{r['name']:10s} {r.get('description', '')}")
         print("\nUse 'show NAME' for the details of one preset.")
         return 0
-    rec = presets.get(a.what) if a.what in presets.PRESET_IDS else _load_recipe(a.what)
+    if a.what in presets.FAMILIES and not a.json:
+        for member in presets.FAMILIES[a.what]:
+            rec = presets.get(member)
+            print(f"== {member}: {rec.get('description', '')}")
+            print(_recipe.describe(rec))
+            print()
+        return 0
+    rec = presets.get(a.what) if a.what in presets.ALL_NAMES else _load_recipe(a.what)
     if a.json:
         print(_recipe.to_json(rec))
     else:
@@ -336,7 +343,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="model memory per thread in MiB" + ("" if compress else " allowed (0 = unlimited)"))
 
     def model_options(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("-p", "--preset", default="auto", choices=["auto"] + sorted(presets.PRESET_IDS),
+        sp.add_argument("-p", "--preset", default="auto", choices=["auto"] + presets.ALL_NAMES,
                         help="model to use (default: auto - try the suitable ones and keep the best)")
         sp.add_argument("--recipe", metavar="FILE", help="use a custom recipe (JSON, e.g. from 'evolve')")
         sp.add_argument("-e", "--effort", type=int, default=1, choices=[0, 1, 2],
@@ -394,6 +401,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="start from this preset or recipe file (can be given more than once)")
     sp.add_argument("--max-slowdown", type=float, default=1.15,
                     help="how much slower than the starting point a recipe may become (default: %(default)s)")
+    sp.add_argument("--balance", action="store_true",
+                    help="give every sample file the same influence instead of counting total bytes")
     sp.add_argument("--seed", type=int, default=1, help="random seed")
     sp.set_defaults(func=cmd_evolve)
 

@@ -152,7 +152,7 @@ def test_custom_recipe_is_embedded():
 
 def test_memory_option_shrinks_tables():
     data = text(300000, 17)
-    blob = puffinzip.compress(data, "universal", memory=4 << 20)
+    blob = puffinzip.compress(data, "text-l", memory=4 << 20)
     assert puffinzip.info(blob)[0]["table_shrink"] > 0
     assert puffinzip.decompress(blob) == data
 
@@ -193,7 +193,7 @@ def test_priming_in_two_steps_equals_one_pass():
     data = np.array(np.frombuffer(text(3000, 20), np.uint8))
     prim = primer.get(1)
     skip = int(prim.size)
-    for name in ("tiny", "universal", "binary"):
+    for name in ("tiny", "text-s", "binary-l"):
         rec = presets.get(name)
         comp = recipe.compile_recipe(rec, data.size + skip, 0, validated=True)
         comp.P[kernel.P_SKIP] = skip
@@ -214,7 +214,7 @@ def test_cached_primer_state_is_valid_for_other_lengths():
     """
     from puffinzip import codec
 
-    for preset in ("tiny", "text", "binary"):
+    for preset in ("tiny", "text-s", "binary-l", "binary"):
         a, b = text(3000, 41), text(9000, 42)           # with the primer: 39,480 and 45,480 bytes
         codec._SNAPSHOTS.clear()
         cold = puffinzip.compress(b, preset, primer=True)
@@ -225,3 +225,46 @@ def test_cached_primer_state_is_valid_for_other_lengths():
         codec._SNAPSHOTS.clear()
         assert puffinzip.decompress(warm) == b          # and a decoder with an empty cache agrees
         assert puffinzip.decompress(cold) == b          # ... as does one with a warm cache
+
+
+def test_candidate_presets_follow_family_size_and_effort():
+    ids, limit, small = presets.PRESET_IDS, presets.TIER_LIMIT, codec.FULL_TRIAL_LIMIT
+    names = lambda *a, **k: [presets.PRESET_NAMES[i] for i in codec._candidate_presets(*a, **k)]
+    # effort 0: exactly one model, picked by data type and size
+    assert names(5000, True, 0) == ["text-s"] and names(limit + 1, True, 0) == ["text-l"]
+    assert names(5000, False, 0) == ["binary-s"] and names(limit + 1, False, 0) == ["binary-l"]
+    # the member that fits the size comes first, the data's own family before the other one
+    assert names(limit, True, 1)[:2] == ["text-s", "binary-s"]
+    assert names(limit + 1, False, 1)[:2] == ["binary-l", "text-l"]
+    # everything is tried when that is cheap or when asked for
+    assert sorted(names(small, True, 1)) == sorted(names(limit * 9, False, 2)) == ["binary-l", "binary-s", "text-l", "text-s"]
+    assert len(names(small + 1, True, 1)) == 2
+    # a family name restricts the choice to its members
+    assert names(5000, False, 1, "text") == ["text-s", "text-l"]
+    assert names(limit + 1, True, 1, "binary") == ["binary-l"]
+    assert names(limit + 1, True, 2, "binary") == ["binary-l", "binary-s"]
+    for n in (1, small, small + 1, limit, limit + 1, 1 << 30):
+        for is_text in (True, False):
+            for effort in (0, 1, 2):
+                for family in (None, "text", "binary"):
+                    got = codec._candidate_presets(n, is_text, effort, family)
+                    assert got and len(set(got)) == len(got) and ids["tiny"] not in got and ids["fast"] not in got
+
+
+def test_family_preset_picks_the_member_by_frame_size(monkeypatch):
+    monkeypatch.setattr(presets, "TIER_LIMIT", 3000)
+    monkeypatch.setattr(codec, "FULL_TRIAL_LIMIT", 1000)
+    small, large = text(2500, 51), text(9000, 52)
+    for family in ("text", "binary"):
+        a = puffinzip.compress(small, family, primer=False)
+        b = puffinzip.compress(large, family, primer=False)
+        assert puffinzip.info(a)[0]["preset"] == family + "-s"
+        assert puffinzip.info(b)[0]["preset"] == family + "-l"
+        assert puffinzip.decompress(a) == small and puffinzip.decompress(b) == large
+    # every frame decides for itself: 10000 bytes in blocks of 4096 -> large, large, small
+    data = text(10000, 53)
+    blob = puffinzip.compress(data, "text", primer=False, block_size=4096)
+    assert [f["preset"] for f in puffinzip.info(blob)] == ["text-l", "text-l", "text-s"]
+    assert puffinzip.decompress(blob) == data
+    auto = puffinzip.compress(large, effort=0, primer=False)
+    assert puffinzip.info(auto)[0]["preset"] == "text-l" and puffinzip.decompress(auto) == large

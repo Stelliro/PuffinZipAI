@@ -11,7 +11,9 @@ from puffinzip.recipe import RecipeError
 
 
 def test_presets_are_valid_and_serialise():
-    assert sorted(presets.PRESET_IDS) == ["binary", "fast", "text", "tiny", "universal"]
+    assert sorted(presets.PRESET_IDS) == ["binary-l", "binary-s", "fast", "text-l", "text-s", "tiny"]
+    assert sorted(presets.PRESET_IDS.values()) == [1, 2, 3, 4, 5, 6]
+    assert presets.ALL_NAMES == sorted(presets.PRESET_IDS) + ["binary", "text"]
     for pid, rec in presets.PRESETS.items():
         assert recipe.validate(rec) == rec
         raw = recipe.to_bytes(rec)
@@ -24,7 +26,7 @@ def test_presets_are_valid_and_serialise():
 
 def test_mutated_recipes_stay_valid_and_canonical():
     rng = random.Random(1)
-    rec = presets.get("universal")
+    rec = presets.get("text-l")
     seen = 0
     for _ in range(400):
         res = evolve.mutate(rec, rng, 1e9)
@@ -99,7 +101,7 @@ def test_table_sizes_follow_input_length():
 def test_state_arrays_cover_everything_that_changes():
     """Running the kernel may only modify the arrays listed in STATE_INDEX (plus scratch)."""
     from puffinzip import codec, kernel
-    rec = presets.get("universal")
+    rec = presets.get("text-s")
     data = np.frombuffer(bytes(range(256)) * 8 + b"some text to learn from, some text to learn from\n" * 20, np.uint8)
     comp = recipe.compile_recipe(rec, data.size, 0, validated=True)
     before = [a.copy() for a in comp.args]
@@ -127,3 +129,21 @@ def test_recipe_examples_in_the_documentation_are_valid():
         rec = recipe.validate(json.loads(block))
         comp = recipe.compile_recipe(rec, 1000, 0, validated=True)
         assert comp.memory > 0
+
+
+def test_families_resolve_by_input_size():
+    limit = presets.TIER_LIMIT
+    assert presets.FAMILIES == {"text": ("text-s", "text-l"), "binary": ("binary-s", "binary-l")}
+    for family, (small, large) in presets.FAMILIES.items():
+        assert presets.resolve(family, 1) == presets.PRESET_IDS[small]
+        assert presets.resolve(family, limit) == presets.PRESET_IDS[small]
+        assert presets.resolve(family, limit + 1) == presets.PRESET_IDS[large]
+        assert presets.resolve(family) == presets.PRESET_IDS[large]
+        assert presets.get(family, 5000) is presets.get(small)
+    assert presets.get(3) is presets.get("text-l") and presets.get("tiny", 10) is presets.get(1)
+    for bad in ("universal", "TEXT", "", "text-m"):
+        with pytest.raises(KeyError):
+            presets.resolve(bad)
+    for bad in (0, 7, True, 2.5):
+        with pytest.raises(KeyError):
+            presets.get(bad)

@@ -61,7 +61,6 @@ MAX_RECORD_LENGTH = analysis.MAX_RECORD_LENGTH
 # how much data a payload can possibly describe (used to reject absurd headers).
 MAX_EXPANSION = 46000
 
-TINY_LIMIT = 2048                     # below this only the "tiny" preset is tried
 FULL_TRIAL_LIMIT = 96 << 10           # up to this size every candidate codes the whole input
 SAMPLE_MIN = 48 << 10                 # larger inputs: candidates are compared on a sample ...
 SAMPLE_MAX = 256 << 10                # ... of about an eighth of the input, within these bounds
@@ -267,11 +266,12 @@ looks_like_text = analysis.looks_like_text
 # ---------------------------------------------------------------------------
 
 class _Options:
-    __slots__ = ("preset_id", "recipe", "recipe_bytes", "effort", "checksum", "memory", "filter",
+    __slots__ = ("preset_id", "family", "recipe", "recipe_bytes", "effort", "checksum", "memory", "filter",
                  "records", "primer")
 
     def __init__(self, preset, recipe, effort, checksum, memory, filter, records, primer_opt):
         self.preset_id = None
+        self.family = None
         self.recipe = None
         self.recipe_bytes = None
         if recipe is not None:
@@ -282,10 +282,12 @@ class _Options:
         elif preset == "auto" or preset is None:
             pass
         elif isinstance(preset, str):
-            if preset not in presets.PRESET_IDS:
-                raise ValueError(f"unknown preset {preset!r}; choose from "
-                                 f"{['auto'] + sorted(presets.PRESET_IDS)}")
-            self.preset_id = presets.PRESET_IDS[preset]
+            if preset in presets.FAMILIES:
+                self.family = preset            # the member is chosen per frame, by its size
+            elif preset in presets.PRESET_IDS:
+                self.preset_id = presets.PRESET_IDS[preset]
+            else:
+                raise ValueError(f"unknown preset {preset!r}; choose from {['auto'] + presets.ALL_NAMES}")
         else:
             if isinstance(preset, bool) or preset not in presets.PRESETS:
                 raise ValueError(f"unknown preset id {preset!r}")
@@ -333,15 +335,24 @@ def _sample(arr: np.ndarray, n: int, size: int, align: int = 1) -> np.ndarray:
     return np.concatenate(parts)
 
 
-def _candidate_presets(n: int, text: bool, effort: int) -> List[int]:
+def _candidate_presets(n: int, text: bool, effort: int, family: Optional[str] = None) -> List[int]:
+    """Presets worth trying for an ``n``-byte input, the most likely winner first.
+
+    Each family (text, binary) has a member for small and one for large inputs.
+    When trial runs are cheap (small input) or thoroughness was asked for,
+    every member is tried; otherwise only the members that fit the input size,
+    because a sample cannot show which one wins on the whole of a large input.
+    """
     ids = presets.PRESET_IDS
-    if n < TINY_LIMIT:
-        return [ids["tiny"]]
+    mine, other = ("text", "binary") if text else ("binary", "text")
+    families = [family] if family is not None else [mine, other]
+    fit, unfit = ("s", "l") if n <= presets.TIER_LIMIT else ("l", "s")
     if effort == 0:
-        return [ids["text"] if text else ids["binary"]]
-    if text:
-        return [ids["text"], ids["universal"]]
-    return [ids["binary"], ids["universal"], ids["text"]]
+        return [ids[f"{families[0]}-{fit}"]]
+    out = [ids[f"{f}-{fit}"] for f in families]
+    if effort >= 2 or n <= FULL_TRIAL_LIMIT:
+        out += [ids[f"{f}-{unfit}"] for f in families]
+    return out
 
 
 # A configuration is (preset id or None, recipe, use x86 filter, primer id, record length).
@@ -411,7 +422,7 @@ class _FrameEncoder:
         elif o.preset_id is not None:
             cands = [(o.preset_id, presets.PRESETS[o.preset_id])]
         else:
-            cands = [(pid, presets.PRESETS[pid]) for pid in _candidate_presets(n, text, o.effort)]
+            cands = [(pid, presets.PRESETS[pid]) for pid in _candidate_presets(n, text, o.effort, o.family)]
 
         want_x86 = o.filter == "x86" or (o.filter == "auto" and n >= 4096
                                          and _x86_count(arr, n) >= n * X86_DENSITY)
@@ -699,8 +710,9 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
     Parameters
     ----------
     preset : ``"auto"`` (default) tries the built-in models suited to the data
-        and keeps the best; or the name of one preset (``"text"``,
-        ``"binary"``, ``"universal"``, ``"fast"``, ``"tiny"``).
+        and keeps the best.  ``"text"`` or ``"binary"`` restrict the choice to
+        one family; a full name such as ``"text-l"``, ``"fast"`` or ``"tiny"``
+        (see :mod:`puffinzip.presets`) forces exactly that model.
     recipe : a custom model description (see :mod:`puffinzip.recipe`), e.g. one
         produced by ``python -m puffinzip evolve``.  It is stored inside the
         output, so no extra file is needed to decompress.

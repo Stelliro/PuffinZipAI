@@ -46,6 +46,10 @@ COST_MATCH = 9.0
 COST_APM = 2.5
 
 
+#: presets a search starts from when no seeds are given
+DEFAULT_SEEDS = ("text-s", "binary-s", "text-l", "binary-l")
+
+
 def complexity(rec: Dict[str, Any]) -> float:
     """Estimated run-time cost of a recipe (about ns per bit on a 2024 desktop core)."""
     c = COST_BASE
@@ -82,7 +86,7 @@ class Sample:
                 self.x86 = True
             # fixed-length records: keep the length if a model with 2-D contexts gains from it
             if not self.text:
-                probe = presets.get("binary")
+                probe = presets.get("binary-s")
                 for cand in analysis.record_candidates(self.arr, self.n)[:1]:
                     plain = codec._model_encode(self.arr, self.n, None, probe, 0, self.n, 0, 0)
                     cap = (len(plain) if plain is not None else self.n) - 1
@@ -126,22 +130,29 @@ def load_samples(paths: Sequence[str], sample_bytes: int = 256 << 10, max_total:
 
 
 def evaluate(rec: Dict[str, Any], samples: Sequence[Sample], *, memory: int = codec.DEFAULT_MEMORY,
-             reference: Optional[Sequence[int]] = None, tolerance: float = 0.03) -> Tuple[float, List[int]]:
+             reference: Optional[Sequence[int]] = None, tolerance: float = 0.03,
+             weights: Optional[Sequence[float]] = None) -> Tuple[float, List[int]]:
     """Total payload bytes of ``rec`` (already validated) over the samples.
 
     With ``reference`` (per-sample sizes of the current best) the evaluation
     stops early - returning ``inf`` - once the candidate is clearly behind.
+    With ``weights`` the result is the weighted sum of the sample sizes (used
+    to give every sample the same influence, whatever its size).
     """
     sizes: List[int] = []
-    total = 0
-    ref_total = 0
+    total = 0.0
+    ref_total = 0.0
     for i, s in enumerate(samples):
+        w = 1.0 if weights is None else float(weights[i])
         shrink = codec._pick_shrink(rec, s.n, memory)
         cap = s.n
         if reference is not None:
             # the kernel stops as soon as this sample alone puts the candidate clearly behind
-            ref_total += reference[i]
-            cap = min(cap, int(ref_total * (1.0 + tolerance)) + 64 - total)
+            ref_total += reference[i] * w
+            room = (ref_total * (1.0 + tolerance) - total) / w if w > 0 else float(s.n)
+            if room < 0:
+                return float("inf"), sizes
+            cap = min(cap, int(room) + 64)
         payload = codec._model_encode(s.arr, s.n, None, rec, shrink, cap, 0, s.reclen)
         if payload is None:
             if reference is not None:
@@ -149,7 +160,7 @@ def evaluate(rec: Dict[str, Any], samples: Sequence[Sample], *, memory: int = co
             payload = b"\0" * (s.n + 1)
         size = len(payload)
         sizes.append(size)
-        total += size
+        total += size * w
     return float(total), sizes
 
 
@@ -600,15 +611,21 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
            minutes: float = 10.0, max_evaluations: Optional[int] = None, population: int = 8,
            workers: Optional[int] = None, max_complexity: Optional[float] = None,
            speed_weight: float = 0.0003, memory: int = codec.DEFAULT_MEMORY, seed: int = 1,
-           out_dir: Optional[str] = None, log: Callable[[str], None] = print) -> Dict[str, Any]:
+           balance: bool = False, out_dir: Optional[str] = None,
+           log: Callable[[str], None] = print) -> Dict[str, Any]:
     """Search for a recipe that makes ``samples`` as small as possible.
 
     ``score = bytes * (1 + speed_weight * complexity)``; lower is better.
     Returns a report with the best recipe, its size, and the history.
+
+    By default "bytes" is the plain total, so samples that compress badly
+    (photos, audio) dominate.  With ``balance`` every sample counts the same:
+    each size is divided by what the best starting recipe achieves on that
+    sample, which is what you want when designing a general-purpose recipe.
     """
     rng = random.Random(seed)
     if seeds is None:
-        seeds = [presets.get(n) for n in ("universal", "text", "binary")]
+        seeds = [presets.get(n) for n in DEFAULT_SEEDS]
     seeds = [R.validate(s) for s in seeds]
     if max_complexity is None:
         max_complexity = max(complexity(s) for s in seeds) * 1.15
@@ -639,6 +656,18 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
         log(f"  seed {s.get('name', i):10s} {int(nbytes):>10,} bytes ({100.0 * nbytes / total_in:.2f}%)  "
             f"complexity {complexity(s):.0f}")
     pop.sort(key=lambda x: x.score)
+    weights: Optional[List[float]] = None
+    if balance and pop:
+        # every sample gets the same influence: sizes are measured relative to the best seed,
+        # scaled so that the best seed's balanced total equals its real total
+        base = pop[0].sizes
+        mean = sum(base) / float(len(base))
+        weights = [mean / max(1, b) for b in base]
+        for ind in pop:
+            ind.bytes = float(sum(w * z for w, z in zip(weights, ind.sizes)))
+            ind.score = score_of(ind.bytes, ind.recipe)
+        pop.sort(key=lambda x: x.score)
+        log("  balanced scoring: sizes below are weighted so that every sample counts the same")
     seed_best = pop[0].bytes
     best = pop[0]
     history.append({"evals": evals, "seconds": 0.0, "bytes": best.bytes, "note": best.note})
@@ -679,7 +708,7 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
 
     def run_one(job):
         rec, note, ref = job
-        nbytes, sizes = evaluate(rec, samples, memory=memory, reference=ref)
+        nbytes, sizes = evaluate(rec, samples, memory=memory, reference=ref, weights=weights)
         return rec, note, nbytes, sizes
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -728,5 +757,6 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     out = R.clone(best.recipe)
     out["name"] = "evolved"
     return {"recipe": out, "bytes": best.bytes, "seed_bytes": seed_best, "input_bytes": total_in,
-            "evaluations": evals, "seconds": elapsed, "history": history,
+            "evaluations": evals, "seconds": elapsed, "history": history, "balanced": bool(balance),
+            "sizes": list(best.sizes),
             "population": [{"bytes": p.bytes, "note": p.note} for p in pop]}

@@ -15,8 +15,8 @@ pytestmark = pytest.mark.skipif(not puffinzip.HAVE_NUMBA, reason="the search nee
 
 
 def test_complexity_grows_with_the_model():
-    tiny, fast, universal = (evolve.complexity(presets.get(n)) for n in ("tiny", "fast", "universal"))
-    assert 0 < tiny < fast < universal
+    tiny, fast, full = (evolve.complexity(presets.get(n)) for n in ("tiny", "fast", "text-l"))
+    assert 0 < tiny < fast < full
     rec = presets.get("fast")
     bigger = recipe.validate(dict(rec, models=rec["models"] + [{"ctx": [["byte", 1], ["byte", 3]]}]))
     assert evolve.complexity(bigger) > evolve.complexity(rec)
@@ -110,3 +110,18 @@ def test_search_is_reproducible():
     a = evolve.evolve(samples, [presets.get("tiny")], **kw)
     b = evolve.evolve(samples, [presets.get("tiny")], **kw)
     assert a["bytes"] == b["bytes"] and recipe.to_bytes(a["recipe"]) == recipe.to_bytes(b["recipe"])
+
+
+def test_balanced_scoring_gives_every_sample_the_same_weight():
+    samples = [evolve.Sample("t", text(12000, 21)), evolve.Sample("n", records(3000, 12, 22))]
+    rec = presets.get("fast")
+    total, sizes = evolve.evaluate(rec, samples)
+    weights = [(sum(sizes) / 2.0) / z for z in sizes]
+    weighted, sizes2 = evolve.evaluate(rec, samples, weights=weights)
+    assert sizes2 == sizes and abs(weighted - total) < 1e-6          # the reference recipe keeps its total
+    assert abs(weights[0] * sizes[0] - weights[1] * sizes[1]) < 1e-6  # ... and both samples weigh the same
+    report = evolve.evolve(samples, [rec], minutes=5.0, max_evaluations=15, population=4, workers=1, seed=5,
+                           balance=True, log=lambda m: None)
+    assert report["balanced"] and report["bytes"] <= report["seed_bytes"] + 1e-6
+    assert len(report["sizes"]) == 2
+    recipe.validate(report["recipe"])

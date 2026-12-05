@@ -150,7 +150,7 @@ def test_size_bombs_are_refused():
 
 
 def test_memory_limit_is_enforced():
-    blob = puffinzip.compress(text(200000, 3), "universal", primer=False)
+    blob = puffinzip.compress(text(200000, 3), "text-l", primer=False)
     with pytest.raises(MemoryLimitError):
         puffinzip.decompress(blob, memory_limit=1 << 20)
     assert len(puffinzip.decompress(blob, memory_limit=None)) == 200000

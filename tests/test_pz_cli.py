@@ -81,7 +81,7 @@ def test_options_reach_the_encoder(tmp_path):
     assert run("compress", path, "-o", packed, "-q", "--preset", "binary", "--records", "20", "--no-primer",
                "--effort", "0", "--filter", "none", "--threads", "1", "--memory-mb", "64") == 0
     frame = puffinzip.info(packed.read_bytes())[0]
-    assert frame["preset"] == "binary" and frame["record_length"] == 20 and not frame["primer"]
+    assert frame["preset"] == "binary-s" and frame["record_length"] == 20 and not frame["primer"]
     assert run("compress", path, "-o", packed, "-q", "-f", "--records", "off", "--block-mb", "1") == 0
     assert all(f["record_length"] == 0 for f in puffinzip.info(packed.read_bytes()))
     assert puffinzip.decompress(packed.read_bytes()) == path.read_bytes()
@@ -135,8 +135,9 @@ def test_show_and_recipe_file(sample, tmp_path, capsys):
     listing = capsys.readouterr().out
     for name in puffinzip.PRESET_IDS:
         assert name in listing
-    assert run("show", "text") == 0
-    assert "model" in capsys.readouterr().out.lower()
+    assert run("show", "text") == 0                      # a family: both of its members are shown
+    shown = capsys.readouterr().out
+    assert "text-s" in shown and "text-l" in shown and "model" in shown.lower()
     assert run("show", "fast", "--json") == 0
     recipe_file = tmp_path / "mine.json"
     recipe_file.write_text(capsys.readouterr().out)
