@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import random
+import zlib
 
 import numpy as np
 import pytest
@@ -53,6 +54,36 @@ def test_extreme_recipes_with_the_primer_and_tiny_memory():
         budget = pz_recipegen.tight_memory(rec, len(data))
         blob = puffinzip.compress(data, recipe=rec, records=reclen, primer=True, memory=budget)
         assert puffinzip.decompress(blob, memory_limit=budget) == data, name
+
+
+@pytest.mark.skipif(not puffinzip.HAVE_NUMBA, reason="needs the compiled kernel for speed")
+def test_frames_with_any_table_shrink_decode():
+    """The encoder rarely shrinks tables, but a frame may ask for any shrink from 1 to 15."""
+    rng = random.Random(78)
+    seen = set()
+    for name, data, rec, reclen, _memory in pz_recipegen.cases(13, 45, 1200):
+        if len(data) < 2:
+            continue
+        shrink = rng.choice([1, 2, 3, 5, 8, 12, recipe.MAX_SHRINK])
+        prim = rng.choice([0, 0, 1])
+        arr = np.array(np.frombuffer(data, np.uint8))
+        payload = codec._model_encode(arr, len(data), None, rec, shrink, 4 * len(data) + 64, prim, reclen)
+        assert payload is not None, name
+        head = codec._frame_header(codec.M_RECIPE, 3, len(data), zlib.crc32(data), primer_id=prim, shrink=shrink,
+                                   reclen=reclen, recipe_bytes=recipe.to_bytes(rec))
+        blob = head + payload
+        frame = codec._parse_frame(blob, 0, len(blob))
+        assert frame.shrink == shrink and frame.method == codec.M_RECIPE
+        assert puffinzip.decompress(blob, memory_limit=None) == data, name
+        # the same model with full-size tables is a different model: the frame must say which one was used
+        other = codec._frame_header(codec.M_RECIPE, 3, len(data), zlib.crc32(data), primer_id=prim, shrink=0,
+                                    reclen=reclen, recipe_bytes=recipe.to_bytes(rec)) + payload
+        try:
+            assert puffinzip.decompress(other, memory_limit=None) == data
+        except PuffinZipError:
+            pass
+        seen.add(shrink)
+    assert len(seen) >= 6
 
 
 def test_model_output_never_exceeds_its_buffer():

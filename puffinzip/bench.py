@@ -214,8 +214,9 @@ def format_report(result: Dict[str, Any], markdown: bool = False) -> str:
                      f"decompress {t['size'] / max(t['dec_s'], 1e-9) / 1e6:.2f} MB/s.")
     for n in names:
         if t["baselines"][n]:
+            gain = 100.0 * (1 - t['puffinzip'] / t['baselines'][n])
             lines.append(f"  {n:10s} {100.0 * t['baselines'][n] / t['size']:6.2f}%   PuffinZip is "
-                         f"{100.0 * (1 - t['puffinzip'] / t['baselines'][n]):+.1f}% smaller in total and wins on "
+                         f"{abs(gain):.1f}% {'smaller' if gain >= 0 else 'larger'} in total and wins on "
                          f"{t['wins'][n]}/{t['files']} files   "
                          f"({n}: compress {t['size'] / max(t['baseline_enc_s'][n], 1e-9) / 1e6:.1f} MB/s, "
                          f"decompress {t['size'] / max(t['baseline_dec_s'][n], 1e-9) / 1e6:.0f} MB/s)")

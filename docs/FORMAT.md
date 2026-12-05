@@ -95,20 +95,23 @@ Used when nothing else is smaller (random or already-compressed data).
 **2, model with preset.** The payload is an arithmetic-coded bit stream
 produced with one of the built-in recipes:
 
-| id | preset |
-|---:|---|
-| 1 | tiny |
-| 2 | fast |
-| 3 | text-l |
-| 4 | binary-l |
-| 5 | text-s |
-| 6 | binary-s |
+| id | preset | made for |
+|---:|---|---|
+| 1 | tiny | very little memory and time (hand-written) |
+| 2 | fast | a quick result (hand-written) |
+| 3 | text-small | small text files of any kind |
+| 4 | text-code | source code, markup, structured text |
+| 5 | text-prose | long running text in a natural language |
+| 6 | binary-small | small binary files |
+| 7 | binary-large | executables, tables, images |
 
 The recipes themselves are in [`puffinzip/presets.py`](../puffinzip/presets.py).
-The names `text` and `binary` that the command line accepts are not presets
-but *families*: the encoder replaces them by the `-s` member for frames of up
-to 1 MiB and by the `-l` member for larger ones. A decoder never sees a
-family, only one of the six ids.
+"Made for" only says what a recipe was designed or evolved for; any preset
+decodes any data. The names `text` and `binary` that the command line accepts
+are not presets but *families*: the encoder replaces them by one of the
+family's members, chosen by a trial on the data (which members are tried
+depends on the frame size, see `presets.candidates`). A decoder never sees a
+family, only one of the seven ids.
 
 **3, model with embedded recipe.** As method 2, but the recipe is stored in
 the frame in the compact binary form of section 6 (at most 4096 bytes).

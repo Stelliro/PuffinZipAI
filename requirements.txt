@@ -17,5 +17,15 @@ flask-cors
 # ── Optional: Neural-network agents (Dueling DQN) ───────────────────────────
 # torch
 
-# ── Optional: Zstandard baseline in benchmarks ──────────────────────────────
+# ── PuffinZip compressor (the puffinzip/ package) ────────────────────────────
+# Needs only numpy (above) and Numba, which compiles the kernel to machine code.
+# Without Numba the compressor still works and reads and writes the same
+# format, but about a thousand times slower. If Numba cannot be installed for your Python
+# version, remove the next line.
+numba
+
+# ── Optional: more baselines in benchmarks ───────────────────────────────────
+# `python -m puffinzip bench` always compares with gzip, bzip2 and xz (part of
+# Python) and adds these two when they are installed.
 # zstandard
+# brotli
