@@ -204,6 +204,72 @@ def test_reference_frames_of_the_selftest(monkeypatch):
     assert cli.main(["selftest"]) == 1
 
 
+def test_a_failed_run_leaves_no_half_written_output(sample, tmp_path, monkeypatch, capsys):
+    """The output gets its name only when it is complete; an old output survives a failed --force run."""
+    packed = tmp_path / "notes.txt.pz"
+    packed.write_bytes(b"an older, complete output")
+    real = cli.codec.compress_file
+
+    def interrupted(src, dst, *args, **kwargs):
+        with open(dst, "wb") as fh:
+            fh.write(b"half a file")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.codec, "compress_file", interrupted)
+    assert run("compress", sample, "--force") == 130
+    assert packed.read_bytes() == b"an older, complete output"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt", "notes.txt.pz"]
+    monkeypatch.setattr(cli.codec, "compress_file", real)
+    assert run("compress", sample, "--force", "-q") == 0
+    assert puffinzip.decompress(packed.read_bytes()) == sample.read_bytes()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt", "notes.txt.pz"]
+    # the same when unpacking: a damaged archive must not replace an existing file
+    blob = bytearray(packed.read_bytes())
+    blob[len(blob) // 2] ^= 0x10
+    packed.write_bytes(bytes(blob))
+    before = sample.read_bytes()
+    assert run("decompress", packed, "--force") == 1
+    assert sample.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt", "notes.txt.pz"]
+
+
+def test_the_temporary_name_never_costs_the_input(tmp_path):
+    """Compressing NAME.pz.part into NAME.pz would write over the input: refused, the input survives."""
+    src = tmp_path / "data.pz.part"
+    src.write_bytes(text(3000, 5))
+    assert run("compress", src, "-o", tmp_path / "data.pz") == 1
+    assert src.read_bytes() == text(3000, 5)
+    assert not (tmp_path / "data.pz").exists()
+
+
+def test_wildcards_are_expanded_by_the_program(tmp_path):
+    """The Windows command prompt hands ``*.txt`` to the program unchanged."""
+    for name in ("a.txt", "b.txt", "c.dat"):
+        (tmp_path / name).write_bytes(text(2000, len(name)) + name.encode())
+    assert run("compress", tmp_path / "*.txt", "-q") == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.txt", "a.txt.pz", "b.txt", "b.txt.pz", "c.dat"]
+    assert run("compress", tmp_path / "*.nothing", "-q") == 1          # no match: reported as a missing file
+    # a file whose name really contains such a character is taken as it is
+    odd = tmp_path / "odd[1].txt"
+    odd.write_bytes(b"brackets in a name")
+    assert run("compress", odd, "-q") == 0
+    assert puffinzip.decompress((tmp_path / "odd[1].txt.pz").read_bytes()) == b"brackets in a name"
+
+
+def test_file_names_the_console_cannot_show(tmp_path):
+    """Output redirected into a file on Windows uses a narrow encoding; odd names must not stop the run."""
+    try:
+        src = tmp_path / "na\u00efve \u4f60\u597d.txt"
+        src.write_bytes(text(1500, 3))
+    except (OSError, UnicodeError):
+        pytest.skip("this file system cannot store the name")
+    env = dict(os.environ, PYTHONPATH=ROOT, PYTHONIOENCODING="ascii")
+    proc = subprocess.run([sys.executable, "-m", "puffinzip", "compress", str(src)], env=env, capture_output=True)
+    assert proc.returncode == 0, proc.stderr.decode("ascii", "replace")
+    assert b"\\u4f60" in proc.stdout or b"\\xef" in proc.stdout
+    assert puffinzip.decompress((tmp_path / (src.name + ".pz")).read_bytes()) == src.read_bytes()
+
+
 def test_no_command_prints_help(capsys):
     assert run() == 2
     assert "compress" in capsys.readouterr().out

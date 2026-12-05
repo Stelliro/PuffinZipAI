@@ -36,6 +36,8 @@ python -m puffinzip evolve some_folder       # evolve a model for your own kind 
 python -m puffinzip show text-code           # look inside a built-in model
 ```
 
+It needs Python 3.8 or newer (tested with 3.8, 3.9, 3.10, 3.13 and 3.14 on Linux). It is written to run on Windows and macOS too but has not been tried there yet, which is what `selftest` is for: it tells you in a few seconds whether your machine computes exactly what it should. Big files take a while: a progress display shows how far it is, Ctrl-C stops it at once, and the output file only appears under its final name when it is complete (until then it is called `myfile.pz.part`).
+
 From Python:
 
 ```python
@@ -43,6 +45,9 @@ import puffinzip
 
 blob = puffinzip.compress(data)              # bytes in, bytes out
 assert puffinzip.decompress(blob) == data
+
+puffinzip.compress_file("report.txt", "report.txt.pz", threads=4)
+puffinzip.interrupt()                        # from another thread: stop all running work (a "Cancel" button)
 ```
 
 ### How it works, in four sentences

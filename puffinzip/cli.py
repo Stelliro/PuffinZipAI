@@ -13,16 +13,19 @@ selftest                       quick check that this installation works
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import sys
+import threading
 import time
-from typing import List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__, _jit, codec, presets
 from . import recipe as _recipe
 
 EXT = ".pz"
+PART = ".part"          # an output is written as NAME.part and renamed when it is complete
 
 
 def _physical_memory() -> int:
@@ -87,16 +90,45 @@ class _Progress:
             sys.stderr.flush()
 
 
-def _check_output(src: str, path: str, force: bool) -> None:
-    if os.path.exists(path):
-        try:
-            same = os.path.samefile(src, path)
-        except OSError:
-            same = False
-        if same:
-            raise SystemExit(f"puffinzip: {src}: the output would overwrite the input")
-        if not force:
-            raise SystemExit(f"puffinzip: {path} already exists (use --force to overwrite)")
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.exists(b) and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _check_output(src: str, path: str, force: bool) -> str:
+    """Refuse dangerous outputs; return the temporary name the output is written to first.
+
+    The output only gets its real name once it is complete.  A run that is
+    interrupted, killed or fails (this compressor is slow, so that happens)
+    can therefore never leave half a file that looks like a finished one, and
+    ``--force`` never destroys the old file before the new one exists.
+    """
+    if _same_file(src, path):
+        raise SystemExit(f"puffinzip: {src}: the output would overwrite the input")
+    if os.path.exists(path) and not force:
+        raise SystemExit(f"puffinzip: {path} already exists (use --force to overwrite)")
+    tmp = path + PART
+    if _same_file(src, tmp):
+        raise SystemExit(f"puffinzip: {src}: the output would be written over the input (via {tmp})")
+    return tmp
+
+
+def _discard(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _expand(names: List[str]) -> List[str]:
+    """Expand wildcards ourselves: the Windows command prompt passes ``*.txt`` on unchanged."""
+    out: List[str] = []
+    for name in names:
+        hits = sorted(glob.glob(name)) if any(ch in name for ch in "*?[") and not os.path.exists(name) else []
+        out.extend(hits if hits else [name])
+    return out
 
 
 def _load_recipe(path: Optional[str]):
@@ -136,19 +168,19 @@ def cmd_compress(a: argparse.Namespace) -> int:
             sys.stderr.write(f"puffinzip: {src}: no such file\n")
             status = 1
             continue
-        _check_output(src, dst, a.force)
+        tmp = _check_output(src, dst, a.force)
         prog = _Progress("compressing " + os.path.basename(src), a.quiet)
         t0 = time.time()
         try:
-            n, c = codec.compress_file(src, dst, a.preset, recipe=_load_recipe(a.recipe), effort=a.effort,
+            n, c = codec.compress_file(src, tmp, a.preset, recipe=_load_recipe(a.recipe), effort=a.effort,
                                        filter=a.filter, records=a.records,
                                        primer="auto" if not a.no_primer else False,
                                        block_size=a.block_mb << 20, memory=memory, threads=threads,
                                        progress=prog)
+            os.replace(tmp, dst)
         except BaseException:
             prog.finish()
-            if os.path.exists(dst):
-                os.remove(dst)
+            _discard(tmp)
             raise
         prog.finish()
         dt = time.time() - t0
@@ -175,23 +207,22 @@ def cmd_decompress(a: argparse.Namespace) -> int:
             sys.stderr.write(f"puffinzip: {src}: no such file\n")
             status = 1
             continue
-        _check_output(src, dst, a.force)
+        tmp = _check_output(src, dst, a.force)
         prog = _Progress("decompressing " + os.path.basename(src), a.quiet)
         t0 = time.time()
         try:
-            c, n = codec.decompress_file(src, dst, memory_limit=None if a.memory_mb == 0 else memory,
+            c, n = codec.decompress_file(src, tmp, memory_limit=None if a.memory_mb == 0 else memory,
                                          threads=threads, progress=prog)
+            os.replace(tmp, dst)
         except codec.PuffinZipError as exc:
             prog.finish()
-            if os.path.exists(dst):
-                os.remove(dst)
+            _discard(tmp)
             sys.stderr.write(f"puffinzip: {src}: {exc}\n")
             status = 1
             continue
         except BaseException:
             prog.finish()
-            if os.path.exists(dst):
-                os.remove(dst)
+            _discard(tmp)
             raise
         prog.finish()
         if not a.quiet:
@@ -442,20 +473,67 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _run_command(func: Callable[[argparse.Namespace], Any], args: argparse.Namespace) -> int:
+    """Run a command in such a way that Ctrl-C works at once.
+
+    Python notices Ctrl-C in the main thread, and only between two steps of
+    Python code - not while the compiled kernel is busy there, which can be
+    minutes.  So the command runs in a second thread and the main thread only
+    waits.  On Ctrl-C it raises the kernel's stop flag; the command then
+    tidies up (half-written output is removed) and comes back within a moment.
+    A second Ctrl-C quits without waiting.
+    """
+    box: Dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["value"] = func(args)
+        except BaseException as exc:            # handed to the main thread below
+            box["error"] = exc
+
+    thread = threading.Thread(target=work, name="puffinzip-command", daemon=True)
+    thread.start()
+    interrupted = False
+    while thread.is_alive():
+        try:
+            thread.join(0.1)                    # (a wait with a time limit: Windows needs it to see Ctrl-C)
+        except KeyboardInterrupt:
+            if interrupted:
+                sys.stderr.write("\npuffinzip: interrupted\n")
+                sys.stderr.flush()
+                os._exit(130)
+            interrupted = True
+            codec.interrupt()
+    if interrupted:
+        codec.interrupt(False)
+    if "error" in box:
+        raise box["error"]
+    return int(box.get("value") or 0)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # a file name the console cannot display must not stop the program (Windows, output sent to a file)
+        try:
+            stream.reconfigure(errors="backslashreplace")       # type: ignore[union-attr]
+        except (AttributeError, ValueError, OSError):
+            pass
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()
         return 2
+    for attr in ("files", "paths"):
+        if getattr(args, attr, None):
+            setattr(args, attr, _expand(getattr(args, attr)))
     if getattr(args, "output", None) and len(getattr(args, "files", [])) > 1:
         parser.error("--output can only be used with a single input file")
     try:
-        return int(args.func(args) or 0)
+        return _run_command(args.func, args)
     except KeyboardInterrupt:
         sys.stderr.write("\npuffinzip: interrupted\n")
         return 130
-    except (codec.PuffinZipError, _recipe.RecipeError, FileNotFoundError, PermissionError, ValueError) as exc:
+    except (codec.PuffinZipError, _recipe.RecipeError, OSError, ValueError) as exc:
         sys.stderr.write(f"puffinzip: {exc}\n")
         return 1
 

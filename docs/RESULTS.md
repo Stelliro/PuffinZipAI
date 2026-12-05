@@ -283,12 +283,14 @@ show the same picture: about 20 % smaller than the best standard tool.
 
 ## 6. What was tested
 
-* **Automatic tests** (`python -m pytest tests`, 202 tests): exact round
+* **Automatic tests** (`python -m pytest tests`, 212 tests): exact round
   trips for every preset, option and block size; thousands of round trips
   with random valid recipes, including extreme ones; damaged and truncated
   files (the decoder must report an error, never crash or return wrong data
   silently); identical output of the compiled kernel and the plain-Python
-  kernel; and reference files that every future version must still decode.
+  kernel; reference files that every future version must still decode;
+  stopping a running compression; and the two checks of the arithmetic
+  described below.
 * **Independent review.** Two reviews tried to break the codec, one looking
   for out-of-range memory access in the kernel, one for any input or option
   combination where decoding does not return the original. Neither found
@@ -297,13 +299,37 @@ show the same picture: about 20 % smaller than the best standard tool.
   fixed since: the memory limit could be exceeded silently, mid-sized binary
   inputs were up to 2.8 % larger than necessary, and several statements in
   the documentation were inexact.
-* **Not done:** a planned third review, of whether different computers
-  compute exactly the same predictions, could not be completed. The design
-  uses whole-number arithmetic only, which should make results identical
-  everywhere, and the two kernels are tested against each other, but this
-  has only been run on one kind of machine. `python -m puffinzip selftest`
-  checks it in a few seconds on any machine: it decodes reference files and
-  verifies that the same input produces the same bytes.
+* **The same result on every computer.** A compressed file is only useful
+  if the computer that unpacks it calculates exactly the same predictions as
+  the one that packed it. The kernel therefore uses whole numbers only, and
+  this was checked in four ways:
+  1. The compiler (Numba) was asked which machine type it gave every value
+     in the kernel: integers throughout, no floating point.
+  2. The plain-Python kernel was run with every arithmetic step watched, on
+     all presets and 210 extreme random recipes, with inputs chosen to push
+     counters and weights to their limits. Machine integers hold 64 bits.
+     The largest value outside the hash functions stays below 2^56 (the
+     coder's 48-bit interval, shifted by one byte). Hash products come close
+     to 2^63 and are cut back to 32 bits at once; they fit, and a
+     wrap-around there could not change the result anyway. No shift is
+     larger than 40 bits.
+  3. Two small tables are built with the floating-point functions `exp` and
+     `log`. They were compared with a calculation to 60 digits: identical.
+     The entry closest to a rounding boundary misses it by 5 parts in a
+     billion, millions of times more than the error of any maths library,
+     and a checksum guards the tables anyway.
+  4. The whole test suite, reference files included, passes with Python 3.8,
+     3.9, 3.10, 3.13 and 3.14, Numba 0.58, 0.60 and 0.68, and NumPy 1.24,
+     2.0, 2.2 and 2.5. All of them write exactly the same bytes.
+
+  Checks 1 and 2 are part of the test suite, so a later change to the kernel
+  that breaks them is noticed.
+* **Not done.** All of this ran on one kind of computer (64-bit Intel
+  processors, Linux). Windows, macOS and ARM processors have not been tried.
+  `python -m puffinzip selftest` checks any machine in a few seconds: it
+  decodes reference files and verifies that the same input produces the same
+  bytes. A third independent review, planned for exactly this question,
+  could not be completed; the four checks above took its place.
 
 Known limits are listed in section 9 of [HOW_IT_WORKS.md](HOW_IT_WORKS.md).
 

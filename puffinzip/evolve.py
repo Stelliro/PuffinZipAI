@@ -718,44 +718,50 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
         nbytes, sizes = evaluate(rec, samples, memory=memory, reference=ref, weights=weights)
         return rec, note, nbytes, sizes
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = set()
-        last_log = time.time()
-        while True:
-            now = time.time()
-            stop = now >= deadline or (max_evaluations is not None and evals >= max_evaluations)
-            while not stop and len(pending) < workers:
-                child = make_child()
-                if child is None:
+    interrupted = False
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = set()
+            last_log = time.time()
+            while True:
+                now = time.time()
+                stop = now >= deadline or (max_evaluations is not None and evals >= max_evaluations)
+                while not stop and len(pending) < workers:
+                    child = make_child()
+                    if child is None:
+                        break
+                    pending.add(pool.submit(run_one, (child[0], child[1], list(best.sizes))))
+                if not pending:
                     break
-                pending.add(pool.submit(run_one, (child[0], child[1], list(best.sizes))))
-            if not pending:
-                break
-            done = [f for f in pending if f.done()]
-            if not done:
-                time.sleep(0.02)
-                continue
-            for fut in done:
-                pending.discard(fut)
-                rec, note, nbytes, sizes = fut.result()
-                evals += 1
-                if nbytes == float("inf"):
+                done = [f for f in pending if f.done()]
+                if not done:
+                    time.sleep(0.02)
                     continue
-                ind = Individual(rec, nbytes, sizes, score_of(nbytes, rec), note, evals)
-                if ind.score < pop[-1].score or len(pop) < population:
-                    pop.append(ind)
-                    pop.sort(key=lambda x: x.score)
-                    del pop[population:]
-                if ind.score < best.score:
-                    best = ind
-                    elapsed = time.time() - t_start
-                    history.append({"evals": evals, "seconds": round(elapsed, 1), "bytes": ind.bytes, "note": note})
-                    log(f"  [{elapsed / 60.0:6.1f} min, {evals:5d} tried] {int(ind.bytes):>10,} bytes "
-                        f"({100.0 * (ind.bytes / seed_best - 1):+.2f}% vs start)  {note}")
-                    save()
-            if time.time() - last_log > 120:
-                last_log = time.time()
-                log(f"  ... {evals} recipes tried, best {int(best.bytes):,} bytes")
+                for fut in done:
+                    pending.discard(fut)
+                    rec, note, nbytes, sizes = fut.result()
+                    evals += 1
+                    if nbytes == float("inf"):
+                        continue
+                    ind = Individual(rec, nbytes, sizes, score_of(nbytes, rec), note, evals)
+                    if ind.score < pop[-1].score or len(pop) < population:
+                        pop.append(ind)
+                        pop.sort(key=lambda x: x.score)
+                        del pop[population:]
+                    if ind.score < best.score:
+                        best = ind
+                        elapsed = time.time() - t_start
+                        history.append({"evals": evals, "seconds": round(elapsed, 1), "bytes": ind.bytes, "note": note})
+                        log(f"  [{elapsed / 60.0:6.1f} min, {evals:5d} tried] {int(ind.bytes):>10,} bytes "
+                            f"({100.0 * (ind.bytes / seed_best - 1):+.2f}% vs start)  {note}")
+                        save()
+                if time.time() - last_log > 120:
+                    last_log = time.time()
+                    log(f"  ... {evals} recipes tried, best {int(best.bytes):,} bytes")
+    except KeyboardInterrupt:
+        # Ctrl-C (see codec.interrupt): stop searching, keep what has been found
+        interrupted = True
+        log("evolve: interrupted - keeping the best recipe found so far")
     save()
     elapsed = time.time() - t_start
     log(f"evolve: finished after {elapsed / 60.0:.1f} min and {evals} recipes; best {int(best.bytes):,} bytes "
@@ -765,5 +771,6 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     out["name"] = "evolved"
     return {"recipe": out, "bytes": best.bytes, "seed_bytes": seed_best, "input_bytes": total_in,
             "evaluations": evals, "seconds": elapsed, "history": history, "balanced": bool(balance),
+            "interrupted": interrupted,
             "sizes": list(best.sizes),
             "population": [{"bytes": p.bytes, "note": p.note} for p in pop]}

@@ -126,7 +126,7 @@ def cm_run(mode, src, n, dst, P,
            MT, mm_cfg, mm_p, mm_st,
            W, s_nt, s_raw, s_terms, s_mask, s_bk, s_off, W2,
            A, a_nt, a_raw, a_terms, a_mask, a_kind, a_rate, a_wt, a_off,
-           bptr, hsh, chkv, sidx, xin, selb, wbase, dk, pk, ab, aidx, fs):
+           bptr, hsh, chkv, sidx, xin, selb, wbase, dk, pk, ab, aidx, fs, stop):
     """Encode (``mode`` 0) ``src[:n]`` into ``dst`` or decode (``mode`` 1) into ``dst[:n]``.
 
     The first ``P[P_SKIP]`` bytes are a *primer*: text both sides already know.
@@ -140,6 +140,9 @@ def cm_run(mode, src, n, dst, P,
              is too small - the caller then stores the data uncompressed.
     decode : number of compressed bytes the stream must have had; the caller
              compares this with the real length to detect damage.
+    both   : -2 if ``stop[0]`` became non-zero.  Compiled code cannot be
+             interrupted from outside, so the kernel looks at this flag every
+             2048 bytes and gives up when asked to.
     """
     ND = P[0]
     NM = P[1]
@@ -191,6 +194,8 @@ def cm_run(mode, src, n, dst, P,
     nz = 0
 
     for pos in range(start, n):
+        if (pos & 2047) == 0 and stop[0] != 0:
+            return -2
         if pos == skip:
             # the real data begins: it starts a fresh line
             fs[3] = pos

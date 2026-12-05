@@ -9,7 +9,7 @@ import puffinzip
 from puffinzip import codec, presets, recipe
 from puffinzip.codec import CorruptDataError, MemoryLimitError, PuffinZipError
 
-from pz_samples import noise, records, text
+from pz_samples import noise, randbytes, records, text
 
 DATA = text(2500, 31)
 
@@ -190,7 +190,7 @@ def test_random_streams_never_crash():
     base = puffinzip.compress(text(600, 10), "tiny", primer=False)
     for i in range(1500):
         if i % 3 == 0:
-            blob = bytes([codec.MAGIC]) + rng.randbytes(rng.randint(1, 60))
+            blob = bytes([codec.MAGIC]) + randbytes(rng, rng.randint(1, 60))
         elif i % 3 == 1:
             b = bytearray(base)
             for _k in range(rng.randint(1, 5)):

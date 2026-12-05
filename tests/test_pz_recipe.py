@@ -9,6 +9,8 @@ import pytest
 from puffinzip import evolve, presets, recipe
 from puffinzip.recipe import RecipeError
 
+from pz_samples import randbytes
+
 
 def test_presets_are_valid_and_serialise():
     assert sorted(presets.PRESET_IDS) == ["binary-large", "binary-small", "fast", "text-code", "text-prose",
@@ -66,7 +68,7 @@ def test_from_bytes_never_crashes_on_garbage():
     good = recipe.to_bytes(presets.get("text"))
     for i in range(3000):
         if i % 2:
-            raw = rng.randbytes(rng.randint(0, 80))
+            raw = randbytes(rng, rng.randint(0, 80))
         else:
             b = bytearray(good)
             for _k in range(rng.randint(1, 3)):

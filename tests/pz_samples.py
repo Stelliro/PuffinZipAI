@@ -38,8 +38,13 @@ def records(n: int, reclen: int = 24, seed: int = 0) -> bytes:
     return bytes(out[:n])
 
 
+def randbytes(rng: random.Random, n: int) -> bytes:
+    """``rng.randbytes(n)``, which Python 3.8 does not have yet (the same bytes on every version)."""
+    return rng.getrandbits(n * 8).to_bytes(n, "little") if n > 0 else b""
+
+
 def noise(n: int, seed: int = 0) -> bytes:
-    return random.Random(seed).randbytes(n)
+    return randbytes(random.Random(seed), n)
 
 
 def code(n: int = 200000) -> bytes:

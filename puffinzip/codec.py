@@ -163,17 +163,41 @@ def _frame_header(method: int, check_code: int, n: int, crc: int, *, filt: int =
     return bytes(out)
 
 
+_STOP = np.zeros(1, np.int64)           # see interrupt()
+
+
+def interrupt(stop: bool = True) -> None:
+    """Ask every ``compress`` / ``decompress`` call running in this process to give up.
+
+    Compiled code cannot be interrupted from outside - not even by Ctrl-C,
+    which Python only notices when the kernel returns, possibly minutes
+    later.  The kernel therefore looks at a flag every few kilobytes; setting
+    it makes all running calls (in any thread) raise ``KeyboardInterrupt``
+    within milliseconds.  The flag stays set, so calls started afterwards
+    stop at once, until ``interrupt(False)`` allows work again.
+
+    The command line uses this for Ctrl-C; a program with a "Cancel" button
+    can call it from another thread.
+    """
+    _STOP[0] = 1 if stop else 0
+
+
 def _run(mode: int, src: np.ndarray, n: int, dst: np.ndarray, comp: _recipe.Compiled,
          clen: int, dcap: int) -> int:
     P = comp.P
     P[kernel.P_CLEN] = clen
     P[kernel.P_DCAP] = dcap
     if _jit.HAVE_NUMBA:
-        return int(kernel.cm_run(mode, src, n, dst, P, *comp.args))
-    # Pure-Python reference path: memoryviews hand out plain Python integers,
-    # so the arithmetic is exact and identical to the compiled kernel.
-    args = tuple(memoryview(a) for a in comp.args)
-    return int(kernel.cm_run(mode, memoryview(src), n, memoryview(dst), memoryview(P), *args))
+        result = int(kernel.cm_run(mode, src, n, dst, P, *comp.args, _STOP))
+    else:
+        # Pure-Python reference path: memoryviews hand out plain Python integers,
+        # so the arithmetic is exact and identical to the compiled kernel.
+        args = tuple(memoryview(a) for a in comp.args)
+        result = int(kernel.cm_run(mode, memoryview(src), n, memoryview(dst), memoryview(P), *args,
+                                   memoryview(_STOP)))
+    if result == -2:
+        raise KeyboardInterrupt("puffinzip: stopped on request")
+    return result
 
 
 def _x86(buf: np.ndarray, n: int, decode: int) -> int:

@@ -446,6 +446,12 @@ file.)
   produces exactly the same bytes, and each version reads the other's files.
   One default differs: without Numba the primer (section 7) is off unless you
   ask for it, because merely reading it would take several seconds.
+* Because runs are long, they are easy to stop: Ctrl-C ends the program
+  within a moment and removes what it had written so far. An output file gets
+  its final name only when it is complete (while it is being written it is
+  called `NAME.part`), so half a file can never be mistaken for a finished
+  one. An evolution search (section 6) that is stopped keeps the best recipe
+  it has found.
 
 Use PuffinZip when size matters more than time: archives, backups you rarely
 read, sending something over a slow link, or simply to see how far prediction
