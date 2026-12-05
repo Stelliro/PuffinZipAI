@@ -16,10 +16,11 @@ import argparse
 import glob
 import json
 import os
+import shutil
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import __version__, _jit, codec, presets
 from . import recipe as _recipe
@@ -97,29 +98,74 @@ def _same_file(a: str, b: str) -> bool:
         return False
 
 
-def _check_output(src: str, path: str, force: bool) -> str:
-    """Refuse dangerous outputs; return the temporary name the output is written to first.
+class _Refused(Exception):
+    """This input is not processed (the message says why); the run goes on with the next one."""
 
-    The output only gets its real name once it is complete.  A run that is
-    interrupted, killed or fails (this compressor is slow, so that happens)
-    can therefore never leave half a file that looks like a finished one, and
-    ``--force`` never destroys the old file before the new one exists.
+
+def _plan_output(src: str, path: str, force: bool) -> Tuple[str, Optional[str]]:
+    """Check an output path; returns ``(final path, temporary path)``.
+
+    The output is written under a temporary name next to its destination and
+    only gets its real name once it is complete.  A run that is interrupted,
+    killed or fails (this compressor is slow, so that happens) can therefore
+    never leave half a file that looks like a finished one, and ``--force``
+    never destroys the old file before the new one exists.
+
+    The temporary file is created here, under a name that did not exist
+    before, so nothing of the user's is ever written over or removed - not
+    even a file that happens to be called ``NAME.part``.
+
+    The temporary path is ``None`` for outputs that are not ordinary files
+    (``/dev/null``, a pipe): those are written to directly.
     """
+    if os.path.islink(path):
+        path = os.path.realpath(path)               # write to what the link points to, keep the link
     if _same_file(src, path):
-        raise SystemExit(f"puffinzip: {src}: the output would overwrite the input")
-    if os.path.exists(path) and not force:
-        raise SystemExit(f"puffinzip: {path} already exists (use --force to overwrite)")
-    tmp = path + PART
-    if _same_file(src, tmp):
-        raise SystemExit(f"puffinzip: {src}: the output would be written over the input (via {tmp})")
-    return tmp
+        raise _Refused(f"{src}: the output would overwrite the input")
+    if os.path.lexists(path):
+        if os.path.isdir(path):
+            raise _Refused(f"{path} is a folder")
+        if not os.path.isfile(path):
+            return path, None                       # a device or a pipe: nothing to protect or to rename
+        if not force:
+            raise _Refused(f"{path} already exists (use --force to overwrite)")
+    for attempt in range(1000):
+        tmp = path + PART + (str(attempt) if attempt else "")
+        try:
+            os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+            return path, tmp
+        except FileExistsError:
+            continue
+    raise _Refused(f"{path}: too many leftover {PART} files in the way")
 
 
-def _discard(path: str) -> None:
+def _finish_output(src: str, path: str, tmp: Optional[str]) -> None:
+    """Give a completed output its real name (and the access rights of the input, like gzip does)."""
+    if tmp is None:
+        return
     try:
-        os.remove(path)
+        shutil.copymode(src, tmp)                   # a private file must not get a world-readable copy
     except OSError:
         pass
+    os.replace(tmp, path)
+
+
+def _discard(tmp: Optional[str]) -> None:
+    """Remove a temporary file made by :func:`_plan_output` (never anything else)."""
+    if tmp is None:
+        return
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+
+
+def _input_problem(src: str) -> Optional[str]:
+    if os.path.isdir(src):
+        return f"{src} is a folder (PuffinZip packs single files; put a folder into a tar or zip archive first)"
+    if not os.path.exists(src):
+        return f"{src}: no such file"
+    return None
 
 
 def _expand(names: List[str]) -> List[str]:
@@ -161,23 +207,31 @@ def cmd_compress(a: argparse.Namespace) -> int:
     _warn_slow()
     memory = a.memory_mb << 20
     threads = a.threads or default_threads(memory)
+    recipe = _load_recipe(a.recipe)
     status = 0
     for src in a.files:
-        dst = a.output if a.output else src + EXT
-        if not os.path.isfile(src):
-            sys.stderr.write(f"puffinzip: {src}: no such file\n")
+        problem = _input_problem(src)
+        if problem:
+            sys.stderr.write(f"puffinzip: {problem}\n")
             status = 1
             continue
-        tmp = _check_output(src, dst, a.force)
         prog = _Progress("compressing " + os.path.basename(src), a.quiet)
+        tmp = None
         t0 = time.time()
         try:
-            n, c = codec.compress_file(src, tmp, a.preset, recipe=_load_recipe(a.recipe), effort=a.effort,
+            dst, tmp = _plan_output(src, a.output if a.output else src + EXT, a.force)
+            n, c = codec.compress_file(src, tmp or dst, a.preset, recipe=recipe, effort=a.effort,
                                        filter=a.filter, records=a.records,
                                        primer="auto" if not a.no_primer else False,
                                        block_size=a.block_mb << 20, memory=memory, threads=threads,
                                        progress=prog)
-            os.replace(tmp, dst)
+            _finish_output(src, dst, tmp)
+        except (_Refused, OSError) as exc:          # this file fails; the others are still done
+            prog.finish()
+            _discard(tmp)
+            sys.stderr.write(f"puffinzip: {exc}\n")
+            status = 1
+            continue
         except BaseException:
             prog.finish()
             _discard(tmp)
@@ -203,17 +257,25 @@ def cmd_decompress(a: argparse.Namespace) -> int:
             dst = src[:-len(EXT)]
         else:
             dst = src + ".out"
-        if not os.path.isfile(src):
-            sys.stderr.write(f"puffinzip: {src}: no such file\n")
+        problem = _input_problem(src)
+        if problem:
+            sys.stderr.write(f"puffinzip: {problem}\n")
             status = 1
             continue
-        tmp = _check_output(src, dst, a.force)
         prog = _Progress("decompressing " + os.path.basename(src), a.quiet)
+        tmp = None
         t0 = time.time()
         try:
-            c, n = codec.decompress_file(src, tmp, memory_limit=None if a.memory_mb == 0 else memory,
+            dst, tmp = _plan_output(src, dst, a.force)
+            c, n = codec.decompress_file(src, tmp or dst, memory_limit=None if a.memory_mb == 0 else memory,
                                          threads=threads, progress=prog)
-            os.replace(tmp, dst)
+            _finish_output(src, dst, tmp)
+        except (_Refused, OSError) as exc:
+            prog.finish()
+            _discard(tmp)
+            sys.stderr.write(f"puffinzip: {exc}\n")
+            status = 1
+            continue
         except codec.PuffinZipError as exc:
             prog.finish()
             _discard(tmp)

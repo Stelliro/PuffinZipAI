@@ -233,13 +233,100 @@ def test_a_failed_run_leaves_no_half_written_output(sample, tmp_path, monkeypatc
     assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt", "notes.txt.pz"]
 
 
-def test_the_temporary_name_never_costs_the_input(tmp_path):
-    """Compressing NAME.pz.part into NAME.pz would write over the input: refused, the input survives."""
+def test_files_called_part_are_never_touched(sample, tmp_path, capsys):
+    """Outputs are written under a temporary name first - but never over a file that is already there.
+
+    ``NAME.part`` is what browsers call unfinished downloads; such a file must survive a successful
+    run, a run that fails before it writes anything, and the unpacking of a damaged archive.
+    """
+    mine = tmp_path / "notes.txt.pz.part"
+    mine.write_bytes(b"a file of the user with an unlucky name")
+    assert run("compress", sample, "-q") == 0
+    assert run("compress", sample, "-q", "--force", "--memory-mb", "0") == 1        # refused before any work
+    assert mine.read_bytes() == b"a file of the user with an unlucky name"
+    packed = tmp_path / "notes.txt.pz"
+    assert puffinzip.decompress(packed.read_bytes()) == sample.read_bytes()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt", "notes.txt.pz", "notes.txt.pz.part"]
+    # unpacking: movie.mkv.pz is damaged, movie.mkv.part is somebody's unfinished download
+    (tmp_path / "movie.mkv.pz").write_bytes(b"garbage")
+    download = tmp_path / "movie.mkv.part"
+    download.write_bytes(b"unfinished download")
+    assert run("decompress", tmp_path / "movie.mkv.pz") == 1
+    assert download.read_bytes() == b"unfinished download"
+    assert not (tmp_path / "movie.mkv").exists()
+    # a file called NAME.pz.part can itself be compressed into NAME.pz
     src = tmp_path / "data.pz.part"
     src.write_bytes(text(3000, 5))
-    assert run("compress", src, "-o", tmp_path / "data.pz") == 1
+    assert run("compress", src, "-o", tmp_path / "data.pz", "-q") == 0
     assert src.read_bytes() == text(3000, 5)
-    assert not (tmp_path / "data.pz").exists()
+    assert puffinzip.decompress((tmp_path / "data.pz").read_bytes()) == text(3000, 5)
+    assert not [p.name for p in tmp_path.iterdir() if p.name.endswith(".part1")]
+
+
+def test_one_bad_file_does_not_stop_the_others(tmp_path, capsys):
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (tmp_path / name).write_bytes(text(2500, len(name)) + name.encode())
+    (tmp_path / "b.txt.pz").write_bytes(b"already there")
+    (tmp_path / "folder").mkdir()
+    status = run("compress", tmp_path / "a.txt", tmp_path / "b.txt", tmp_path / "folder", tmp_path / "missing",
+                 tmp_path / "c.txt", "-q")
+    assert status == 1
+    err = capsys.readouterr().err
+    assert "already exists" in err and "is a folder" in err and "no such file" in err
+    assert (tmp_path / "b.txt.pz").read_bytes() == b"already there"
+    for name in ("a.txt", "c.txt"):
+        assert puffinzip.decompress((tmp_path / (name + ".pz")).read_bytes()) == (tmp_path / name).read_bytes()
+    # the same when unpacking
+    (tmp_path / "b.txt.pz").write_bytes(b"\x00 not an archive")
+    for name in ("a.txt", "c.txt"):
+        (tmp_path / name).unlink()
+    assert run("decompress", tmp_path / "a.txt.pz", tmp_path / "b.txt.pz", tmp_path / "c.txt.pz", "-q", "-f") == 1
+    assert (tmp_path / "a.txt").exists() and (tmp_path / "c.txt").exists()
+    assert (tmp_path / "b.txt").read_bytes().endswith(b"b.txt")          # the old file was not replaced
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX access rights")
+def test_the_output_gets_the_access_rights_of_the_input(tmp_path):
+    secret = tmp_path / "secret.key"
+    secret.write_bytes(text(3000, 8))
+    os.chmod(secret, 0o600)
+    assert run("compress", secret, "-q") == 0
+    packed = tmp_path / "secret.key.pz"
+    assert (os.stat(packed).st_mode & 0o777) == 0o600
+    secret.unlink()
+    assert run("decompress", packed, "-q") == 0
+    assert (os.stat(secret).st_mode & 0o777) == 0o600
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink") or os.name == "nt", reason="needs symbolic links")
+def test_an_output_that_is_a_link_is_written_through(sample, tmp_path):
+    target = tmp_path / "real.pz"
+    target.write_bytes(b"old")
+    link = tmp_path / "link.pz"
+    os.symlink(target, link)
+    assert run("compress", sample, "-o", link, "--force", "-q") == 0
+    assert os.path.islink(link)
+    assert puffinzip.decompress(target.read_bytes()) == sample.read_bytes()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_devices_and_pipes_are_written_to_not_replaced(sample, tmp_path):
+    """``-o /dev/null`` must write *into* the device, never put a file in its place."""
+    import stat
+    import threading
+
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    got = []
+    reader = threading.Thread(target=lambda: got.append(open(pipe, "rb").read()))
+    reader.start()
+    try:
+        assert run("compress", sample, "-o", pipe, "-q") == 0             # no --force needed either
+    finally:
+        reader.join(30)
+    assert stat.S_ISFIFO(os.stat(pipe).st_mode)
+    assert puffinzip.decompress(got[0]) == sample.read_bytes()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt", "pipe"]
 
 
 def test_wildcards_are_expanded_by_the_program(tmp_path):
