@@ -749,7 +749,7 @@ def compile_recipe(recipe: Dict[str, Any], n: int, shrink: int = 0, *, validated
         a_wt[k] = a["weight"]
         a_off[k] = off
         off += (a["size"] if a["hashed"] else a["size"] * 256) * 33
-    A = np.tile(base, max(1, off // 33)).astype(np.uint16)
+    A = np.tile(base, max(1, off // 33))          # (uint16 like ``base``: no second copy)
 
     P = np.zeros(K.P_SIZE, np.int64)
     P[K.P_ND] = nd

@@ -159,6 +159,20 @@ def cases(seed: int, count: int, maxlen: int):
         rec = random_recipe(rng, data_len=maxlen)
         data = random_data(rng, i, maxlen)
         reclen = rng.choice([0, 0, 0, 2, 3, 7, 24, 4096, 65535])
-        memory = rng.choice([512 << 20, 512 << 20, 8 << 20, 1 << 20])
+        memory = rng.choice([512 << 20, tight_memory(rec, len(data), rng.choice([2, 4, 16]))])
         out.append((f"fuzz{seed}-{i}", data, rec, reclen, memory))
     return out
+
+
+def tight_memory(rec, n: int, divisor: int = 1 << 20) -> int:
+    """A memory budget that ``rec`` can just meet for ``n`` bytes (with or without the primer).
+
+    The larger ``divisor``, the closer to the smallest possible model, i.e. the
+    more the tables have to shrink.
+    """
+    from puffinzip import primer, recipe
+    rec = recipe.validate(rec)
+    total = n + primer.length(1)
+    floor = recipe.memory_estimate(rec, total, recipe.MAX_SHRINK, validated=True)
+    full = recipe.memory_estimate(rec, total, 0, validated=True)
+    return max(1 << 20, floor + (full - floor) // divisor)

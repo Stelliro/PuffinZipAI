@@ -64,6 +64,7 @@ MAX_EXPANSION = 46000
 FULL_TRIAL_LIMIT = 96 << 10           # up to this size every candidate codes the whole input
 SAMPLE_MIN = 48 << 10                 # larger inputs: candidates are compared on a sample ...
 SAMPLE_MAX = 256 << 10                # ... of about an eighth of the input, within these bounds
+PRIMER_TRIAL = 48 << 10               # larger inputs: the primer must prove itself on this much of the start
 PRIMER_LIMIT = 1 << 20                # the primer is used for inputs up to this size
 RECORD_GAIN = 0.995                   # a record length must shrink the sample by at least 0.5 %
 X86_DENSITY = 0.001                   # E8/E9 candidates per byte before the filter is tried
@@ -82,7 +83,7 @@ class CorruptDataError(PuffinZipError, ValueError):
 
 
 class MemoryLimitError(PuffinZipError, MemoryError):
-    """Decoding would need more model memory or output space than allowed."""
+    """More model memory or output space would be needed than the caller allows."""
 
 
 # ---------------------------------------------------------------------------
@@ -251,11 +252,22 @@ def _model_encode(arr: np.ndarray, n: int, key: Any, rec: Dict[str, Any], shrink
     return dst[:used].tobytes()
 
 
-def _pick_shrink(rec: Dict[str, Any], n: int, memory: int) -> int:
-    shrink = 0
-    while shrink < _recipe.MAX_SHRINK and _recipe.memory_estimate(rec, n, shrink, validated=True) > memory:
-        shrink += 1
-    return shrink
+def _pick_shrink(rec: Dict[str, Any], n: int, memory: int) -> Optional[int]:
+    """Smallest table shrink with which the model for ``n`` bytes fits into ``memory``.
+
+    ``None`` if it cannot fit at all: only the hashed tables shrink, and every
+    recipe has a part (mixer weights, refinement tables, direct models) that
+    does not.
+    """
+    for shrink in range(_recipe.MAX_SHRINK + 1):
+        if _recipe.memory_estimate(rec, n, shrink, validated=True) <= memory:
+            return shrink
+    return None
+
+
+def _memory_floor(rec: Dict[str, Any], n: int) -> int:
+    """Model memory that ``rec`` needs for ``n`` bytes even with the smallest tables."""
+    return _recipe.memory_estimate(rec, n, _recipe.MAX_SHRINK, validated=True)
 
 
 looks_like_text = analysis.looks_like_text
@@ -338,21 +350,25 @@ def _sample(arr: np.ndarray, n: int, size: int, align: int = 1) -> np.ndarray:
 def _candidate_presets(n: int, text: bool, effort: int, family: Optional[str] = None) -> List[int]:
     """Presets worth trying for an ``n``-byte input, the most likely winner first.
 
-    Each family (text, binary) has a member for small and one for large inputs.
-    When trial runs are cheap (small input) or thoroughness was asked for,
-    every member is tried; otherwise only the members that fit the input size,
-    because a sample cannot show which one wins on the whole of a large input.
+    ``presets.candidates`` knows which members of a family suit which input
+    size.  Effort 0 takes the first one untested; effort 1 tries those of the
+    data's own family plus the best bet of the other family; effort 2 tries
+    every member of every family allowed.
     """
-    ids = presets.PRESET_IDS
     mine, other = ("text", "binary") if text else ("binary", "text")
-    families = [family] if family is not None else [mine, other]
-    fit, unfit = ("s", "l") if n <= presets.TIER_LIMIT else ("l", "s")
+    if family is not None:
+        names = presets.candidates(family, n)
+        rest = [m for m in presets.FAMILIES[family] if m not in names]
+    else:
+        names = presets.candidates(mine, n)
+        others = presets.candidates(other, n)
+        rest = others[1:] + [m for f in (mine, other) for m in presets.FAMILIES[f] if m not in names + others]
+        names = names + others[:1]
     if effort == 0:
-        return [ids[f"{families[0]}-{fit}"]]
-    out = [ids[f"{f}-{fit}"] for f in families]
-    if effort >= 2 or n <= FULL_TRIAL_LIMIT:
-        out += [ids[f"{f}-{unfit}"] for f in families]
-    return out
+        names = names[:1]
+    elif effort >= 2:
+        names = names + rest
+    return [presets.PRESET_IDS[name] for name in names]
 
 
 # A configuration is (preset id or None, recipe, use x86 filter, primer id, record length).
@@ -393,6 +409,8 @@ class _FrameEncoder:
         """Code everything with ``cfg``; keep the frame if it is the smallest so far."""
         pid, rec, x86, prim, reclen = cfg
         shrink = _pick_shrink(rec, self.n + primer.length(prim), self.opts.memory)
+        if shrink is None:
+            return False
         limit = (len(self.best) if self.best is not None else self.stored_total) - 1
         dcap = min(self.n, limit - len(self.header(cfg, shrink, self.n)))
         payload = _model_encode(self.source(x86), self.n, self.opts.key(pid), rec, shrink, dcap, prim, reclen)
@@ -404,33 +422,69 @@ class _FrameEncoder:
         self.best = frame
         return True
 
-    def sampled(self, cfg: _Config, samp: np.ndarray, cap: int) -> Optional[int]:
-        """Payload size of ``cfg`` on a sample (no primer), or ``None`` if above ``cap``."""
-        _pid, rec, _x86_, _prim, reclen = cfg
+    def sampled(self, cfg: _Config, samp: np.ndarray, cap: int, prim: int = 0) -> Optional[int]:
+        """Payload size of ``cfg`` on a sample, or ``None`` if above ``cap``.
+
+        Samples are coded without the primer unless ``prim`` says otherwise
+        (the primer in ``cfg`` is what the final run will use).
+        """
+        pid, rec, _x86_, _prim, reclen = cfg
         sn = int(samp.size)
-        payload = _model_encode(samp, sn, None, rec, _pick_shrink(rec, sn, self.opts.memory), min(sn, cap),
-                                0, reclen)
+        shrink = _pick_shrink(rec, sn + primer.length(prim), self.opts.memory)
+        if shrink is None:
+            return None
+        payload = _model_encode(samp, sn, self.opts.key(pid) if prim else None, rec, shrink, min(sn, cap),
+                                prim, reclen)
         return len(payload) if payload is not None else None
+
+    def candidates(self, text: bool, total: int) -> List[Tuple[Optional[int], Dict[str, Any]]]:
+        """The models to try, all of which fit into the memory budget."""
+        o = self.opts
+
+        def fits(rec: Dict[str, Any]) -> bool:
+            return _pick_shrink(rec, total, o.memory) is not None
+
+        def too_big(what: str, rec: Dict[str, Any]) -> MemoryLimitError:
+            return MemoryLimitError(
+                "%s needs at least %.1f MiB of model memory for this input, but only %.1f MiB are allowed "
+                "(option 'memory'); allow more, or use the preset 'tiny'"
+                % (what, _memory_floor(rec, total) / 2.0 ** 20, o.memory / 2.0 ** 20))
+
+        if o.recipe is not None:
+            if not fits(o.recipe):
+                raise too_big("this recipe", o.recipe)
+            return [(None, o.recipe)]
+        if o.preset_id is not None:
+            rec = presets.PRESETS[o.preset_id]
+            if not fits(rec):
+                raise too_big("the preset %r" % presets.PRESET_NAMES[o.preset_id], rec)
+            return [(o.preset_id, rec)]
+        ids = _candidate_presets(self.n, text, o.effort, o.family)
+        cands = [(pid, presets.PRESETS[pid]) for pid in ids if fits(presets.PRESETS[pid])]
+        if not cands:
+            if o.family is not None:
+                raise too_big("the preset family %r" % o.family, presets.PRESETS[ids[0]])
+            tiny = presets.PRESET_IDS["tiny"]            # the one model made for very little memory
+            if not fits(presets.PRESETS[tiny]):
+                raise too_big("even the smallest model", presets.PRESETS[tiny])
+            cands = [(tiny, presets.PRESETS[tiny])]
+        return cands
 
     def run(self) -> Optional[bytes]:
         o = self.opts
         n = self.n
         arr = self.arr
         text = analysis.looks_like_text(arr)
-        if o.recipe is not None:
-            cands: List[Tuple[Optional[int], Dict[str, Any]]] = [(None, o.recipe)]
-        elif o.preset_id is not None:
-            cands = [(o.preset_id, presets.PRESETS[o.preset_id])]
+        if o.primer == "auto":
+            # (without the compiled kernel, reading the primer alone would take several seconds)
+            prim = 1 if (n <= PRIMER_LIMIT and _jit.HAVE_NUMBA) else 0
         else:
-            cands = [(pid, presets.PRESETS[pid]) for pid in _candidate_presets(n, text, o.effort, o.family)]
+            prim = 1 if o.primer else 0
+        cands = self.candidates(text, n + primer.length(prim))
 
         want_x86 = o.filter == "x86" or (o.filter == "auto" and n >= 4096
                                          and _x86_count(arr, n) >= n * X86_DENSITY)
         toggle_x86 = want_x86 and o.filter == "auto" and o.effort >= 1
-        if o.primer == "auto":
-            prim = 1 if (n <= PRIMER_LIMIT and _jit.HAVE_NUMBA) else 0
-        else:
-            prim = 1 if o.primer else 0
         reclen = 0
         rec_cands: List[int] = []
         if o.records == "auto":
@@ -492,6 +546,13 @@ class _FrameEncoder:
                 sc = self.sampled(cfg, samp(cfg[2]), int(best_score * RECORD_GAIN))
                 if sc is not None:
                     best_cfg, best_score = cfg, sc
+        if o.primer == "auto" and best_cfg[3] and o.effort >= 1:
+            # The primer is text and source code; on other kinds of data it can cost space.  Its effect is
+            # concentrated at the start, so the first part of the input shows whether it pays.
+            head = self.source(best_cfg[2])[:min(n, PRIMER_TRIAL)]
+            plain = self.sampled(best_cfg, head, int(head.size))
+            if plain is not None and self.sampled(best_cfg, head, plain - 1, prim=best_cfg[3]) is None:
+                best_cfg = (best_cfg[0], best_cfg[1], best_cfg[2], 0, best_cfg[4])
         self.full(best_cfg)
         return self.best
 
@@ -711,7 +772,7 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
     ----------
     preset : ``"auto"`` (default) tries the built-in models suited to the data
         and keeps the best.  ``"text"`` or ``"binary"`` restrict the choice to
-        one family; a full name such as ``"text-l"``, ``"fast"`` or ``"tiny"``
+        one family; a full name such as ``"text-code"``, ``"fast"`` or ``"tiny"``
         (see :mod:`puffinzip.presets`) forces exactly that model.
     recipe : a custom model description (see :mod:`puffinzip.recipe`), e.g. one
         produced by ``python -m puffinzip evolve``.  It is stored inside the
@@ -728,11 +789,19 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
     primer : ``"auto"`` lets the model read a built-in piece of typical text
         first when the input is small enough for that to matter (it makes
         small files noticeably smaller); ``True`` / ``False`` force it.
+        Without Numba ``"auto"`` means off, because reading the primer in
+        plain Python takes several seconds; this is the one case in which the
+        default output differs between the two kernels.
     block_size : larger inputs are split into independent frames of this size
         (64 MiB by default).  Bigger blocks compress better because the model
         keeps what it has learned; smaller blocks let more threads work at once.
-    memory : model memory (bytes) the encoder may use per frame.  The decoder
-        needs the same amount.
+    memory : model memory (bytes) the encoder may use per frame; the decoder
+        needs the same amount.  Tables are made smaller until the model fits.
+        Models that cannot fit are skipped (``"auto"`` then falls back to
+        ``tiny``); :class:`MemoryLimitError` is raised if the preset or recipe
+        you asked for cannot fit.  ``decompress`` accepts frames of up to
+        2 GiB by default, so pass it a matching ``memory_limit`` if you allow
+        more than that here.
     threads : frames are compressed in parallel when more than one is given.
     """
     mv = memoryview(data)

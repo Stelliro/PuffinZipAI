@@ -47,7 +47,7 @@ COST_APM = 2.5
 
 
 #: presets a search starts from when no seeds are given
-DEFAULT_SEEDS = ("text-s", "binary-s", "text-l", "binary-l")
+DEFAULT_SEEDS = ("text-code", "binary-large", "text-small", "binary-small", "text-prose")
 
 
 def complexity(rec: Dict[str, Any]) -> float:
@@ -86,7 +86,7 @@ class Sample:
                 self.x86 = True
             # fixed-length records: keep the length if a model with 2-D contexts gains from it
             if not self.text:
-                probe = presets.get("binary-s")
+                probe = presets.get("binary-small")
                 for cand in analysis.record_candidates(self.arr, self.n)[:1]:
                     plain = codec._model_encode(self.arr, self.n, None, probe, 0, self.n, 0, 0)
                     cap = (len(plain) if plain is not None else self.n) - 1
@@ -145,6 +145,8 @@ def evaluate(rec: Dict[str, Any], samples: Sequence[Sample], *, memory: int = co
     for i, s in enumerate(samples):
         w = 1.0 if weights is None else float(weights[i])
         shrink = codec._pick_shrink(rec, s.n, memory)
+        if shrink is None:                      # this recipe cannot run within the memory budget at all
+            return float("inf"), sizes
         cap = s.n
         if reference is not None:
             # the kernel stops as soon as this sample alone puts the candidate clearly behind
@@ -652,9 +654,14 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
         seen.add(key)
         nbytes, sizes = evaluate(s, samples, memory=memory)
         evals += 1
+        if nbytes == float("inf"):
+            log(f"  seed {s.get('name', i)} does not fit into the memory budget and is not used")
+            continue
         pop.append(Individual(s, nbytes, sizes, score_of(nbytes, s), "seed %s" % s.get("name", i), 0))
         log(f"  seed {s.get('name', i):10s} {int(nbytes):>10,} bytes ({100.0 * nbytes / total_in:.2f}%)  "
             f"complexity {complexity(s):.0f}")
+    if not pop:
+        raise ValueError("none of the starting recipes fits into the memory budget (%d MiB)" % (memory >> 20))
     pop.sort(key=lambda x: x.score)
     weights: Optional[List[float]] = None
     if balance and pop:

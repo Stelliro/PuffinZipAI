@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(not puffinzip.HAVE_NUMBA, reason="the search nee
 
 
 def test_complexity_grows_with_the_model():
-    tiny, fast, full = (evolve.complexity(presets.get(n)) for n in ("tiny", "fast", "text-l"))
+    tiny, fast, full = (evolve.complexity(presets.get(n)) for n in ("tiny", "fast", "text-prose"))
     assert 0 < tiny < fast < full
     rec = presets.get("fast")
     bigger = recipe.validate(dict(rec, models=rec["models"] + [{"ctx": [["byte", 1], ["byte", 3]]}]))

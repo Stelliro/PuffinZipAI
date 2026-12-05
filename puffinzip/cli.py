@@ -283,7 +283,7 @@ def cmd_show(a: argparse.Namespace) -> int:
     if a.what is None:
         for pid in sorted(presets.PRESETS):
             r = presets.PRESETS[pid]
-            print(f"{r['name']:10s} {r.get('description', '')}")
+            print(f"{r['name']:13s} {r.get('description', '')}")
         print("\nUse 'show NAME' for the details of one preset.")
         return 0
     if a.what in presets.FAMILIES and not a.json:

@@ -50,8 +50,9 @@ def test_extreme_recipes_round_trip_and_survive_damage():
 @pytest.mark.skipif(not puffinzip.HAVE_NUMBA, reason="needs the compiled kernel for speed")
 def test_extreme_recipes_with_the_primer_and_tiny_memory():
     for name, data, rec, reclen, memory in pz_recipegen.cases(12, 12, 1500):
-        blob = puffinzip.compress(data, recipe=rec, records=reclen, primer=True, memory=1 << 20)
-        assert puffinzip.decompress(blob, memory_limit=None) == data, name
+        budget = pz_recipegen.tight_memory(rec, len(data))
+        blob = puffinzip.compress(data, recipe=rec, records=reclen, primer=True, memory=budget)
+        assert puffinzip.decompress(blob, memory_limit=budget) == data, name
 
 
 def test_model_output_never_exceeds_its_buffer():

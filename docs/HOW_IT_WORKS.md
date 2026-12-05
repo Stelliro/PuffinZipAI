@@ -336,7 +336,8 @@ general presets.
 These are decided once per file by the encoder, which is allowed to look at
 the whole input first. The decision is written into the file header, so the
 decoder just follows it. Each one is kept only if a trial shows that the
-output really gets smaller.
+output really gets smaller: on the whole input when it is small, on a sample
+of it otherwise. (`--effort 0` skips the trials and goes by rules of thumb.)
 
 **Record detection (2-D mode).** Images and tables of fixed-size records
 repeat with a fixed period: the pixel above is `width` bytes back. The
@@ -383,8 +384,10 @@ values)
   of compression, because every block starts learning from scratch.
 * The speed above needs [Numba](https://numba.pydata.org), which compiles the
   kernel to machine code (`pip install numba`). Without it the same code runs
-  in plain Python, about a thousand times slower. It produces exactly the
-  same bytes, so files are interchangeable.
+  in plain Python, about a thousand times slower. Given the same options it
+  produces exactly the same bytes, and each version reads the other's files.
+  One default differs: without Numba the primer (section 7) is off unless you
+  ask for it, because merely reading it would take several seconds.
 
 Use PuffinZip when size matters more than time: archives, backups you rarely
 read, sending something over a slow link, or simply to see how far prediction
@@ -397,6 +400,13 @@ can go. Use zstd or xz when you need speed.
 * It does not compress what is already compressed or encrypted.
 * It is much slower than the standard tools, in both directions.
 * The decompressor needs as much memory as the compressor used.
+* Every block builds its model before it decodes anything, so decoding time
+  is not simply proportional to the size of the output. PuffinZip itself
+  never writes blocks smaller than 4 KiB (except the last one), but a file
+  made by someone else could consist of thousands of tiny blocks and take
+  very long to decode. Wrong data can never come out silently, and memory is
+  capped (`--memory-mb`), but put a time limit around the decoder if you
+  ever run it automatically on files from strangers.
 * There are stronger compressors of the same family (PAQ8, cmix). They use
   hundreds of models and are 10 to 1000 times slower still.
 * The format is new and has one implementation. A checksum protects every

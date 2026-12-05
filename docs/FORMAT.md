@@ -69,9 +69,11 @@ follows". At most 5 bytes are accepted. The encoding must be the shortest one
 An options byte of zero is invalid (the encoder omits the byte instead), so
 every frame has exactly one valid encoding of its header fields.
 
-* **shrink** (1 to 15): every hash table of the model is `2^shrink` times
-  smaller than the recipe asks for. The encoder uses this to stay within its
-  memory budget; the decoder needs the value to build the same tables.
+* **shrink** (1 to 15): the hashed tables of the model (context models and
+  match models) get `shrink` fewer index bits than they otherwise would,
+  down to a minimum size (section 5). The encoder uses this to stay within
+  its memory budget; the decoder needs the value to build the same tables.
+  Mixer weights, refinement tables and direct context models do not shrink.
 * **record length** (2 to 65535): the data consists of records of this many
   bytes. The model's notion of a "line" then is a record (section 5).
 
@@ -157,10 +159,14 @@ compatibility:
   of `x1` and `x2` are equal, that byte is output and both are shifted. At
   the end, if `x1` is not zero, one more byte is written (the top byte of
   `x2`). The decoder reads bytes beyond the end of the payload as zero.
-* Hash table sizes depend on `n`. With `total` = `n` plus the primer length,
-  a table has `2^b` buckets where
-  `b = max(6, min(bits, ceil(log2(total)) - 1) - shrink)` and `bits` is the
-  value in the recipe.
+* The sizes of the hashed tables depend on `n`. With `total` = `n` plus the
+  primer length and `bits` the value in the recipe:
+  * a context model's table has `2^b` buckets of 16 bytes, where
+    `b = max(6, min(bits, ceil(log2(total)) - 1) - shrink)`;
+  * a match model's table has `2^m` entries, where
+    `m = max(8, min(bits, ceil(log2(total))) - shrink)`.
+
+  All other tables have the size the recipe gives them.
 * A "line" ends after a byte with value 10. If the frame has a record
   length `R`, a line instead ends after every `R` bytes of data. The context
   terms `col`, `above`, `line` and `field` are defined in terms of lines.

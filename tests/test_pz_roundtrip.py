@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import puffinzip
-from puffinzip import codec, presets
+from puffinzip import codec, presets, primer, recipe
 
 from pz_samples import code, mixed, noise, records, text
 
@@ -150,11 +150,43 @@ def test_custom_recipe_is_embedded():
     assert puffinzip.decompress(blob) == data
 
 
+def _model_memory(blob):
+    f = codec._parse_frame(blob, 0, len(blob))
+    return recipe.memory_estimate(f.recipe, f.n + primer.length(f.primer), f.shrink, validated=True)
+
+
 def test_memory_option_shrinks_tables():
     data = text(300000, 17)
-    blob = puffinzip.compress(data, "text-l", memory=4 << 20)
-    assert puffinzip.info(blob)[0]["table_shrink"] > 0
-    assert puffinzip.decompress(blob) == data
+    roomy = puffinzip.compress(data, "text-prose")
+    for preset in ("text-prose", "text-small", "binary-large", "fast", "tiny"):
+        budget = int(codec._memory_floor(presets.get(preset), len(data) + primer.length(1)) * 1.3) + (1 << 20)
+        blob = puffinzip.compress(data, preset, memory=budget)
+        assert puffinzip.info(blob)[0]["table_shrink"] > 0 or preset == "tiny"
+        assert _model_memory(blob) <= budget                      # the budget is kept ...
+        assert puffinzip.decompress(blob, memory_limit=budget) == data      # ... so the same limit decodes it
+        if preset == "text-prose":
+            assert len(roomy) < len(blob) < 1.25 * len(roomy)       # smaller tables cost something, not everything
+
+
+def test_memory_budget_is_never_exceeded_silently():
+    data = text(300000, 18)
+    # a preset that cannot fit is refused with a message that says what it would need
+    for preset in ("text-small", "text-prose", "binary-small", "binary-large", "fast", "text", "binary"):
+        with pytest.raises(puffinzip.MemoryLimitError, match="MiB"):
+            puffinzip.compress(data, preset, memory=1 << 20)
+    # so is a recipe
+    with pytest.raises(puffinzip.MemoryLimitError):
+        puffinzip.compress(data, recipe=presets.get("text-small"), memory=1 << 20)
+    # automatic selection falls back to the model made for little memory instead
+    for budget in (1 << 20, 4 << 20):
+        blob = puffinzip.compress(data, memory=budget)
+        assert puffinzip.info(blob)[0]["preset"] == "tiny"
+        assert _model_memory(blob) <= budget
+        assert puffinzip.decompress(blob, memory_limit=budget) == data
+        assert len(blob) < len(data) // 3
+    # several frames, several threads: the error still reaches the caller
+    with pytest.raises(puffinzip.MemoryLimitError):
+        puffinzip.compress(data, "text-prose", memory=1 << 20, block_size=1 << 16, threads=3)
 
 
 def test_bad_arguments():
@@ -193,7 +225,7 @@ def test_priming_in_two_steps_equals_one_pass():
     data = np.array(np.frombuffer(text(3000, 20), np.uint8))
     prim = primer.get(1)
     skip = int(prim.size)
-    for name in ("tiny", "text-s", "binary-l"):
+    for name in ("tiny", "text-small", "binary-large"):
         rec = presets.get(name)
         comp = recipe.compile_recipe(rec, data.size + skip, 0, validated=True)
         comp.P[kernel.P_SKIP] = skip
@@ -214,7 +246,7 @@ def test_cached_primer_state_is_valid_for_other_lengths():
     """
     from puffinzip import codec
 
-    for preset in ("tiny", "text-s", "binary-l", "binary"):
+    for preset in ("tiny", "text-small", "binary-large", "binary"):
         a, b = text(3000, 41), text(9000, 42)           # with the primer: 39,480 and 45,480 bytes
         codec._SNAPSHOTS.clear()
         cold = puffinzip.compress(b, preset, primer=True)
@@ -228,21 +260,28 @@ def test_cached_primer_state_is_valid_for_other_lengths():
 
 
 def test_candidate_presets_follow_family_size_and_effort():
-    ids, limit, small = presets.PRESET_IDS, presets.TIER_LIMIT, codec.FULL_TRIAL_LIMIT
+    ids, limit, small = presets.PRESET_IDS, presets.TIER_LIMIT, presets.SMALL_BINARY_LIMIT
+    evolved = sorted(set(ids) - {"tiny", "fast"})
     names = lambda *a, **k: [presets.PRESET_NAMES[i] for i in codec._candidate_presets(*a, **k)]
     # effort 0: exactly one model, picked by data type and size
-    assert names(5000, True, 0) == ["text-s"] and names(limit + 1, True, 0) == ["text-l"]
-    assert names(5000, False, 0) == ["binary-s"] and names(limit + 1, False, 0) == ["binary-l"]
-    # the member that fits the size comes first, the data's own family before the other one
-    assert names(limit, True, 1)[:2] == ["text-s", "binary-s"]
-    assert names(limit + 1, False, 1)[:2] == ["binary-l", "text-l"]
-    # everything is tried when that is cheap or when asked for
-    assert sorted(names(small, True, 1)) == sorted(names(limit * 9, False, 2)) == ["binary-l", "binary-s", "text-l", "text-s"]
-    assert len(names(small + 1, True, 1)) == 2
+    assert names(5000, True, 0) == names(limit + 1, True, 0) == ["text-code"]
+    assert names(5000, False, 0) == ["binary-small"] and names(limit + 1, False, 0) == ["binary-large"]
+    # effort 1: the suitable members of the data's own family, then the best bet of the other one
+    assert names(5000, True, 1) == ["text-code", "text-small", "binary-small"]
+    assert names(limit, True, 1) == ["text-code", "text-small", "binary-large"]
+    assert names(limit + 1, True, 1) == ["text-code", "text-prose", "binary-large"]
+    assert names(5000, False, 1) == ["binary-small", "binary-large", "text-code"]
+    assert names(limit + 1, False, 1) == ["binary-large", "text-code"]
+    # effort 2: everything, the most promising first
+    assert names(limit + 1, True, 2)[:3] == names(limit + 1, True, 1)
+    for n in (1, small, limit, limit + 1):
+        assert sorted(names(n, True, 2)) == sorted(names(n, False, 2)) == evolved
     # a family name restricts the choice to its members
-    assert names(5000, False, 1, "text") == ["text-s", "text-l"]
-    assert names(limit + 1, True, 1, "binary") == ["binary-l"]
-    assert names(limit + 1, True, 2, "binary") == ["binary-l", "binary-s"]
+    assert names(5000, False, 0, "text") == ["text-code"]
+    assert names(5000, False, 1, "text") == ["text-code", "text-small"]
+    assert names(5000, False, 2, "text") == ["text-code", "text-small", "text-prose"]
+    assert names(limit + 1, True, 1, "binary") == ["binary-large"]
+    assert names(limit + 1, True, 2, "binary") == ["binary-large", "binary-small"]
     for n in (1, small, small + 1, limit, limit + 1, 1 << 30):
         for is_text in (True, False):
             for effort in (0, 1, 2):
@@ -251,20 +290,42 @@ def test_candidate_presets_follow_family_size_and_effort():
                     assert got and len(set(got)) == len(got) and ids["tiny"] not in got and ids["fast"] not in got
 
 
-def test_family_preset_picks_the_member_by_frame_size(monkeypatch):
+def test_family_preset_picks_its_members_by_frame_size(monkeypatch):
     monkeypatch.setattr(presets, "TIER_LIMIT", 3000)
+    monkeypatch.setattr(presets, "SMALL_BINARY_LIMIT", 1000)
     monkeypatch.setattr(codec, "FULL_TRIAL_LIMIT", 1000)
     small, large = text(2500, 51), text(9000, 52)
-    for family in ("text", "binary"):
-        a = puffinzip.compress(small, family, primer=False)
-        b = puffinzip.compress(large, family, primer=False)
-        assert puffinzip.info(a)[0]["preset"] == family + "-s"
-        assert puffinzip.info(b)[0]["preset"] == family + "-l"
+    for family, first in (("text", "text-code"), ("binary", "binary-large")):
+        a = puffinzip.compress(small, family, primer=False, effort=0)
+        b = puffinzip.compress(large, family, primer=False, effort=0)
+        assert puffinzip.info(a)[0]["preset"] == puffinzip.info(b)[0]["preset"] == first
         assert puffinzip.decompress(a) == small and puffinzip.decompress(b) == large
-    # every frame decides for itself: 10000 bytes in blocks of 4096 -> large, large, small
+    little = records(900, 12, 5)
+    assert puffinzip.info(puffinzip.compress(little, "binary", primer=False, effort=0))[0]["preset"] == "binary-small"
+    # with trials, only members of the family that suit the size can win; every frame decides for itself
     data = text(10000, 53)
     blob = puffinzip.compress(data, "text", primer=False, block_size=4096)
-    assert [f["preset"] for f in puffinzip.info(blob)] == ["text-l", "text-l", "text-s"]
+    used = [f["preset"] for f in puffinzip.info(blob)]
+    assert used[0] in ("text-code", "text-prose") and used[1] in ("text-code", "text-prose")
+    assert used[2] in ("text-code", "text-small")
     assert puffinzip.decompress(blob) == data
     auto = puffinzip.compress(large, effort=0, primer=False)
-    assert puffinzip.info(auto)[0]["preset"] == "text-l" and puffinzip.decompress(auto) == large
+    assert puffinzip.info(auto)[0]["preset"] == "text-code" and puffinzip.decompress(auto) == large
+
+
+def test_primer_must_prove_itself_on_larger_inputs():
+    """Above the size where every option is tried in full, the primer is still put to a trial."""
+    n = codec.FULL_TRIAL_LIMIT + 4000
+    table = records(n, 24, 3)
+    default = puffinzip.compress(table)
+    without = puffinzip.compress(table, primer=False)
+    assert puffinzip.decompress(default) == table
+    assert not puffinzip.info(default)[0]["primer"]             # the primer is text: no use for this table
+    assert len(default) <= len(without)
+    prose = text(n, 4)
+    default = puffinzip.compress(prose)
+    assert puffinzip.info(default)[0]["primer"]                 # ... but it helps text
+    assert len(default) < len(puffinzip.compress(prose, primer=False))
+    assert puffinzip.decompress(default) == prose
+    forced = puffinzip.compress(table, primer=True)             # an explicit choice is not overruled
+    assert puffinzip.info(forced)[0]["primer"] and puffinzip.decompress(forced) == table
