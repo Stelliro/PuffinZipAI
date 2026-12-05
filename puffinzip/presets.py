@@ -44,8 +44,10 @@ from . import recipe as _recipe
 
 #: binary inputs up to this many bytes try ``binary-small`` first ...
 SMALL_BINARY_LIMIT = 96 << 10
-#: ... and above this many bytes do not try it at all (see :func:`candidates`)
-TIER_LIMIT = 1 << 20
+#: ... and above this many bytes do not try it at all (see :func:`candidates`).
+#: On held-out 1 MiB pieces it was never the best model, yet a trial on a
+#: sample picked it five times out of thirteen.
+TIER_LIMIT = 256 << 10
 
 
 def _order(k: int) -> List[List[Any]]:
