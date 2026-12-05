@@ -43,9 +43,10 @@ from ._jit import njit
 F_BYTE = 0       # a = distance k >= 1, b = bit mask        -> hist[pos - k] & b
 F_WORD = 1       # hash of the word being typed
 F_PWORD = 2      # hash of the previous word
-F_COL = 3        # column in the current line (capped at 255)
-F_ABOVE = 4      # a = column offset + 8                    -> byte in the previous line (| 256)
-F_POSMOD = 5     # a = modulus                              -> pos % a
+F_COL = 3        # column in the current line (capped at 255 unless the data has fixed-length records)
+F_ABOVE = 4      # a = (column offset + 8) | (lines up - 1) << 8, b = bit mask
+                 #                                          -> byte in an earlier line (| 256), 0 if none
+F_POSMOD = 5     # a = modulus                              -> position in the data % a
 F_EBYTE = 6      # byte predicted by match model 0 (| 256), 0 if none
 F_MLEN = 7       # quantised length of match model 0
 F_CONST = 8      # a
@@ -67,6 +68,7 @@ FS_PLINE = 4     # start of the previous line
 FS_EB = 5
 FS_LQ = 6
 FS_FIELD0 = 7    # .. FS_FIELD0 + 4
+FS_PLINE2 = 12   # start of the line before the previous line
 FS_SIZE = 16
 
 IND_SIZE = 256 + 65536        # tables behind F_IND1 / F_IND2
@@ -91,7 +93,10 @@ P_WORDMODE = 15  # 0 letters, 1 letters+digits, 2 letters+digits+underscore
 P_NF = 16        # number of distinct context features
 P_USE_IND = 17   # 1 if F_IND1 / F_IND2 are used (their tables are then maintained)
 P_NINP = 18      # NIN rounded up to a multiple of 8 (stride of a weight set)
-P_SIZE = 20
+P_START = 19     # first position to process (the model state must then be the state after P_START bytes)
+P_SKIP = 20      # positions below this are only learned from, not coded (the "primer")
+P_RECLEN = 21    # 0: lines end at a newline; R > 0: the data consists of R-byte records ("lines")
+P_SIZE = 24
 
 WMAX = (1 << 24) - 1          # mixer weights saturate at +-256.0 (16.16 fixed point)
 
@@ -124,6 +129,11 @@ def cm_run(mode, src, n, dst, P,
            bptr, hsh, chkv, sidx, xin, selb, wbase, dk, pk, ab, aidx, fs):
     """Encode (``mode`` 0) ``src[:n]`` into ``dst`` or decode (``mode`` 1) into ``dst[:n]``.
 
+    The first ``P[P_SKIP]`` bytes are a *primer*: text both sides already know.
+    The models learn from it exactly as from real data but nothing is coded,
+    so the coder starts on the real data with an experienced model.  When
+    decoding, ``dst[:skip]`` must already hold the primer.
+
     Returns
     -------
     encode : number of bytes written, or -1 if ``dst`` (capacity ``P[P_DCAP]``)
@@ -150,6 +160,9 @@ def cm_run(mode, src, n, dst, P,
     NF = P[16]
     use_ind = P[17]
     NINP = P[18]
+    start = P[19]
+    skip = P[20]
+    reclen = P[21]
 
     hist = src
     if mode == 1:
@@ -168,14 +181,26 @@ def cm_run(mode, src, n, dst, P,
                 x |= src[ip]
             ip += 1
 
-    for i in range(16):
-        fs[i] = 0
-    for q in range(NMM):
-        for z in range(6):
-            mm_st[q, z] = 0
+    if start == 0:
+        for i in range(16):
+            fs[i] = 0
+        for q in range(NMM):
+            for z in range(6):
+                mm_st[q, z] = 0
     wb2 = 0
+    nz = 0
 
-    for pos in range(n):
+    for pos in range(start, n):
+        if pos == skip:
+            # the real data begins: it starts a fresh line
+            fs[3] = pos
+            fs[4] = pos
+            fs[12] = pos
+            fs[7] = 0
+            fs[8] = 0
+            fs[9] = 0
+            fs[10] = 0
+            fs[11] = 0
         # learning rate decays from lr_start towards lr_end
         lr = lr_end + ((lr_start - lr_end) * 256) // (256 + (pos >> lr_shift))
 
@@ -219,14 +244,20 @@ def cm_run(mode, src, n, dst, P,
                 v = fs[1]
             elif fid == 3:
                 v = col
-                if v > 255:
+                if v > 255 and (reclen == 0 or pos < skip):
                     v = 255
             elif fid == 4:
-                idx = fs[4] + col + a - 8
-                if idx >= fs[4] and idx < fs[3]:
-                    v = hist[idx] | 256
+                if a < 256:
+                    lo = fs[4]
+                    hi = fs[3]
+                else:
+                    lo = fs[12]
+                    hi = fs[4]
+                idx = lo + col + (a & 255) - 8
+                if idx >= lo and idx < hi:
+                    v = (hist[idx] & b) | 256
             elif fid == 5:
-                v = pos % a
+                v = (pos - skip) % a
             elif fid == 6:
                 v = fs[5]
             elif fid == 7:
@@ -352,10 +383,15 @@ def cm_run(mode, src, n, dst, P,
                 si = (bptr[i] + c0) & IDX
                 sidx[i] = si
                 xin[i] = stretch[smt[(i << 8) | T[si]] >> 20]
+            nz = 0                  # how many hashed models have seen this context before
             for i in range(ND, NM):
                 si = (bptr[i] + slot) & IDX
                 sidx[i] = si
-                xin[i] = stretch[smt[(i << 8) | T[si]] >> 20]
+                s = T[si]
+                nz += (s + 255) >> 8
+                xin[i] = stretch[smt[(i << 8) | s] >> 20]
+            if nz > 31:
+                nz = 31
             j = NM
             ms = 0
             for q in range(NMM):
@@ -390,6 +426,10 @@ def cm_run(mode, src, n, dst, P,
                     sv = sv * 33 + ms
                 elif bk == 4:
                     sv = (sv * 33 + ms) * 8 + bp
+                elif bk == 5:
+                    sv = sv * 32 + nz
+                elif bk == 6:
+                    sv = (sv * 32 + nz) * 8 + bp
                 wb = (s_off[k] + sv * NINP) & IDX
                 wbase[k] = wb
                 dot = 0
@@ -412,6 +452,8 @@ def cm_run(mode, src, n, dst, P,
                     wb2 = (c0 * K) & IDX
                 elif final_sel == 2:
                     wb2 = bp * K
+                elif final_sel == 3:
+                    wb2 = nz * K
                 else:
                     wb2 = 0
                 dot = 0
@@ -445,30 +487,31 @@ def cm_run(mode, src, n, dst, P,
                 p = 65535
 
             # ---- arithmetic coding of one bit with P(1) = p / 65536 --------
-            xmid = x1 + ((x2 - x1) >> 16) * p
-            if mode == 0:
+            if mode == 0 or pos < skip:
                 y = (hist[pos] >> (7 - bp)) & 1
             else:
                 y = 0
-                if x <= xmid:
+                if x <= x1 + ((x2 - x1) >> 16) * p:
                     y = 1
-            if y == 1:
-                x2 = xmid
-            else:
-                x1 = xmid + 1
-            while ((x1 ^ x2) >> 40) == 0:
-                if mode == 0:
-                    if op >= dcap:
-                        return -1
-                    dst[op] = x2 >> 40
-                    op += 1
+            if pos >= skip:
+                xmid = x1 + ((x2 - x1) >> 16) * p
+                if y == 1:
+                    x2 = xmid
                 else:
-                    x = (x << 8) & 0xFFFFFFFFFFFF
-                    if ip < clen:
-                        x |= src[ip]
-                    ip += 1
-                x1 = (x1 << 8) & 0xFFFFFFFFFFFF
-                x2 = ((x2 << 8) & 0xFFFFFFFFFFFF) | 255
+                    x1 = xmid + 1
+                while ((x1 ^ x2) >> 40) == 0:
+                    if mode == 0:
+                        if op >= dcap:
+                            return -1
+                        dst[op] = x2 >> 40
+                        op += 1
+                    else:
+                        x = (x << 8) & 0xFFFFFFFFFFFF
+                        if ip < clen:
+                            x |= src[ip]
+                        ip += 1
+                    x1 = (x1 << 8) & 0xFFFFFFFFFFFF
+                    x2 = ((x2 << 8) & 0xFFFFFFFFFFFF) | 255
 
             # ---- learn: mixers ----------------------------------------------
             for k in range(K):
@@ -567,7 +610,12 @@ def cm_run(mode, src, n, dst, P,
             fs[1] = fs[0]
             fs[0] = 0
 
-        if c == 10:
+        if reclen == 0 or np1 <= skip:
+            eol = c == 10
+        else:
+            eol = ((np1 - skip) % reclen) == 0
+        if eol:
+            fs[12] = fs[4]
             fs[4] = fs[3]
             fs[3] = np1
             fs[7] = 0

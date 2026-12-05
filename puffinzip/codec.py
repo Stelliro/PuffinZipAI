@@ -5,14 +5,20 @@ A compressed stream is one or more *frames*.  Each frame is self-contained::
     byte 0    magic 0xD7
     byte 1    flags   bits 0-1  method: 0 stored, 1 fill, 2 model + preset, 3 model + embedded recipe
                       bits 2-3  size of the integrity check: 0, 1, 2 or 4 bytes
-                      bit  4    an "extras" byte follows the length
+                      bit  4    an options byte follows the length
                       bit  5    the payload length is stored (needed when frames are concatenated)
                       bits 6-7  format version (0)
     varint    n       length of the original data
-    [byte]    extras  bits 0-3 filter (0 none, 1 x86), bits 4-7 table shrink
-    [byte]    preset id                         (method 2)
-    [varint + bytes]  recipe                    (method 3)
-    [varint]  payload length                    (flag bit 5)
+    [byte]    options bits 0-1  filter (0 none, 1 x86)
+                      bits 2-3  primer (0 none, 1 general)
+                      bit  4    a table-shrink byte follows
+                      bit  5    a record length follows
+                      bits 6-7  reserved (0)
+    [byte]    shrink  1..15: every hash table is 2**shrink times smaller      (options bit 4)
+    [varint]  record length 2..65535                                          (options bit 5)
+    [byte]    preset id                                                       (method 2)
+    [varint + bytes]  recipe                                                  (method 3)
+    [varint]  payload length                                                  (flag bit 5)
     [0/1/2/4 bytes]   low-order bytes of the CRC-32 of the original data
     payload
 
@@ -26,13 +32,15 @@ See ``docs/FORMAT.md`` for the complete specification.
 from __future__ import annotations
 
 import os
+import threading
 import zlib
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
-from . import _jit, filters, kernel, presets
+from . import _jit, analysis, filters, kernel, presets, primer
 from . import recipe as _recipe
 
 MAGIC = 0xD7
@@ -48,15 +56,20 @@ MAX_FRAME_SIZE = 1 << 30              # original bytes per frame
 DEFAULT_BLOCK_SIZE = 16 << 20         # inputs larger than this are split into frames
 DEFAULT_MEMORY = 512 << 20            # model memory the encoder may use per frame
 MAX_RECIPE_BYTES = 4096
+MAX_RECORD_LENGTH = analysis.MAX_RECORD_LENGTH
 # The coder never spends less than log2(65536/65535) bits per bit, which bounds
 # how much data a payload can possibly describe (used to reject absurd headers).
 MAX_EXPANSION = 46000
 
 TINY_LIMIT = 2048                     # below this only the "tiny" preset is tried
-FULL_TRIAL_LIMIT = 256 << 10          # up to this size every candidate codes the whole input
-SAMPLE_CHUNK = 64 << 10
-SAMPLE_CHUNKS = 4
+FULL_TRIAL_LIMIT = 96 << 10           # up to this size every candidate codes the whole input
+SAMPLE_MIN = 48 << 10                 # larger inputs: candidates are compared on a sample ...
+SAMPLE_MAX = 256 << 10                # ... of about an eighth of the input, within these bounds
+PRIMER_LIMIT = 1 << 20                # the primer is used for inputs up to this size
+RECORD_GAIN = 0.995                   # a record length must shrink the sample by at least 0.5 %
 X86_DENSITY = 0.001                   # E8/E9 candidates per byte before the filter is tried
+SNAPSHOT_MAX_BYTES = 24 << 20         # primed model states up to this size are cached ...
+SNAPSHOT_ENTRIES = 4                  # ... this many of them
 
 _CHECK_SIZES = (0, 1, 2, 4)
 
@@ -122,18 +135,23 @@ def _check_code(checksum: Union[str, int], n: int) -> int:
     raise ValueError("checksum must be 'auto', 0, 1, 2 or 4 (bytes)")
 
 
-def _frame_header(method: int, check_code: int, n: int, crc: int, *, extras: Optional[int] = None,
-                  preset_id: Optional[int] = None, recipe_bytes: Optional[bytes] = None,
-                  payload_len: Optional[int] = None) -> bytes:
+def _frame_header(method: int, check_code: int, n: int, crc: int, *, filt: int = 0, primer_id: int = 0,
+                  shrink: int = 0, reclen: int = 0, preset_id: Optional[int] = None,
+                  recipe_bytes: Optional[bytes] = None, payload_len: Optional[int] = None) -> bytes:
+    options = filt | (primer_id << 2) | (0x10 if shrink else 0) | (0x20 if reclen else 0)
     flags = method | (check_code << 2) | (FORMAT_VERSION << 6)
-    if extras:
+    if options:
         flags |= 0x10
     if payload_len is not None:
         flags |= 0x20
     out = bytearray((MAGIC, flags))
     out += _varint(n)
-    if extras:
-        out.append(extras)
+    if options:
+        out.append(options)
+        if shrink:
+            out.append(shrink)
+        if reclen:
+            out += _varint(reclen)
     if method == M_PRESET:
         out.append(preset_id)
     elif method == M_RECIPE:
@@ -170,13 +188,65 @@ def _x86_count(buf: np.ndarray, n: int) -> int:
     return int(filters.x86_candidates(memoryview(buf), n))
 
 
-def _model_encode(arr: np.ndarray, n: int, rec: Dict[str, Any], shrink: int, dcap: int) -> Optional[bytes]:
+# ---------------------------------------------------------------------------
+# building a model (optionally one that has already read the primer)
+# ---------------------------------------------------------------------------
+
+_SNAP_LOCK = threading.Lock()
+_SNAPSHOTS: "OrderedDict[Any, Tuple[np.ndarray, ...]]" = OrderedDict()
+
+
+def _instantiate(key: Any, rec: Dict[str, Any], n: int, shrink: int, primer_id: int,
+                 reclen: int) -> Tuple[_recipe.Compiled, np.ndarray, int]:
+    """Fresh model state for ``n`` data bytes, already trained on the primer if one is used.
+
+    Training on the primer is deterministic, so its result can be cached and
+    copied instead of recomputed (``key`` identifies the recipe; ``None``
+    disables the cache).
+    """
+    prim = primer.get(primer_id)
+    skip = int(prim.size)
+    total = n + skip
+    comp = _recipe.compile_recipe(rec, total, shrink, validated=True, memory_limit=None)
+    P = comp.P
+    P[kernel.P_START] = 0
+    P[kernel.P_SKIP] = skip
+    P[kernel.P_RECLEN] = reclen
+    if skip:
+        ck = None
+        if key is not None and comp.memory <= SNAPSHOT_MAX_BYTES:
+            # (the record length does not influence how the primer itself is read)
+            ck = (key, primer_id, shrink, _recipe._ceil_log2(total))
+        snap = None
+        if ck is not None:
+            with _SNAP_LOCK:
+                snap = _SNAPSHOTS.get(ck)
+                if snap is not None:
+                    _SNAPSHOTS.move_to_end(ck)
+        if snap is not None:
+            for a, saved in zip(comp.state(), snap):
+                a[...] = saved
+        else:
+            _run(0, prim, skip, np.zeros(1, np.uint8), comp, 0, 0)       # learn only: nothing is coded
+            if ck is not None:
+                saved_state = tuple(a.copy() for a in comp.state())
+                with _SNAP_LOCK:
+                    _SNAPSHOTS[ck] = saved_state
+                    while len(_SNAPSHOTS) > SNAPSHOT_ENTRIES:
+                        _SNAPSHOTS.popitem(last=False)
+        P[kernel.P_START] = skip
+    return comp, prim, skip
+
+
+def _model_encode(arr: np.ndarray, n: int, key: Any, rec: Dict[str, Any], shrink: int, dcap: int,
+                  primer_id: int = 0, reclen: int = 0) -> Optional[bytes]:
     """Run the kernel; ``None`` if the result would not fit into ``dcap`` bytes."""
     if dcap <= 0:
         return None
-    comp = _recipe.compile_recipe(rec, n, shrink, validated=True, memory_limit=None)
+    comp, prim, skip = _instantiate(key, rec, n, shrink, primer_id, reclen)
+    src = arr if skip == 0 else np.concatenate((prim, arr[:n]))
     dst = np.zeros(dcap, np.uint8)
-    used = _run(0, arr, n, dst, comp, 0, dcap)
+    used = _run(0, src, n + skip, dst, comp, 0, dcap)
     if used < 0:
         return None
     return dst[:used].tobytes()
@@ -189,16 +259,7 @@ def _pick_shrink(rec: Dict[str, Any], n: int, memory: int) -> int:
     return shrink
 
 
-def looks_like_text(arr: np.ndarray) -> bool:
-    """Cheap guess: is this mostly printable text (ASCII or UTF-8)?"""
-    sample = arr[:65536]
-    if sample.size == 0:
-        return True
-    counts = np.bincount(sample, minlength=256)
-    printable = int(counts[32:127].sum() + counts[9] + counts[10] + counts[13])
-    high = int(counts[128:].sum())
-    control = sample.size - printable - high
-    return control * 50 < sample.size and printable * 10 >= sample.size * 6
+looks_like_text = analysis.looks_like_text
 
 
 # ---------------------------------------------------------------------------
@@ -206,65 +267,222 @@ def looks_like_text(arr: np.ndarray) -> bool:
 # ---------------------------------------------------------------------------
 
 class _Options:
-    __slots__ = ("preset_id", "recipe", "recipe_bytes", "auto", "effort", "checksum", "memory", "filter")
+    __slots__ = ("preset_id", "recipe", "recipe_bytes", "effort", "checksum", "memory", "filter",
+                 "records", "primer")
 
-    def __init__(self, preset, recipe, effort, checksum, memory, filter):
+    def __init__(self, preset, recipe, effort, checksum, memory, filter, records, primer_opt):
         self.preset_id = None
         self.recipe = None
         self.recipe_bytes = None
-        self.auto = False
         if recipe is not None:
             self.recipe = _recipe.validate(recipe)
             self.recipe_bytes = _recipe.to_bytes(self.recipe)
             if len(self.recipe_bytes) > MAX_RECIPE_BYTES:
                 raise _recipe.RecipeError("recipe too large to embed")
         elif preset == "auto" or preset is None:
-            self.auto = True
+            pass
+        elif isinstance(preset, str):
+            if preset not in presets.PRESET_IDS:
+                raise ValueError(f"unknown preset {preset!r}; choose from "
+                                 f"{['auto'] + sorted(presets.PRESET_IDS)}")
+            self.preset_id = presets.PRESET_IDS[preset]
         else:
-            if isinstance(preset, str):
-                if preset not in presets.PRESET_IDS:
-                    raise ValueError(f"unknown preset {preset!r}; choose from "
-                                     f"{['auto'] + sorted(presets.PRESET_IDS)}")
-                self.preset_id = presets.PRESET_IDS[preset]
-            else:
-                if preset not in presets.PRESETS:
-                    raise ValueError(f"unknown preset id {preset!r}")
-                self.preset_id = int(preset)
-        if effort not in (0, 1, 2):
+            if isinstance(preset, bool) or preset not in presets.PRESETS:
+                raise ValueError(f"unknown preset id {preset!r}")
+            self.preset_id = int(preset)
+        if isinstance(effort, bool) or effort not in (0, 1, 2):
             raise ValueError("effort must be 0 (quick), 1 (normal) or 2 (thorough)")
         self.effort = effort
         _check_code(checksum, 1)            # validates the argument
         self.checksum = checksum
-        if not isinstance(memory, int) or memory < (1 << 20):
+        if isinstance(memory, bool) or not isinstance(memory, int) or memory < (1 << 20):
             raise ValueError("memory must be a number of bytes (at least 1 MiB)")
         self.memory = memory
         if filter not in ("auto", "none", "x86"):
             raise ValueError("filter must be 'auto', 'none' or 'x86'")
         self.filter = filter
+        if records != "auto":
+            if isinstance(records, bool) or not isinstance(records, int) or \
+                    not (records == 0 or 2 <= records <= MAX_RECORD_LENGTH):
+                raise ValueError("records must be 'auto', 0 (none) or a record length of 2..%d"
+                                 % MAX_RECORD_LENGTH)
+        self.records = records
+        if primer_opt not in ("auto", True, False):
+            raise ValueError("primer must be 'auto', True or False")
+        self.primer = primer_opt
+
+    def key(self, pid: Optional[int]) -> Any:
+        return ("p", pid) if pid is not None else ("r", self.recipe_bytes)
 
 
-def _sample(arr: np.ndarray, n: int) -> np.ndarray:
-    """A few evenly spaced chunks, enough to compare candidate models."""
-    if n <= SAMPLE_CHUNK * SAMPLE_CHUNKS:
-        return arr
+def _sample(arr: np.ndarray, n: int, size: int, align: int = 1) -> np.ndarray:
+    """Three evenly spaced chunks (starting on record boundaries) totalling about ``size`` bytes."""
+    if n <= size:
+        return arr[:n]
+    chunk = size // 3
+    if align > 1:
+        if chunk < align:
+            return arr[:size]
+        chunk -= chunk % align
+    step = (n - chunk) // 2
     parts = []
-    step = (n - SAMPLE_CHUNK) // (SAMPLE_CHUNKS - 1)
-    for i in range(SAMPLE_CHUNKS):
+    for i in range(3):
         start = i * step
-        parts.append(arr[start:start + SAMPLE_CHUNK])
+        start -= start % align
+        parts.append(arr[start:start + chunk])
     return np.concatenate(parts)
 
 
-def _candidate_presets(arr: np.ndarray, n: int, effort: int) -> List[int]:
+def _candidate_presets(n: int, text: bool, effort: int) -> List[int]:
     ids = presets.PRESET_IDS
     if n < TINY_LIMIT:
         return [ids["tiny"]]
-    text = looks_like_text(arr)
     if effort == 0:
         return [ids["text"] if text else ids["binary"]]
     if text:
         return [ids["text"], ids["universal"]]
     return [ids["binary"], ids["universal"], ids["text"]]
+
+
+# A configuration is (preset id or None, recipe, use x86 filter, primer id, record length).
+_Config = Tuple[Optional[int], Dict[str, Any], bool, int, int]
+
+
+class _FrameEncoder:
+    """Finds a good configuration for one block of data and codes it."""
+
+    def __init__(self, arr: np.ndarray, n: int, crc: int, check: int, opts: _Options, with_len: bool,
+                 stored_total: int):
+        self.arr = arr
+        self.n = n
+        self.crc = crc
+        self.check = check
+        self.opts = opts
+        self.with_len = with_len
+        self.stored_total = stored_total
+        self.best: Optional[bytes] = None          # smallest complete frame found so far
+        self._filtered: Optional[np.ndarray] = None
+
+    def source(self, x86: bool) -> np.ndarray:
+        if not x86:
+            return self.arr
+        if self._filtered is None:
+            self._filtered = self.arr.copy()
+            _x86(self._filtered, self.n, 0)
+        return self._filtered
+
+    def header(self, cfg: _Config, shrink: int, payload_len: int) -> bytes:
+        pid, _rec, x86, prim, reclen = cfg
+        return _frame_header(M_PRESET if pid is not None else M_RECIPE, self.check, self.n, self.crc,
+                             filt=filters.FILTER_X86 if x86 else 0, primer_id=prim, shrink=shrink, reclen=reclen,
+                             preset_id=pid, recipe_bytes=self.opts.recipe_bytes if pid is None else None,
+                             payload_len=payload_len if self.with_len else None)
+
+    def full(self, cfg: _Config) -> bool:
+        """Code everything with ``cfg``; keep the frame if it is the smallest so far."""
+        pid, rec, x86, prim, reclen = cfg
+        shrink = _pick_shrink(rec, self.n + primer.length(prim), self.opts.memory)
+        limit = (len(self.best) if self.best is not None else self.stored_total) - 1
+        dcap = min(self.n, limit - len(self.header(cfg, shrink, self.n)))
+        payload = _model_encode(self.source(x86), self.n, self.opts.key(pid), rec, shrink, dcap, prim, reclen)
+        if payload is None:
+            return False
+        frame = self.header(cfg, shrink, len(payload)) + payload
+        if len(frame) > limit:
+            return False
+        self.best = frame
+        return True
+
+    def sampled(self, cfg: _Config, samp: np.ndarray, cap: int) -> Optional[int]:
+        """Payload size of ``cfg`` on a sample (no primer), or ``None`` if above ``cap``."""
+        _pid, rec, _x86_, _prim, reclen = cfg
+        sn = int(samp.size)
+        payload = _model_encode(samp, sn, None, rec, _pick_shrink(rec, sn, self.opts.memory), min(sn, cap),
+                                0, reclen)
+        return len(payload) if payload is not None else None
+
+    def run(self) -> Optional[bytes]:
+        o = self.opts
+        n = self.n
+        arr = self.arr
+        text = analysis.looks_like_text(arr)
+        if o.recipe is not None:
+            cands: List[Tuple[Optional[int], Dict[str, Any]]] = [(None, o.recipe)]
+        elif o.preset_id is not None:
+            cands = [(o.preset_id, presets.PRESETS[o.preset_id])]
+        else:
+            cands = [(pid, presets.PRESETS[pid]) for pid in _candidate_presets(n, text, o.effort)]
+
+        want_x86 = o.filter == "x86" or (o.filter == "auto" and n >= 4096
+                                         and _x86_count(arr, n) >= n * X86_DENSITY)
+        toggle_x86 = want_x86 and o.filter == "auto" and o.effort >= 1
+        if o.primer == "auto":
+            prim = 1 if (n <= PRIMER_LIMIT and _jit.HAVE_NUMBA) else 0
+        else:
+            prim = 1 if o.primer else 0
+        reclen = 0
+        rec_cands: List[int] = []
+        if o.records == "auto":
+            if o.effort >= 1 and not text and n >= 256:
+                rec_cands = analysis.record_candidates(arr, n)
+        else:
+            reclen = o.records
+
+        def with_records(cur: _Config, r: int) -> List[_Config]:
+            # a record length changes which model is best, so every candidate gets another go
+            return [(pid, rec, cur[2], cur[3], r) for pid, rec in cands]
+
+        small = o.effort >= 2 or n <= FULL_TRIAL_LIMIT
+        if small or (len(cands) == 1 and not toggle_x86 and not rec_cands):
+            # ---- every candidate codes everything; the best complete frame wins
+            cur: Optional[_Config] = None
+            for pid, rec in cands:
+                cfg = (pid, rec, want_x86, prim, reclen)
+                if self.full(cfg) or cur is None:
+                    cur = cfg
+            if toggle_x86:
+                cfg = (cur[0], cur[1], not cur[2], cur[3], cur[4])
+                if self.full(cfg):
+                    cur = cfg
+            for r in rec_cands:
+                for cfg in with_records(cur, r):
+                    if self.full(cfg):
+                        cur = cfg
+            if small and o.primer == "auto" and prim and o.effort >= 1:
+                cfg = (cur[0], cur[1], cur[2], 0, cur[4])
+                if self.full(cfg):
+                    cur = cfg
+            return self.best
+
+        # ---- compare the candidates on a sample, then code everything once
+        align = rec_cands[0] if rec_cands else 1
+        size = min(max(SAMPLE_MIN, n // 8), SAMPLE_MAX)
+        samples: Dict[bool, np.ndarray] = {}
+
+        def samp(x86: bool) -> np.ndarray:
+            if x86 not in samples:
+                samples[x86] = _sample(self.source(x86), n, size, align)
+            return samples[x86]
+
+        best_cfg: _Config = (cands[0][0], cands[0][1], want_x86, prim, reclen)
+        best_score = int(samp(want_x86).size) + 1
+        for pid, rec in cands:
+            cfg = (pid, rec, want_x86, prim, reclen)
+            sc = self.sampled(cfg, samp(want_x86), best_score - 1)
+            if sc is not None:
+                best_cfg, best_score = cfg, sc
+        if toggle_x86:
+            cfg = (best_cfg[0], best_cfg[1], not best_cfg[2], best_cfg[3], best_cfg[4])
+            sc = self.sampled(cfg, samp(cfg[2]), best_score - 1)
+            if sc is not None:
+                best_cfg, best_score = cfg, sc
+        if rec_cands:
+            for cfg in with_records(best_cfg, rec_cands[0]):
+                sc = self.sampled(cfg, samp(cfg[2]), int(best_score * RECORD_GAIN))
+                if sc is not None:
+                    best_cfg, best_score = cfg, sc
+        self.full(best_cfg)
+        return self.best
 
 
 def _encode_frame(data, opts: _Options, with_len: bool) -> bytes:
@@ -282,94 +500,9 @@ def _encode_frame(data, opts: _Options, with_len: bool) -> bytes:
         return _frame_header(M_FILL, check, n, crc, payload_len=1 if with_len else None) + bytes((first,))
 
     stored_hdr = _frame_header(M_STORED, check, n, crc, payload_len=n if with_len else None)
-    stored_total = len(stored_hdr) + n
-
-    def stored() -> bytes:
-        return stored_hdr + bytes(data)
-
     arr = np.array(view)                      # private, writable copy for the kernel
-    filt_arr: Optional[np.ndarray] = None     # filtered copy, made on demand
-
-    def filtered() -> np.ndarray:
-        nonlocal filt_arr
-        if filt_arr is None:
-            filt_arr = arr.copy()
-            _x86(filt_arr, n, 0)
-        return filt_arr
-
-    # ---- which (recipe, filter) combinations are in the race? --------------
-    if opts.recipe is not None:
-        cands: List[Tuple[Optional[int], Dict[str, Any]]] = [(None, opts.recipe)]
-    elif opts.preset_id is not None:
-        cands = [(opts.preset_id, presets.PRESETS[opts.preset_id])]
-    else:
-        cands = [(pid, presets.PRESETS[pid]) for pid in _candidate_presets(arr, n, opts.effort)]
-
-    want_x86 = False
-    if opts.filter == "x86":
-        want_x86 = True
-    elif opts.filter == "auto" and n >= 4096:
-        want_x86 = _x86_count(arr, n) >= n * X86_DENSITY
-    try_both_filters = want_x86 and opts.filter == "auto" and opts.effort >= 1
-
-    def frame_for(pid: Optional[int], rec: Dict[str, Any], use_x86: bool, shrink: int,
-                  payload: bytes) -> bytes:
-        extras = (filters.FILTER_X86 if use_x86 else 0) | (shrink << 4)
-        hdr = _frame_header(M_PRESET if pid is not None else M_RECIPE, check, n, crc,
-                            extras=extras, preset_id=pid,
-                            recipe_bytes=opts.recipe_bytes if pid is None else None,
-                            payload_len=len(payload) if with_len else None)
-        return hdr + payload
-
-    def header_len(pid: Optional[int], extras_present: bool) -> int:
-        base = len(stored_hdr) - (len(_varint(n)) if with_len else 0)
-        base += 1 if extras_present else 0
-        base += 1 if pid is not None else len(_varint(len(opts.recipe_bytes))) + len(opts.recipe_bytes)
-        return base + (len(_varint(n)) if with_len else 0)     # upper bound on the varint size
-
-    best: Optional[bytes] = None
-
-    def consider(pid, rec, use_x86) -> None:
-        nonlocal best
-        shrink = _pick_shrink(rec, n, opts.memory)
-        limit = (len(best) if best is not None else stored_total) - 1
-        dcap = min(n, limit - header_len(pid, use_x86 or shrink > 0))
-        payload = _model_encode(filtered() if use_x86 else arr, n, rec, shrink, dcap)
-        if payload is None:
-            return
-        frame = frame_for(pid, rec, use_x86, shrink, payload)
-        if best is None or len(frame) < len(best):
-            if len(frame) < stored_total:
-                best = frame
-
-    full_trials = opts.effort >= 2 or n <= FULL_TRIAL_LIMIT
-    multiple = len(cands) > 1 or try_both_filters
-    if not multiple:
-        pid, rec = cands[0]
-        consider(pid, rec, want_x86)
-    elif full_trials:
-        for pid, rec in cands:
-            consider(pid, rec, False)
-            if want_x86:
-                consider(pid, rec, True)
-    else:
-        # Compare the candidates on a sample, then code everything with the winner.
-        samp = _sample(arr, n)
-        sn = int(samp.size)
-        scores = []
-        for pid, rec in cands:
-            p = _model_encode(samp, sn, rec, _pick_shrink(rec, sn, opts.memory), sn)
-            scores.append(len(p) if p is not None else sn + 1)
-        k = min(range(len(cands)), key=lambda i: scores[i])
-        pid, rec = cands[k]
-        use_x86 = want_x86
-        if try_both_filters:
-            fs = _sample(filtered(), n)
-            p = _model_encode(fs, sn, rec, _pick_shrink(rec, sn, opts.memory), sn)
-            use_x86 = p is not None and len(p) < scores[k]
-        consider(pid, rec, use_x86)
-
-    return best if best is not None else stored()
+    frame = _FrameEncoder(arr, n, crc, check, opts, with_len, len(stored_hdr) + n).run()
+    return frame if frame is not None else stored_hdr + bytes(data)
 
 
 # ---------------------------------------------------------------------------
@@ -379,8 +512,8 @@ def _encode_frame(data, opts: _Options, with_len: bool) -> bytes:
 class FrameInfo:
     """Parsed header of one frame."""
 
-    __slots__ = ("offset", "method", "check_code", "n", "filter", "shrink", "preset_id", "recipe",
-                 "payload_offset", "payload_len", "has_len", "crc_bytes", "end")
+    __slots__ = ("offset", "method", "check_code", "n", "filter", "primer", "shrink", "reclen", "preset_id",
+                 "recipe", "key", "payload_offset", "payload_len", "has_len", "crc_bytes", "end")
 
     def as_dict(self) -> Dict[str, Any]:
         d = {
@@ -391,6 +524,8 @@ class FrameInfo:
             "payload_size": self.payload_len,
             "check_bytes": _CHECK_SIZES[self.check_code],
             "filter": filters.FILTER_NAMES.get(self.filter, "?"),
+            "primer": bool(self.primer),
+            "record_length": self.reclen,
             "table_shrink": self.shrink,
         }
         if self.method == M_PRESET:
@@ -418,22 +553,38 @@ def _parse_frame(buf, pos: int, end: int) -> FrameInfo:
     if f.n > MAX_FRAME_SIZE:
         raise CorruptDataError("frame claims an impossible size")
     f.filter = 0
+    f.primer = 0
     f.shrink = 0
+    f.reclen = 0
     f.preset_id = None
     f.recipe = None
+    f.key = None
     if flags & 0x10:
         if f.method in (M_STORED, M_FILL):
             raise CorruptDataError("invalid frame flags")
         if pos >= end:
             raise CorruptDataError("truncated frame header")
-        extras = buf[pos]
+        options = buf[pos]
         pos += 1
-        if extras == 0:
-            raise CorruptDataError("invalid frame flags")
-        f.filter = extras & 15
-        f.shrink = extras >> 4
+        if options == 0 or options & 0xC0:
+            raise CorruptDataError("invalid frame options (written by a newer PuffinZip?)")
+        f.filter = options & 3
+        f.primer = (options >> 2) & 3
         if f.filter not in filters.FILTER_NAMES:
             raise CorruptDataError("unknown filter %d (written by a newer PuffinZip?)" % f.filter)
+        if f.primer and f.primer not in primer.PRIMERS:
+            raise CorruptDataError("unknown primer %d (written by a newer PuffinZip?)" % f.primer)
+        if options & 0x10:
+            if pos >= end:
+                raise CorruptDataError("truncated frame header")
+            f.shrink = buf[pos]
+            pos += 1
+            if not (1 <= f.shrink <= _recipe.MAX_SHRINK):
+                raise CorruptDataError("invalid table shrink value")
+        if options & 0x20:
+            f.reclen, pos = _read_varint(buf, pos, end)
+            if not (2 <= f.reclen <= MAX_RECORD_LENGTH):
+                raise CorruptDataError("invalid record length")
     if f.method == M_PRESET:
         if pos >= end:
             raise CorruptDataError("truncated frame header")
@@ -442,14 +593,17 @@ def _parse_frame(buf, pos: int, end: int) -> FrameInfo:
         if f.preset_id not in presets.PRESETS:
             raise CorruptDataError("unknown preset %d (written by a newer PuffinZip?)" % f.preset_id)
         f.recipe = presets.PRESETS[f.preset_id]
+        f.key = ("p", f.preset_id)
     elif f.method == M_RECIPE:
         rlen, pos = _read_varint(buf, pos, end)
         if rlen > MAX_RECIPE_BYTES or rlen > end - pos:
             raise CorruptDataError("bad embedded recipe")
+        raw = bytes(buf[pos:pos + rlen])
         try:
-            f.recipe = _recipe.from_bytes(bytes(buf[pos:pos + rlen]))
+            f.recipe = _recipe.from_bytes(raw)
         except _recipe.RecipeError as exc:
             raise CorruptDataError("bad embedded recipe: %s" % exc) from None
+        f.key = ("r", raw)
         pos += rlen
     if f.has_len:
         f.payload_len, pos = _read_varint(buf, pos, end)
@@ -488,20 +642,24 @@ def _decode_frame(buf, f: FrameInfo, memory_limit: Optional[int]) -> bytes:
     elif f.method == M_FILL:
         out = bytes(payload) * f.n
     else:
-        need = _recipe.memory_estimate(f.recipe, f.n, f.shrink, validated=True)
+        skip = primer.length(f.primer)
+        need = _recipe.memory_estimate(f.recipe, f.n + skip, f.shrink, validated=True)
         if memory_limit is not None and need > memory_limit:
             raise MemoryLimitError(
                 "decoding this frame needs about %d MiB of model memory, more than the limit of %d MiB "
                 "(pass a larger memory_limit if you trust the file)" % (need >> 20, memory_limit >> 20))
-        comp = _recipe.compile_recipe(f.recipe, f.n, f.shrink, validated=True, memory_limit=None)
+        comp, prim, skip = _instantiate(f.key, f.recipe, f.n, f.shrink, f.primer, f.reclen)
         src = np.array(np.frombuffer(payload, np.uint8))
-        dst = np.zeros(f.n, np.uint8)
-        used = _run(1, src, f.n, dst, comp, f.payload_len, 0)
+        dst = np.zeros(f.n + skip, np.uint8)
+        if skip:
+            dst[:skip] = prim
+        used = _run(1, src, f.n + skip, dst, comp, f.payload_len, 0)
         if used != f.payload_len:
             raise CorruptDataError("compressed data is damaged (stream length mismatch)")
+        body = dst[skip:]
         if f.filter == filters.FILTER_X86:
-            _x86(dst, f.n, 1)
-        out = dst.tobytes()
+            _x86(body, f.n, 1)
+        out = body.tobytes()
     nchk = _CHECK_SIZES[f.check_code]
     if nchk:
         crc = (zlib.crc32(out) & 0xFFFFFFFF).to_bytes(4, "little")[:nchk]
@@ -533,6 +691,7 @@ def _walk(buf, max_size: Optional[int]) -> List[FrameInfo]:
 
 def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[Dict[str, Any]] = None,
              effort: int = 1, checksum: Union[str, int] = "auto", filter: str = "auto",
+             records: Union[str, int] = "auto", primer: Union[str, bool] = "auto",
              block_size: int = DEFAULT_BLOCK_SIZE, memory: int = DEFAULT_MEMORY,
              threads: int = 1) -> bytes:
     """Compress a bytes-like object and return the compressed bytes.
@@ -551,6 +710,12 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
         below 256 bytes, 2 below 64 KiB, otherwise a full CRC-32); or give the
         number of bytes explicitly (0, 1, 2 or 4).
     filter : ``"auto"``, ``"none"`` or ``"x86"`` (see :mod:`puffinzip.filters`).
+    records : ``"auto"`` looks for fixed-length records (bitmaps, tables of
+        structs) and tells the model about them when that helps; ``0`` turns
+        this off; a number forces that record length.
+    primer : ``"auto"`` lets the model read a built-in piece of typical text
+        first when the input is small enough for that to matter (it makes
+        small files noticeably smaller); ``True`` / ``False`` force it.
     block_size : larger inputs are split into independent frames of this size.
     memory : model memory (bytes) the encoder may use per frame.  The decoder
         needs the same amount.
@@ -561,7 +726,7 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
         mv = mv.cast("B")
     if not (4096 <= block_size <= MAX_FRAME_SIZE):
         raise ValueError("block_size must be between 4096 and %d" % MAX_FRAME_SIZE)
-    opts = _Options(preset, recipe, effort, checksum, memory, filter)
+    opts = _Options(preset, recipe, effort, checksum, memory, filter, records, primer)
     n = len(mv)
     if n <= block_size:
         return _encode_frame(mv, opts, False)
@@ -604,7 +769,7 @@ def info(data) -> List[Dict[str, Any]]:
 
 def warmup() -> None:
     """Compile the kernel now (Numba compiles on first use, which takes a few seconds once)."""
-    blob = compress(b"puffinzip warm-up " * 8, preset="tiny", checksum=0)
+    blob = compress(b"puffinzip warm-up " * 8, preset="tiny", checksum=0, primer=False)
     decompress(blob)
     x = np.zeros(16, np.uint8)
     _x86(x, 16, 0)
@@ -618,12 +783,13 @@ def warmup() -> None:
 def compress_file(src: str, dst: str, preset: Union[str, int, None] = "auto", *,
                   recipe: Optional[Dict[str, Any]] = None, effort: int = 1,
                   checksum: Union[str, int] = "auto", filter: str = "auto",
+                  records: Union[str, int] = "auto", primer: Union[str, bool] = "auto",
                   block_size: int = DEFAULT_BLOCK_SIZE, memory: int = DEFAULT_MEMORY, threads: int = 1,
                   progress: Optional[Callable[[int, int], None]] = None) -> Tuple[int, int]:
     """Compress file ``src`` into ``dst`` block by block.  Returns (original, compressed) sizes."""
     if not (4096 <= block_size <= MAX_FRAME_SIZE):
         raise ValueError("block_size must be between 4096 and %d" % MAX_FRAME_SIZE)
-    opts = _Options(preset, recipe, effort, checksum, memory, filter)
+    opts = _Options(preset, recipe, effort, checksum, memory, filter, records, primer)
     total = os.path.getsize(src)
     done = 0
     written = 0

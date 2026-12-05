@@ -19,7 +19,7 @@ Schema (all keys optional except ``models``)::
       ],
       "match": [{"minlen": 6, "bits": 22, "rate": 6}],     # 0..2
       "mixers": [{"ctx": [], "size": 1, "bit": "c0"}],     # 1..8 weight-set selectors
-      "final": "none",                 # selector of the 2nd layer: none | c0 | bitpos
+      "final": "none",                 # selector of the 2nd layer: none | c0 | bitpos | order
       "apms": [{"ctx": [], "size": 1, "rate": 6, "weight": 4, "hashed": false}],
       "mix_weight": 2,                 # mix_weight + sum(apm weights) must be 16
       "lr": [112, 112, 0],             # learning rate: start, end, decay shift
@@ -32,7 +32,8 @@ Context terms
 ``["byte", k]`` or ``["byte", k, mask]``  the k-th previous byte (k >= 1), optionally masked
 ``["word"]`` ``["pword"]`` ``["pword2"]``  hash of the current / previous / second previous word
 ``["col"]``                              column within the current line
-``["above", off]``                       byte of the previous line at column ``col + off``
+``["above", off]``                       byte of the previous line at column ``col + off``;
+``["above", off, up, mask]``             ``up`` = 2 looks two lines up, ``mask`` keeps some bits
 ``["line", k]``                          hash of the first ``k`` bytes of the current line
 ``["field", d]``                         number of delimiters seen in this line
                                          (d: 0 ``,`` 1 TAB 2 space 3 ``;`` 4 ``|``)
@@ -43,6 +44,17 @@ Context terms
                                          byte / the previous two bytes ("indirect" context)
 ``["ebyte"]`` ``["mlen"]``               byte predicted by the match model / its length class
 ``["const", a]``                         a constant (decorrelates otherwise equal contexts)
+
+A "line" normally ends at a newline.  When the encoder finds that the data
+consists of fixed-length records (a bitmap, a table of structs, ...) it stores
+the record length in the frame, and ``col``, ``above``, ``line`` and ``field``
+then refer to records instead - the same recipe becomes a 2-D model.
+
+Mixer selectors combine a context with one per-bit quantity (``"bit"``):
+``none``, ``c0`` (the bits of the current byte so far), ``bitpos``, ``match``
+(state of the match model), ``match_bitpos``, ``order`` (how many models
+have seen their current context before - a confidence signal) and
+``order_bitpos``.
 """
 from __future__ import annotations
 
@@ -65,7 +77,7 @@ FEATURES: Dict[str, Tuple[int, int, bool, bool]] = {
     "word": (K.F_WORD, 0, False, False),
     "pword": (K.F_PWORD, 0, False, False),
     "col": (K.F_COL, 0, True, True),
-    "above": (K.F_ABOVE, 1, True, True),
+    "above": (K.F_ABOVE, 3, True, True),
     "posmod": (K.F_POSMOD, 1, False, True),
     "ebyte": (K.F_EBYTE, 0, False, True),
     "mlen": (K.F_MLEN, 0, True, True),
@@ -80,10 +92,10 @@ FEATURES: Dict[str, Tuple[int, int, bool, bool]] = {
 }
 _FEATURE_BY_ID = {v[0]: k for k, v in FEATURES.items()}
 
-BIT_KINDS = {"none": 0, "c0": 1, "bitpos": 2, "match": 3, "match_bitpos": 4}
+BIT_KINDS = {"none": 0, "c0": 1, "bitpos": 2, "match": 3, "match_bitpos": 4, "order": 5, "order_bitpos": 6}
 _BIT_KIND_NAMES = {v: k for k, v in BIT_KINDS.items()}
-_BIT_MULT = {0: 1, 1: 256, 2: 8, 3: 33, 4: 264}
-FINAL_KINDS = {"none": 0, "c0": 1, "bitpos": 2}
+_BIT_MULT = {0: 1, 1: 256, 2: 8, 3: 33, 4: 264, 5: 32, 6: 256}
+FINAL_KINDS = {"none": 0, "c0": 1, "bitpos": 2, "order": 3}
 _FINAL_NAMES = {v: k for k, v in FINAL_KINDS.items()}
 
 MAX_MODELS = 32
@@ -99,7 +111,7 @@ MAX_SELECTOR_SETS = 1 << 20          # weight sets per mixer
 MAX_APM_DIRECT = 1024
 DEFAULT_MEMORY_LIMIT = 2 << 30       # refuse to build models larger than this unless told otherwise
 
-SIZE_SLACK = 2                       # buckets = input length / 4 unless the recipe asks for fewer
+SIZE_SLACK = 1                       # buckets = input length / 2 unless the recipe asks for fewer
 MAX_SHRINK = 15
 
 
@@ -144,10 +156,17 @@ def _norm_term(term: Any, what: str) -> List[Any]:
         k = _int(args[0], 1, MAX_DISTANCE, f"{what}: byte distance")
         mask = _int(args[1], 1, 255, f"{what}: byte mask")
         return [name, k, mask]
+    if name == "above":
+        if len(args) == 1:
+            args.append(1)
+        if len(args) == 2:
+            args.append(255)
+        if len(args) != 3:
+            raise RecipeError(f"{what}: 'above' takes an offset and optionally lines-up and a mask")
+        return [name, _int(args[0], -8, 8, f"{what}: above offset"), _int(args[1], 1, 2, f"{what}: above lines up"),
+                _int(args[2], 1, 255, f"{what}: above mask")]
     if len(args) != npar:
         raise RecipeError(f"{what}: {name!r} takes {npar} parameter(s)")
-    if name == "above":
-        return [name, _int(args[0], -8, 8, f"{what}: above offset")]
     if name == "posmod":
         return [name, _int(args[0], 2, 65536, f"{what}: posmod modulus")]
     if name == "const":
@@ -316,10 +335,10 @@ def _all_contexts(r: Dict[str, Any]) -> List[List[List[Any]]]:
 
 def _term_key(term: List[Any]) -> Tuple[int, int, int]:
     fid = FEATURES[term[0]][0]
+    if term[0] == "above":
+        return fid, (term[1] + 8) | ((term[2] - 1) << 8), term[3]
     a = term[1] if len(term) > 1 else 0
     b = term[2] if len(term) > 2 else 0
-    if term[0] == "above":
-        a += 8
     return fid, a, b
 
 
@@ -367,6 +386,8 @@ def _put_ctx(buf: bytearray, ctx: List[List[Any]]) -> None:
         buf.append(FEATURES[t[0]][0])
         if t[0] == "above":
             _put_varint(buf, t[1] + 8)
+            _put_varint(buf, t[2])
+            _put_varint(buf, t[3])
         else:
             for a in t[1:]:
                 _put_varint(buf, a)
@@ -516,7 +537,19 @@ def from_json(text: str) -> Dict[str, Any]:
 def _ctx_str(ctx: List[List[Any]]) -> str:
     if not ctx:
         return "-"
-    return " ".join(t[0] + ("(" + ",".join(str(a) for a in t[1:]) + ")" if len(t) > 1 else "") for t in ctx)
+    def one(t: List[Any]) -> str:
+        t = _norm_term(t, "ctx")
+        args = list(t[1:])
+        if t[0] == "byte" and args[1] == 255:
+            args = args[:1]
+        elif t[0] == "above":
+            if args[2] == 255:
+                args = args[:2]
+                if args[1] == 1:
+                    args = args[:1]
+        return t[0] + ("(" + ",".join(str(a) for a in args) + ")" if args else "")
+
+    return " ".join(one(t) for t in ctx)
 
 
 def describe(recipe: Dict[str, Any]) -> str:
@@ -587,6 +620,12 @@ def memory_estimate(recipe: Dict[str, Any], n: int, shrink: int = 0, *, validate
     return total
 
 
+# Positions (in ``Compiled.args``) of the arrays that change while the kernel
+# runs and that together are the complete model state:
+#   ind, T, smt, MT, mm_p, mm_st, W, W2, A, fs
+STATE_INDEX = (2, 3, 9, 16, 18, 19, 20, 27, 28, 48)
+
+
 class Compiled:
     """A recipe instantiated for one input length: configuration + fresh model state."""
 
@@ -596,6 +635,10 @@ class Compiled:
         self.P = P
         self.args = args
         self.memory = memory
+
+    def state(self) -> List[np.ndarray]:
+        """The arrays that make up the learned state (see ``STATE_INDEX``)."""
+        return [self.args[i] for i in STATE_INDEX]
 
 
 def _aligned_zeros(size: int) -> np.ndarray:

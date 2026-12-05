@@ -1,0 +1,422 @@
+"""Command line interface: ``python -m puffinzip <command> ...``.
+
+Commands
+--------
+compress    FILE [-o OUT]      write FILE.pz
+decompress  FILE.pz [-o OUT]   restore the original
+info        FILE.pz            show what is inside a compressed file
+bench       PATH ...           compare with gzip / bzip2 / xz / zstd / brotli on your files
+evolve      PATH ...           search for a model recipe tuned to your files
+show        [PRESET | FILE]    print a preset or a recipe in readable form
+selftest                       quick check that this installation works
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from typing import List, Optional
+
+from . import __version__, _jit, codec, presets
+from . import recipe as _recipe
+
+EXT = ".pz"
+
+
+def _physical_memory() -> int:
+    try:
+        return int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+    except (AttributeError, ValueError, OSError):
+        pass
+    try:                                    # Windows
+        import ctypes
+
+        class _Status(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        st = _Status()
+        st.dwLength = ctypes.sizeof(_Status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):       # type: ignore[attr-defined]
+            return int(st.ullTotalPhys)
+    except Exception:
+        pass
+    return 8 << 30
+
+
+def default_threads(memory: int) -> int:
+    """As many threads as there are cores, but never more than fit into half of the RAM."""
+    cores = os.cpu_count() or 1
+    by_memory = max(1, (_physical_memory() // 2) // max(memory, 1))
+    return max(1, min(cores, by_memory, 16))
+
+
+def _human(n: float) -> str:
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "bytes" else f"{n:.2f} {unit}"
+        n /= 1024.0
+    return f"{n:.2f} GB"
+
+
+class _Progress:
+    def __init__(self, label: str, quiet: bool):
+        self.label = label
+        self.active = (not quiet) and sys.stderr.isatty()
+        self.last = 0.0
+
+    def __call__(self, done: int, total: int) -> None:
+        if not self.active:
+            return
+        now = time.time()
+        if done < total and now - self.last < 0.2:
+            return
+        self.last = now
+        pct = 100.0 * done / total if total else 100.0
+        sys.stderr.write(f"\r{self.label}: {pct:5.1f}%")
+        sys.stderr.flush()
+
+    def finish(self) -> None:
+        if self.active:
+            sys.stderr.write("\r" + " " * (len(self.label) + 10) + "\r")
+            sys.stderr.flush()
+
+
+def _check_output(path: str, force: bool) -> None:
+    if os.path.exists(path) and not force:
+        raise SystemExit(f"puffinzip: {path} already exists (use --force to overwrite)")
+
+
+def _load_recipe(path: Optional[str]):
+    if not path:
+        return None
+    with open(path, "r", encoding="utf-8") as fh:
+        return _recipe.from_json(fh.read())
+
+
+def _warn_slow() -> None:
+    if not _jit.HAVE_NUMBA:
+        sys.stderr.write("puffinzip: Numba is not installed - running the pure-Python kernel, which is about\n"
+                         "           a thousand times slower.  Install it with:  pip install numba\n")
+
+
+def _records_arg(value: str):
+    if value == "auto":
+        return "auto"
+    if value in ("off", "none", "0"):
+        return 0
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected 'auto', 'off' or a record length") from None
+
+
+# ---------------------------------------------------------------------------
+
+def cmd_compress(a: argparse.Namespace) -> int:
+    _warn_slow()
+    memory = a.memory_mb << 20
+    threads = a.threads or default_threads(memory)
+    status = 0
+    for src in a.files:
+        dst = a.output if a.output else src + EXT
+        if not os.path.isfile(src):
+            sys.stderr.write(f"puffinzip: {src}: no such file\n")
+            status = 1
+            continue
+        _check_output(dst, a.force)
+        prog = _Progress("compressing " + os.path.basename(src), a.quiet)
+        t0 = time.time()
+        try:
+            n, c = codec.compress_file(src, dst, a.preset, recipe=_load_recipe(a.recipe), effort=a.effort,
+                                       filter=a.filter, records=a.records,
+                                       primer="auto" if not a.no_primer else False,
+                                       block_size=a.block_mb << 20, memory=memory, threads=threads,
+                                       progress=prog)
+        except BaseException:
+            prog.finish()
+            if os.path.exists(dst):
+                os.remove(dst)
+            raise
+        prog.finish()
+        dt = time.time() - t0
+        if not a.quiet:
+            ratio = 100.0 * c / n if n else 100.0
+            print(f"{src}: {_human(n)} -> {_human(c)}  ({ratio:.2f}% of the original, "
+                  f"{8.0 * c / n if n else 0:.3f} bits per byte)  in {dt:.1f} s  -> {dst}")
+    return status
+
+
+def cmd_decompress(a: argparse.Namespace) -> int:
+    _warn_slow()
+    memory = a.memory_mb << 20
+    threads = a.threads or default_threads(memory)
+    status = 0
+    for src in a.files:
+        if a.output:
+            dst = a.output
+        elif src.endswith(EXT) and len(src) > len(EXT):
+            dst = src[:-len(EXT)]
+        else:
+            dst = src + ".out"
+        if not os.path.isfile(src):
+            sys.stderr.write(f"puffinzip: {src}: no such file\n")
+            status = 1
+            continue
+        _check_output(dst, a.force)
+        prog = _Progress("decompressing " + os.path.basename(src), a.quiet)
+        t0 = time.time()
+        try:
+            c, n = codec.decompress_file(src, dst, memory_limit=None if a.memory_mb == 0 else memory,
+                                         threads=threads, progress=prog)
+        except codec.PuffinZipError as exc:
+            prog.finish()
+            if os.path.exists(dst):
+                os.remove(dst)
+            sys.stderr.write(f"puffinzip: {src}: {exc}\n")
+            status = 1
+            continue
+        except BaseException:
+            prog.finish()
+            if os.path.exists(dst):
+                os.remove(dst)
+            raise
+        prog.finish()
+        if not a.quiet:
+            print(f"{src}: {_human(c)} -> {_human(n)}  in {time.time() - t0:.1f} s  -> {dst}")
+    return status
+
+
+def cmd_info(a: argparse.Namespace) -> int:
+    for src in a.files:
+        with open(src, "rb") as fh:
+            data = fh.read()
+        try:
+            frames = codec.info(data)
+        except codec.PuffinZipError as exc:
+            sys.stderr.write(f"puffinzip: {src}: {exc}\n")
+            return 1
+        if a.json:
+            print(json.dumps({"file": src, "frames": frames}, indent=1))
+            continue
+        total = sum(f["original_size"] for f in frames)
+        print(f"{src}: {len(frames)} frame(s), {_human(len(data))} compressed, {_human(total)} original"
+              + (f" ({100.0 * len(data) / total:.2f}%)" if total else ""))
+        for i, f in enumerate(frames):
+            extra = []
+            if f["filter"] != "none":
+                extra.append("filter " + f["filter"])
+            if f["primer"]:
+                extra.append("primer")
+            if f["record_length"]:
+                extra.append("records of %d bytes" % f["record_length"])
+            if f["table_shrink"]:
+                extra.append("tables / %d" % (1 << f["table_shrink"]))
+            what = f["method"] if "preset" not in f else f["preset"]
+            print(f"  frame {i}: {f['original_size']:>12,} -> {f['frame_size']:>12,} bytes  {what}"
+                  + ("  [" + ", ".join(extra) + "]" if extra else ""))
+    return 0
+
+
+def cmd_bench(a: argparse.Namespace) -> int:
+    from . import bench
+
+    _warn_slow()
+    memory = a.memory_mb << 20
+    result = bench.run(a.paths, preset=a.preset, recipe=_load_recipe(a.recipe), effort=a.effort,
+                       threads=a.threads or default_threads(memory), block_size=a.block_mb << 20, memory=memory,
+                       limit=a.limit, baselines=[] if a.no_baselines else None, cache_path=a.cache,
+                       progress=None if a.quiet else (lambda line: print(line, flush=True)))
+    if not a.quiet:
+        print()
+    print(bench.format_report(result, markdown=a.markdown))
+    if a.json:
+        with open(a.json, "w", encoding="utf-8") as fh:
+            json.dump(result, fh, indent=1)
+    return 0
+
+
+def cmd_evolve(a: argparse.Namespace) -> int:
+    from . import evolve
+
+    if not _jit.HAVE_NUMBA:
+        raise SystemExit("puffinzip: the evolution search needs Numba (pip install numba)")
+    print("loading samples ...", flush=True)
+    samples = evolve.load_samples(a.paths, sample_bytes=a.sample_kb << 10, max_total=int(a.total_mb * (1 << 20)),
+                                  seed=a.seed, log=lambda m: print(m, flush=True))
+    seeds = None
+    if a.start:
+        seeds = []
+        for item in a.start:
+            seeds.append(presets.get(item) if item in presets.PRESET_IDS else _load_recipe(item))
+    limit = None
+    if seeds is None:
+        base = max(evolve.complexity(presets.get(n)) for n in ("universal", "text", "binary"))
+    else:
+        base = max(evolve.complexity(_recipe.validate(s)) for s in seeds)
+    limit = base * a.max_slowdown
+    report = evolve.evolve(samples, seeds, minutes=a.minutes, workers=a.workers, max_complexity=limit,
+                           seed=a.seed, out_dir=a.out, log=lambda m: print(m, flush=True))
+    print()
+    print(_recipe.describe(report["recipe"]))
+    print()
+    best = os.path.join(a.out, "best.json")
+    print(f"The best recipe is in {best}.  Use it with:")
+    print(f"    python -m puffinzip compress --recipe {best} FILE")
+    print("(the recipe is stored inside each compressed file, so nothing extra is needed to decompress)")
+    return 0
+
+
+def cmd_show(a: argparse.Namespace) -> int:
+    if a.what is None:
+        for pid in sorted(presets.PRESETS):
+            r = presets.PRESETS[pid]
+            print(f"{r['name']:10s} {r.get('description', '')}")
+        print("\nUse 'show NAME' for the details of one preset.")
+        return 0
+    rec = presets.get(a.what) if a.what in presets.PRESET_IDS else _load_recipe(a.what)
+    if a.json:
+        print(_recipe.to_json(rec))
+    else:
+        if rec.get("description"):
+            print(rec["description"])
+        print(_recipe.describe(rec))
+    return 0
+
+
+def cmd_selftest(a: argparse.Namespace) -> int:
+    import zlib
+
+    print(f"puffinzip {__version__}; numba " + (_jit.NUMBA_VERSION if _jit.HAVE_NUMBA else "not installed"))
+    if not _jit.HAVE_NUMBA:
+        print("running the pure-Python kernel (slow) - only a tiny test is run")
+    t0 = time.time()
+    codec.warmup()
+    print(f"kernel ready after {time.time() - t0:.1f} s")
+    text = (b"PuffinZip predicts every bit before it sees it. The better the guess, the shorter the output.\n" * 40)
+    samples = [("empty", b""), ("one byte", b"x"), ("run", b"\0" * 5000), ("text", text),
+               ("random", os.urandom(3000)), ("counter", bytes(range(256)) * 20)]
+    if not _jit.HAVE_NUMBA:
+        samples = [("empty", b""), ("one byte", b"x"), ("text", text[:300])]
+    ok = True
+    for name, data in samples:
+        blob = codec.compress(data, primer="auto" if _jit.HAVE_NUMBA else False)
+        back = codec.decompress(blob)
+        good = back == data
+        ok &= good
+        print(f"  {name:9s} {len(data):6d} -> {len(blob):6d} bytes (zlib -9: {len(zlib.compress(data, 9)):6d})  "
+              + ("ok" if good else "ROUND TRIP FAILED"))
+    print("all good" if ok else "FAILED")
+    return 0 if ok else 1
+
+
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="puffinzip", description="PuffinZip - a learning (context-mixing) compressor.")
+    p.add_argument("--version", action="version", version="puffinzip " + __version__)
+    sub = p.add_subparsers(dest="command", metavar="command")
+
+    def common(sp: argparse.ArgumentParser, compress: bool) -> None:
+        sp.add_argument("-t", "--threads", type=int, default=0,
+                        help="worker threads (default: all cores that fit into half of the RAM)")
+        sp.add_argument("--memory-mb", type=int, default=codec.DEFAULT_MEMORY >> 20 if compress else 2048,
+                        help="model memory per thread in MiB" + ("" if compress else " allowed (0 = unlimited)"))
+
+    def model_options(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("-p", "--preset", default="auto", choices=["auto"] + sorted(presets.PRESET_IDS),
+                        help="model to use (default: auto - try the suitable ones and keep the best)")
+        sp.add_argument("--recipe", metavar="FILE", help="use a custom recipe (JSON, e.g. from 'evolve')")
+        sp.add_argument("-e", "--effort", type=int, default=1, choices=[0, 1, 2],
+                        help="0 quick, 1 normal, 2 thorough (tries every option on the whole input)")
+        sp.add_argument("--block-mb", type=int, default=codec.DEFAULT_BLOCK_SIZE >> 20,
+                        help="split the input into blocks of this many MiB (default %(default)s); "
+                             "bigger blocks compress better, smaller ones run in parallel")
+
+    sp = sub.add_parser("compress", aliases=["c"], help="compress files (FILE -> FILE.pz)")
+    sp.add_argument("files", nargs="+", metavar="FILE")
+    sp.add_argument("-o", "--output", help="output file (only with a single input)")
+    model_options(sp)
+    sp.add_argument("--filter", default="auto", choices=["auto", "none", "x86"])
+    sp.add_argument("--records", default="auto", type=_records_arg,
+                    help="record length of fixed-width data: auto (default), off, or a number")
+    sp.add_argument("--no-primer", action="store_true", help="do not let the model read the built-in primer first")
+    sp.add_argument("-f", "--force", action="store_true", help="overwrite existing output files")
+    sp.add_argument("-q", "--quiet", action="store_true")
+    common(sp, True)
+    sp.set_defaults(func=cmd_compress)
+
+    sp = sub.add_parser("decompress", aliases=["d", "x"], help="decompress files (FILE.pz -> FILE)")
+    sp.add_argument("files", nargs="+", metavar="FILE")
+    sp.add_argument("-o", "--output", help="output file (only with a single input)")
+    sp.add_argument("-f", "--force", action="store_true", help="overwrite existing output files")
+    sp.add_argument("-q", "--quiet", action="store_true")
+    common(sp, False)
+    sp.set_defaults(func=cmd_decompress)
+
+    sp = sub.add_parser("info", help="describe a compressed file without decompressing it")
+    sp.add_argument("files", nargs="+", metavar="FILE")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_info)
+
+    sp = sub.add_parser("bench", help="compare PuffinZip with the standard compressors on your files")
+    sp.add_argument("paths", nargs="+", metavar="PATH", help="files or folders")
+    model_options(sp)
+    sp.add_argument("--limit", type=int, default=None, help="only use the first LIMIT bytes of each file")
+    sp.add_argument("--markdown", action="store_true", help="print the table as Markdown")
+    sp.add_argument("--json", metavar="FILE", help="also write the full results as JSON")
+    sp.add_argument("--cache", metavar="FILE", help="remember baseline results in this file")
+    sp.add_argument("--no-baselines", action="store_true", help="only run PuffinZip")
+    sp.add_argument("-q", "--quiet", action="store_true")
+    common(sp, True)
+    sp.set_defaults(func=cmd_bench)
+
+    sp = sub.add_parser("evolve", help="search for a recipe tuned to your own files")
+    sp.add_argument("paths", nargs="+", metavar="PATH", help="files or folders with typical data")
+    sp.add_argument("-o", "--out", default="evolved", help="output folder (default: %(default)s)")
+    sp.add_argument("-m", "--minutes", type=float, default=10.0, help="how long to search (default: %(default)s)")
+    sp.add_argument("--sample-kb", type=int, default=256, help="bytes taken from each file, in KiB")
+    sp.add_argument("--total-mb", type=float, default=3.0, help="total size of the training sample in MiB")
+    sp.add_argument("--workers", type=int, default=None, help="parallel evaluations (default: all cores)")
+    sp.add_argument("--start", action="append", metavar="PRESET_OR_FILE",
+                    help="start from this preset or recipe file (can be given more than once)")
+    sp.add_argument("--max-slowdown", type=float, default=1.15,
+                    help="how much slower than the starting point a recipe may become (default: %(default)s)")
+    sp.add_argument("--seed", type=int, default=1, help="random seed")
+    sp.set_defaults(func=cmd_evolve)
+
+    sp = sub.add_parser("show", help="print a preset or recipe in readable form")
+    sp.add_argument("what", nargs="?", metavar="PRESET_OR_FILE")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_show)
+
+    sp = sub.add_parser("selftest", help="check that this installation works")
+    sp.set_defaults(func=cmd_selftest)
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 2
+    if getattr(args, "output", None) and len(getattr(args, "files", [])) > 1:
+        parser.error("--output can only be used with a single input file")
+    try:
+        return int(args.func(args) or 0)
+    except KeyboardInterrupt:
+        sys.stderr.write("\npuffinzip: interrupted\n")
+        return 130
+    except (codec.PuffinZipError, _recipe.RecipeError, FileNotFoundError, PermissionError, ValueError) as exc:
+        sys.stderr.write(f"puffinzip: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
