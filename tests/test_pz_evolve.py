@@ -110,9 +110,39 @@ def test_search_is_reproducible():
     a = evolve.evolve(samples, [presets.get("tiny")], **kw)
     b = evolve.evolve(samples, [presets.get("tiny")], **kw)
     assert a["bytes"] == b["bytes"] and recipe.to_bytes(a["recipe"]) == recipe.to_bytes(b["recipe"])
+    assert a["evaluations"] == 12 and a["bytes"] == sum(a["sizes"])
+    kw["workers"] = 3                         # the limit on evaluations also holds with several workers
+    assert evolve.evolve(samples, [presets.get("tiny")], **kw)["evaluations"] == 12
 
 
-def test_balanced_scoring_gives_every_sample_the_same_weight():
+def test_a_sample_that_cannot_be_compressed_does_not_stop_the_search():
+    samples = [evolve.Sample("n", noise(9000, 31)), evolve.Sample("t", text(9000, 32))]
+    rec = presets.get("fast")
+    total, sizes = evolve.evaluate(rec, samples)
+    assert sizes[0] == 9001 and total == sum(sizes)             # counted as stored: its size plus one byte
+    again, sizes2 = evolve.evaluate(rec, samples, reference=sizes)
+    assert again == total and sizes2 == sizes                   # ... also when measured against a reference
+    report = evolve.evolve(samples, [rec], minutes=5.0, max_evaluations=25, population=4, workers=1, seed=3,
+                           log=lambda m: None)
+    assert len(report["population"]) > 1                        # other recipes were measured and kept
+    assert report["sizes"][0] == 9001
+
+
+def test_a_recipe_may_lose_on_the_first_samples_and_win_on_the_others():
+    samples = [evolve.Sample("a", text(30000, 33)), evolve.Sample("b", text(30000, 34))]
+    rec = presets.get("fast")
+    total, sizes = evolve.evaluate(rec, samples)
+    # a reference that is 5% better on the first sample and 20% worse on the second
+    reference = [int(sizes[0] / 1.05), int(sizes[1] * 1.2)]
+    assert sizes[0] - reference[0] > 200 and total < sum(reference)
+    assert evolve.evaluate(rec, samples, reference=reference) == (total, sizes)
+    # ... but one that is far behind is dropped, without doing all of the work
+    hopeless = [z // 2 for z in sizes]
+    lost, partial = evolve.evaluate(rec, samples, reference=hopeless)
+    assert lost == float("inf") and len(partial) < 2
+
+
+def test_balanced_scoring_gives_every_sample_the_same_weight(tmp_path):
     samples = [evolve.Sample("t", text(12000, 21)), evolve.Sample("n", records(3000, 12, 22))]
     rec = presets.get("fast")
     total, sizes = evolve.evaluate(rec, samples)
@@ -120,8 +150,18 @@ def test_balanced_scoring_gives_every_sample_the_same_weight():
     weighted, sizes2 = evolve.evaluate(rec, samples, weights=weights)
     assert sizes2 == sizes and abs(weighted - total) < 1e-6          # the reference recipe keeps its total
     assert abs(weights[0] * sizes[0] - weights[1] * sizes[1]) < 1e-6  # ... and both samples weigh the same
+    lines = []
     report = evolve.evolve(samples, [rec], minutes=5.0, max_evaluations=15, population=4, workers=1, seed=5,
-                           balance=True, log=lambda m: None)
-    assert report["balanced"] and report["bytes"] <= report["seed_bytes"] + 1e-6
+                           balance=True, out_dir=str(tmp_path / "out"), log=lines.append)
+    assert report["balanced"] and report["balanced_bytes"] <= report["seed_balanced_bytes"] + 1e-6
     assert len(report["sizes"]) == 2
     recipe.validate(report["recipe"])
+    # what is called "bytes" is real bytes everywhere: in the report, the log and the saved recipe
+    real = sum(report["sizes"])
+    assert report["bytes"] == real and report["seed_bytes"] == sum(sizes)
+    assert abs(report["seed_balanced_bytes"] - sum(sizes)) < 1e-6
+    assert f"best {real:,} bytes" in lines[-1]
+    saved = json.loads((tmp_path / "out" / "best.json").read_text())
+    assert f"{real} bytes" in saved["description"]
+    history = json.loads((tmp_path / "out" / "history.json").read_text())
+    assert history["seed_bytes"] == sum(sizes) and history["history"][-1]["bytes"] == real

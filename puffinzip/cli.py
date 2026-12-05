@@ -521,7 +521,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="how much slower than the starting point a recipe may become (default: %(default)s)")
     sp.add_argument("--balance", action="store_true",
                     help="give every sample file the same influence instead of counting total bytes")
-    sp.add_argument("--seed", type=int, default=1, help="random seed")
+    sp.add_argument("--seed", type=int, default=1,
+                    help="number that steers the random choices; another number makes the search try other "
+                         "things (two runs are never exactly alike: the search works against the clock)")
     sp.set_defaults(func=cmd_evolve)
 
     sp = sub.add_parser("show", help="print a preset or recipe in readable form")
