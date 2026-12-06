@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -1502,3 +1503,48 @@ def test_writing_to_a_terminal_that_is_gone_does_not_stop_anything(tmp_path):
     with open(str(tmp_path / "out"), "w") as fh:
         webui._tell(fh, "written")
     assert (tmp_path / "out").read_text() == "written"
+
+
+# ---------------------------------------------------------------------------
+# the page itself, in a real browser
+# ---------------------------------------------------------------------------
+
+def _browser():
+    """``node``, if this computer can run a script in a real browser: Node.js, Playwright and its browser."""
+    node = shutil.which("node")
+    if node is None:
+        return None
+    probe = "process.exit(require('fs').existsSync(require('playwright').chromium.executablePath()) ? 0 : 1)"
+    try:
+        found = subprocess.run([node, "-e", probe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return node if found.returncode == 0 else None
+
+
+@pytest.mark.skipif(not POSIX, reason="starts the program the way the other tests of this part do")
+def test_the_keyboard_on_the_page(tmp_path):
+    """A key that is held down presses a button once (holding Enter on "Remove" used to empty the list), a question
+    is not answered by the key that asked it, and the keyboard stays with its item when a list is rebuilt."""
+    node = _browser()
+    if node is None:
+        pytest.skip("needs Node.js with Playwright and its browser")
+    proc, _temp, folder, said = _program(tmp_path)
+    try:
+        link = re.search(r"http://127\.0\.0\.1:\d+/\?token=\S+", said).group(0)
+        files = [os.path.join(ROOT, name) for name in ("README.md", "LICENSE", "pyproject.toml")]
+        run = subprocess.run([node, os.path.join(ROOT, "tests", "pz_page_keys.js"), link] + files,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+        out = run.stdout.decode("utf-8", "replace")
+        assert run.returncode == 0 and "all checks passed" in out and "FAIL" not in out, out
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            assert proc.wait(60) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+    assert not os.path.exists(folder)

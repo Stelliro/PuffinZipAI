@@ -69,10 +69,17 @@
   /** What tells a control apart from the others in its part of the page: its key, or its kind and label. */
   const nameOf = (node) => node.dataset.k || node.tagName + '|' + (node.getAttribute('aria-label') || node.textContent);
 
+  /** For a control of a list - its key is "what it does:which item", like "remove:<id of a file>" - what it does. */
+  const jobOfKey = (node) => { const k = node.dataset.k || ''; return k.indexOf(':') > 0 ? k.slice(0, k.indexOf(':') + 1) : null; };
+
   /**
    * Rebuild the content of `el` only when the data it shows has changed.  If the keyboard was on a control
    * in there, it is put on the control that takes its place: the page rebuilds parts of itself whenever new
    * numbers arrive, and that must not throw somebody who works with the keyboard back to the top.
+   *
+   * In a list the keyboard stays with its item, wherever the item is now: a list changes when something is
+   * added elsewhere, and "Delete" must not come to rest on another item's button.  Only when the item is gone
+   * does the keyboard go to the item that took its place (or, when the list is empty, to the tab).
    */
   function put(el, data, build) {
     const key = JSON.stringify(data === undefined ? null : data);
@@ -81,19 +88,26 @@
     const made = build();
     const held = document.activeElement && document.activeElement !== el && el.contains(document.activeElement)
       ? document.activeElement : null;
+    const name = held ? nameOf(held) : null;
+    const job = held ? jobOfKey(held) : null;
+    const alike = (node) => (job ? jobOfKey(node) === job : nameOf(node) === name);
     let nth = 0;
     if (held) {
       for (const node of el.querySelectorAll(CONTROLS)) {
         if (node === held) break;
-        if (nameOf(node) === nameOf(held)) nth += 1;
+        if (alike(node)) nth += 1;
       }
     }
-    const name = held ? nameOf(held) : null;
     el.replaceChildren(...[].concat(made === null || made === undefined || made === false ? [] : made).flat(3)
       .filter((x) => x !== null && x !== undefined && x !== false));
     if (held) {
-      const same = [...el.querySelectorAll(CONTROLS)].filter((node) => nameOf(node) === name);
-      if (same.length) same[Math.min(nth, same.length - 1)].focus({ preventScroll: true });
+      const all = [...el.querySelectorAll(CONTROLS)];
+      const same = job ? all.filter((node) => nameOf(node) === name) : [];
+      const others = all.filter(alike);
+      const panel = el.closest('[role="tabpanel"]');
+      const next = same[0] || others[Math.min(nth, others.length - 1)] ||
+        (job && panel ? document.getElementById(panel.getAttribute('aria-labelledby')) : null);
+      if (next) next.focus({ preventScroll: true });
     }
   }
 
@@ -400,6 +414,45 @@
     refresh();
   }
 
+  // ---------------------------------------------------------------- a key that is held down
+  //
+  // A key that is held down repeats.  On a button that would press it again and again - and where a button
+  // removes its row and the keyboard moves on to the next row's button, holding Enter a moment too long would
+  // empty the list.  So a repeated Enter or Space presses nothing, and a question that Enter would answer
+  // ("Delete the model?") is asked only when the key that pressed the button has been let go.
+  const PRESSED = 'button, a[href], summary, [role="button"]';
+  let keyDown = false;                 // Enter or Space is down, as far as the page can tell
+  let keySeen = 0;
+  const letGo = [];
+  function keyUp() {
+    keyDown = false;
+    for (const go of letGo.splice(0)) go();
+  }
+  addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    keyDown = true;
+    keySeen = Date.now();
+    if (e.repeat && e.target instanceof Element && e.target.closest(PRESSED)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+  addEventListener('keyup', (e) => { if (e.key === 'Enter' || e.key === ' ') keyUp(); }, true);
+  addEventListener('blur', keyUp);
+
+  /** Wait until the key that pressed a button has been let go.  `event` is the click: one made with the mouse
+   *  waits for nothing. */
+  function keyReleased(event) {
+    if (!keyDown || (event && event.detail > 0)) return Promise.resolve();
+    return new Promise((go) => {
+      letGo.push(go);
+      const watch = setInterval(() => {            // (a key-up that never reached the page must not block for good:
+        if (!keyDown) clearInterval(watch);        //  a key that is really down keeps repeating)
+        else if (Date.now() - keySeen > 2000) { clearInterval(watch); keyUp(); }
+      }, 250);
+    });
+  }
+
   // ---------------------------------------------------------------- choosing files
 
   function setupDrop(el) {
@@ -498,8 +551,8 @@
         h('span', { class: 'name', title: file.name, text: file.name }),
         h('span', { class: 'meta', text: bytes(file.size) + (extra ? ' · ' + extra : '') })),
       onRemove && h('button', {
-        class: 'btn quiet small', type: 'button', 'aria-label': 'Remove ' + file.name, title: 'Remove', text: '✕',
-        onclick: onRemove,
+        class: 'btn quiet small', type: 'button', 'data-k': 'unselect:' + file.id, 'aria-label': 'Remove ' + file.name,
+        title: 'Remove', text: '✕', onclick: onRemove,
       }));
   }
 
@@ -1276,9 +1329,10 @@
         h('td', { text: m.description }),
         h('td', { class: 'num', text: m.kind === 'auto' ? 'depends on the file' : m.speed ? (m.kind === 'saved' ? 'about ' : '') + bytes(m.speed) + '/s' : '–' }),
         h('td', { class: 'actions-cell' }, m.kind === 'auto' ? null : [
-          h('button', { class: 'btn small', type: 'button', text: 'Details', onclick: () => showModel(m.id) }),
-          h('a', { class: 'btn small', href: m.download, download: m.name + '.json', text: 'Save as file' }),
-          m.kind === 'saved' && h('button', { class: 'btn small danger', type: 'button', text: 'Delete', onclick: () => deleteModel(m) }),
+          h('button', { class: 'btn small', type: 'button', 'data-k': 'details:' + m.id, text: 'Details', onclick: () => showModel(m.id) }),
+          h('a', { class: 'btn small', 'data-k': 'save:' + m.id, href: m.download, download: m.name + '.json', text: 'Save as file' }),
+          m.kind === 'saved' && h('button', { class: 'btn small danger', type: 'button', 'data-k': 'delete:' + m.id, text: 'Delete',
+            onclick: (e) => deleteModel(m, e) }),
         ])))))));
     const d = S.modelShown;
     put($('models-details'), d, () => d && h('div', { class: 'card' },
@@ -1302,7 +1356,8 @@
     $('models-details').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
-  async function deleteModel(m) {
+  async function deleteModel(m, event) {
+    await keyReleased(event);                      // (a key that is still down would answer the question by itself)
     if (!confirm('Delete the model "' + m.name + '"? Files that were compressed with it can still be unpacked: they carry the recipe inside.')) return;
     await attempt(() => api('DELETE', '/api/models/' + encodeURIComponent(m.name)));
     if (S.modelShown && S.modelShown.id === m.id) S.modelShown = null;
@@ -1330,10 +1385,10 @@
         h('td', { class: 'num', text: bytes(f.size) }),
         h('td', { text: f.kind === 'upload' ? 'you gave it to the page' : f.note }),
         h('td', { class: 'actions-cell' },
-          h('a', { class: 'btn small', href: f.download, download: f.name, text: 'Download' }),
-          f.pz ? h('button', { class: 'btn small', type: 'button', text: 'Unpack', onclick: () => useIn('unpack', f.id) })
-            : h('button', { class: 'btn small', type: 'button', text: 'Compress', onclick: () => useIn('compress', f.id) }),
-          h('button', { class: 'btn small danger', type: 'button', text: 'Remove', disabled: f.busy,
+          h('a', { class: 'btn small', 'data-k': 'download:' + f.id, href: f.download, download: f.name, text: 'Download' }),
+          f.pz ? h('button', { class: 'btn small', type: 'button', 'data-k': 'use:' + f.id, text: 'Unpack', onclick: () => useIn('unpack', f.id) })
+            : h('button', { class: 'btn small', type: 'button', 'data-k': 'use:' + f.id, text: 'Compress', onclick: () => useIn('compress', f.id) }),
+          h('button', { class: 'btn small danger', type: 'button', 'data-k': 'remove:' + f.id, text: 'Remove', disabled: f.busy,
             title: f.busy ? 'In use by a job' : '', onclick: () => removeFile(f) })))))))
       : h('div', { class: 'empty', text: 'No files yet. Give the page a file on one of the other tabs.' })));
     const total = files.reduce((sum, f) => sum + f.size, 0);
@@ -1347,8 +1402,13 @@
     show(kind);
   }
 
+  const removing = new Set();          // files that are being removed or are gone: a second press asks for nothing
+
   async function removeFile(f) {
-    await attempt(() => api('DELETE', '/api/files/' + f.id));
+    if (removing.has(f.id)) return;
+    removing.add(f.id);
+    const done = await attempt(() => api('DELETE', '/api/files/' + f.id));
+    if (done === undefined) removing.delete(f.id);         // (it did not work: it can be tried again)
     refresh();
   }
 
@@ -1491,7 +1551,8 @@
     if (file) addModel(file);
   });
 
-  $('quit').addEventListener('click', async () => {
+  $('quit').addEventListener('click', async (event) => {
+    await keyReleased(event);
     const busy = S.state && S.state.jobs.some(active);
     if (!confirm('Stop PuffinZip?' + (busy ? ' The job that is running will be stopped.' : '') +
       ' The files kept by this page are removed - download what you want to keep first.')) return;
