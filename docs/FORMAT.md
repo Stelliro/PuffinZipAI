@@ -33,6 +33,18 @@ The reference decoder accepts 65,536 frames unless its caller allows more
 (`max_frames`), and the reference encoder never writes more than that into
 one stream: at the default block size that is 4 TiB of data.
 
+For the same reason a reader limits how many *different* embedded recipes
+(method 3) one stream may bring along: a recipe has to be checked part by
+part, which costs far more time and memory than the rest of a header. The
+reference decoder reads each distinct recipe once and accepts 64 of them; the
+reference encoder writes the same recipe into every frame of a stream. A
+caller that lifts the frame limit (`max_frames=None`) lifts this one too.
+
+When several frames are decoded at the same time, each of them may ask for
+the caller's memory limit. `decompress_file` therefore takes a second limit,
+`memory_total`, for everything that is being decoded at one moment; what a
+frame will need is known from its header before any of it is decoded.
+
 ## 2. Frame layout
 
 ```
@@ -269,8 +281,9 @@ silently for:
   an empty payload, or one that claims an impossible compression ratio;
 * an embedded recipe that is too long, invalid, or not in canonical form;
 * a model that would need more memory than the caller allows, a total
-  output larger than the caller's `max_size`, or more frames than the
-  caller's `max_frames` (65,536 by default);
+  output larger than the caller's `max_size`, more frames than the
+  caller's `max_frames` (65,536 by default), or more than 64 different
+  embedded recipes in one stream;
 * a payload that the arithmetic decoder does not consume exactly;
 * a check value that is shorter than the caller requires (`min_check`,
   4 bytes by default);

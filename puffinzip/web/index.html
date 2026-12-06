@@ -173,7 +173,10 @@
   <p class="lead">A <em>model</em> is the recipe that says what PuffinZip looks at when it predicts. The search
     takes the built-in recipes, changes them a little at random, measures each change on samples of your files,
     and keeps what makes them smaller – thousands of times over. Give it files of the kind you want to
-    compress; the result is a model of your own.</p>
+    compress. At the end the best recipe is put to the test: your samples are compressed as files, with it
+    and with <em>Automatic</em>, and it becomes a model of your own only if it wins. Such a model travels
+    inside every file it compresses (a few hundred bytes), so it pays off for larger files – not for many
+    tiny ones.</p>
   <p id="evolve-unavailable" class="notice" hidden></p>
 
   <div class="card">
@@ -205,12 +208,15 @@
         <label class="field">
           <span class="label">Start from</span>
           <select id="evolve-start"></select>
+          <span class="hint">If you choose a model here, the result has to beat that model instead of
+            <em>Automatic</em>.</span>
         </label>
         <label class="field">
           <span class="label">May become slower by up to (percent)</span>
           <input type="number" id="evolve-slowdown" value="15" min="0" max="200" step="1">
-          <span class="hint">Compared with the built-in model that suits your samples best. A bigger model
-            compresses better but takes longer for every file.</span>
+          <span class="hint">Compared with the model the search starts from: the built-in model that suits
+            your samples best, unless you choose one under <em>Start from</em>. A bigger model compresses
+            better but takes longer for every file.</span>
         </label>
         <label class="field">
           <span class="label">Random seed</span>
@@ -268,7 +274,7 @@
       an arithmetic coder turns good guesses into short output. On text, source code and many kinds of data it
       makes files clearly smaller than gzip, bzip2 and xz.</p>
     <h2>What does it cost?</h2>
-    <p>Time. PuffinZip handles roughly one megabyte per second on one processor core<span id="help-speed"></span>,
+    <p>Time. PuffinZip handles roughly half a megabyte per second on one processor core<span id="help-speed"></span>,
       and unpacking takes as long as compressing. Files larger than 64 MB are split into blocks that are
       worked on in parallel. Use it where size matters more than speed.</p>
     <h2>Is my data safe?</h2>

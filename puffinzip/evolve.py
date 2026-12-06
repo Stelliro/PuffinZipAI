@@ -70,10 +70,11 @@ def complexity(rec: Dict[str, Any]) -> float:
 class Sample:
     """A piece of training data, prepared the way the compressor would prepare it."""
 
-    __slots__ = ("name", "arr", "n", "reclen", "x86", "text")
+    __slots__ = ("name", "arr", "n", "reclen", "x86", "text", "start")
 
     def __init__(self, name: str, data: bytes, prepare: bool = True):
         self.name = name
+        self.start = 0                       # where in its file the piece begins (see load_samples)
         self.arr = np.array(np.frombuffer(data, np.uint8))
         self.n = int(self.arr.size)
         self.reclen = 0
@@ -119,6 +120,7 @@ def load_samples(paths: Sequence[str], sample_bytes: int = 256 << 10, max_total:
             fh.seek(start)
             data = fh.read(take)
         sample = Sample(os.path.basename(path), data)
+        sample.start = start
         samples.append(sample)
         total += len(data)
         if log:
@@ -665,8 +667,11 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     way instead of reading the log.  ``phase`` is ``"seeds"`` while the
     starting recipes are measured (with ``done`` and ``total``) and
     ``"search"`` afterwards (with ``bytes``, the best real size so far,
-    ``seed_bytes``, and ``improved``: whether this recipe is a new best);
-    ``evaluations``, ``seconds`` and ``input_bytes`` are always there.
+    ``seed_bytes``, ``improved``: whether this recipe is a new best, and
+    ``recipe`` and ``sizes``: the best recipe so far and the bytes it needs
+    for each sample - both are the search's own objects, so read them only);
+    ``evaluations``, ``seconds`` and ``input_bytes`` are always there.  The
+    first ``"search"`` call describes the best starting recipe.
     """
     rng = random.Random(seed)
     if seeds is None:
@@ -754,7 +759,8 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
 
     history.append(entry(best, 0.0))
     deadline = t_start + minutes * 60.0
-    report("search", bytes=best.real, seed_bytes=seed_real, improved=True, note=best.note)
+    report("search", bytes=best.real, seed_bytes=seed_real, improved=True, note=best.note,
+           recipe=best.recipe, sizes=best.sizes)
 
     def save() -> None:
         if not out_dir:
@@ -819,7 +825,8 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
                     rec, note, nbytes, sizes = fut.result()
                     evals += 1
                     if nbytes == float("inf"):
-                        report("search", bytes=best.real, seed_bytes=seed_real, improved=False, note=note)
+                        report("search", bytes=best.real, seed_bytes=seed_real, improved=False, note=note,
+                               recipe=best.recipe, sizes=best.sizes)
                         continue
                     ind = Individual(rec, nbytes, sizes, score_of(nbytes, rec), note, evals)
                     if ind.score < pop[-1].score or len(pop) < population:
@@ -834,7 +841,8 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
                         log(f"  [{elapsed / 60.0:6.1f} min, {evals:5d} tried] {ind.real:>10,} bytes "
                             f"({versus_start(ind)})  {note}")
                         save()
-                    report("search", bytes=best.real, seed_bytes=seed_real, improved=improved, note=note)
+                    report("search", bytes=best.real, seed_bytes=seed_real, improved=improved, note=note,
+                           recipe=best.recipe, sizes=best.sizes)
                 if time.time() - last_log > 120:
                     last_log = time.time()
                     log(f"  ... {evals} recipes tried, best {best.real:,} bytes")

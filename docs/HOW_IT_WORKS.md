@@ -488,10 +488,11 @@ can go. Use zstd or xz when you need speed.
   is not simply proportional to the size of the output. PuffinZip itself
   never writes blocks smaller than 4 KiB (except the last one), but a file
   made by someone else could consist of thousands of tiny blocks and take
-  very long to decode. Memory is capped (`--memory-mb`) and so is the number
-  of blocks (65,536 unless you allow more with `--max-frames`), but put a
-  time limit around the decoder if you ever run it automatically on files
-  from strangers.
+  very long to decode. Memory is capped (`--memory-mb`), and so are the
+  number of blocks (65,536) and the number of different models a file may
+  bring along (64) unless you allow more with `--max-frames`, but put a time
+  limit around the decoder if you ever run it automatically on files from
+  strangers.
 * Damage is noticed, with two footnotes. Every block carries a check value
   (the CRC-32 of its original content), and the decompressor compares it:
   of all the ways a file can get damaged, about one in four billion would go

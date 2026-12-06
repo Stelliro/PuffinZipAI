@@ -1,6 +1,7 @@
 """The container format: strict parsing, damage detection, hostile input."""
 from __future__ import annotations
 
+import os
 import random
 
 import pytest
@@ -208,6 +209,112 @@ def test_memory_limit_is_enforced():
     assert puffinzip.info(huge)[0]["method"] == "model+recipe"
     with pytest.raises(MemoryLimitError):
         puffinzip.decompress(huge, memory_limit=64 << 20)
+
+
+def _many_recipes(count):
+    """``count`` valid recipes that differ from each other, as the bytes a frame holds."""
+    out = []
+    for i in range(count):
+        rec = recipe.clone(presets.get("tiny"))          # (a copy: the built-in model itself stays as it is)
+        rec["verify"] = 400 + i
+        out.append(recipe.to_bytes(recipe.validate(rec)))
+    assert len(set(out)) == count
+    return out
+
+
+def test_the_number_of_different_embedded_recipes_is_limited(tmp_path):
+    # Reading an embedded recipe costs far more than reading the rest of a header (it is checked part by
+    # part), so a file of small frames, each with a recipe of its own, could keep the reader busy for a
+    # minute and fill gigabytes before a byte is decoded.  PuffinZip writes one recipe into a file.
+    limit = codec.MAX_STREAM_RECIPES
+    assert limit == 64
+    raws = _many_recipes(limit + 1)
+
+    def frame(raw):                                          # a header as the encoder writes it; never decoded here
+        return codec._frame_header(codec.M_RECIPE, 3, 50, 0, recipe_bytes=raw, payload_len=10) + bytes(10)
+
+    most = b"".join(frame(raw) for raw in raws[:limit]) * 3  # the same recipes again and again: no problem
+    assert len(puffinzip.info(most)) == 3 * limit
+    walked = codec._walk(most, None)
+    assert walked[0].recipe is walked[limit].recipe is walked[2 * limit].recipe      # read once, then shared
+    assert walked[0].recipe is not walked[1].recipe
+    over = most + frame(raws[limit])
+    path = tmp_path / "recipes.pz"
+    path.write_bytes(over)
+    for call in (lambda: puffinzip.info(over), lambda: puffinzip.decompress(over),
+                 lambda: puffinzip.info_file(str(path)),
+                 lambda: puffinzip.decompress_file(str(path), str(tmp_path / "out"))):
+        with pytest.raises(MemoryLimitError, match="more than 64 different models"):
+            call()
+    # whoever joined files made with many different models lifts this limit together with the other one
+    assert len(puffinzip.info(over, max_frames=None)) == 3 * limit + 1
+    assert len(puffinzip.info_file(str(path), max_frames=None)) == 3 * limit + 1
+    # ... and real frames that share a recipe unpack as before
+    data = DATA * 2
+    packed = puffinzip.compress(data, recipe=recipe.from_bytes(raws[0]), block_size=4096, primer=False)
+    assert [f["method"] for f in puffinzip.info(packed)] == ["model+recipe"] * 2
+    assert puffinzip.decompress(packed) == data
+    # a damaged recipe is still named as what it is, also when it is not the first one
+    bad = frame(raws[0]) + frame(raws[1][:-1] + b"\xff")
+    with pytest.raises(CorruptDataError):
+        puffinzip.info(bad)
+
+
+def test_a_memory_budget_for_everything_decoded_at_once(tmp_path, monkeypatch):
+    # Every frame may ask for memory_limit, and with several threads several frames are decoded at once:
+    # a hostile file could ask for threads x memory_limit.  memory_total bounds the sum.
+    import threading
+    import time
+
+    data = text(40000, 12)
+    src, packed, out = (str(tmp_path / name) for name in ("in", "in.pz", "out"))
+    with open(src, "wb") as fh:
+        fh.write(data)
+    puffinzip.compress_file(src, packed, "tiny", block_size=4096, primer=False, effort=0)
+    frames = codec._walk(open(packed, "rb").read(), None)
+    assert len(frames) == 10
+    need = max(codec._frame_memory(f) for f in frames)
+    assert need > 4096                                       # the model's tables, and the data twice
+
+    real = codec._decode_frame
+    lock = threading.Lock()
+    seen = {"now": 0, "most": 0}
+
+    def watched(*args):
+        with lock:
+            seen["now"] += 1
+            seen["most"] = max(seen["most"], seen["now"])
+        try:
+            time.sleep(0.03)
+            return real(*args)
+        finally:
+            with lock:
+                seen["now"] -= 1
+
+    monkeypatch.setattr(codec, "_decode_frame", watched)
+
+    def run(**kw):
+        seen["most"] = 0
+        assert puffinzip.decompress_file(packed, out, **kw) == (os.path.getsize(packed), len(data))
+        with open(out, "rb") as fh:
+            assert fh.read() == data
+        return seen["most"]
+
+    threads = 4 if puffinzip.HAVE_NUMBA else 1               # (without the compiled kernel one frame at a time)
+    assert run(threads=4) == threads                         # no budget: as many frames as threads
+    assert run(threads=4, memory_total=need) == 1            # room for one frame
+    assert run(threads=4, memory_total=1) == 1               # ... and one frame is always decoded
+    assert run(threads=4, memory_total=2 * need) == min(2, threads)
+    assert run(threads=4, memory_total=100 * need) == threads
+    assert run(threads=1, memory_total=100 * need) == 1
+    for bad in (0, -1, True, 2.5, "3"):
+        with pytest.raises(ValueError, match="memory_total"):
+            puffinzip.decompress_file(packed, out, memory_total=bad)
+    # stored and fill frames count with their size
+    plain = codec._walk(puffinzip.compress(noise(3000, 5)), None)[0]
+    fill = codec._walk(puffinzip.compress(b"\x07" * 3000), None)[0]
+    assert (plain.method, fill.method) == (codec.M_STORED, codec.M_FILL)
+    assert codec._frame_memory(plain) == codec._frame_memory(fill) == 3000
 
 
 def test_info_reports_frames():

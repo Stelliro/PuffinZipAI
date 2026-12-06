@@ -58,6 +58,10 @@ DEFAULT_BLOCK_SIZE = 64 << 20         # inputs larger than this are split into f
 # little time and memory before anything is decoded, and an empty frame is only a few bytes long: without a
 # limit, a small hostile file could claim millions of them.  The encoder never writes more than this.
 DEFAULT_MAX_FRAMES = 1 << 16
+# Different embedded recipes a decoder accepts in one stream (the encoder writes one).  Every new recipe has
+# to be checked before anything is decoded, which takes a few milliseconds; a hostile file could otherwise
+# carry a different one in each of its frames.  The limit is lifted together with the one on frames.
+MAX_STREAM_RECIPES = 64
 DEFAULT_MEMORY = 512 << 20            # model memory the encoder may use per frame
 MAX_RECIPE_BYTES = 4096
 MAX_RECORD_LENGTH = analysis.MAX_RECORD_LENGTH
@@ -772,7 +776,14 @@ class FrameInfo:
         return d
 
 
-def _parse_frame(buf, pos: int, end: int) -> FrameInfo:
+def _parse_frame(buf, pos: int, end: int, recipes: Optional[Dict[bytes, Tuple[bytes, Dict[str, Any]]]] = None,
+                 max_recipes: Optional[int] = None) -> FrameInfo:
+    """Read the header of the frame at ``pos``.
+
+    ``recipes`` collects the embedded recipes of a stream, so that frames with the same recipe share one
+    parsed copy (and the work of checking it is done once); ``max_recipes`` limits how many different ones
+    are accepted.
+    """
     f = FrameInfo()
     f.offset = pos
     if end - pos < 3:
@@ -836,11 +847,22 @@ def _parse_frame(buf, pos: int, end: int) -> FrameInfo:
         if rlen > MAX_RECIPE_BYTES or rlen > end - pos:
             raise CorruptDataError("bad embedded recipe")
         raw = bytes(buf[pos:pos + rlen])
-        try:
-            f.recipe = _recipe.from_bytes(raw)
-        except _recipe.RecipeError as exc:
-            raise CorruptDataError("bad embedded recipe: %s" % exc) from None
-        f.key = ("r", raw)
+        known = recipes.get(raw) if recipes is not None else None
+        if known is None:
+            if recipes is not None and max_recipes is not None and len(recipes) >= max_recipes:
+                raise MemoryLimitError(
+                    "the data carries more than %d different models of its own. PuffinZip writes one into a "
+                    "file, so this is damaged or hostile data - unless many files that were compressed with "
+                    "different models were joined into one: then lift the limits with max_frames=None "
+                    "(command line: --max-frames 0)" % max_recipes)
+            try:
+                known = (raw, _recipe.from_bytes(raw))
+            except _recipe.RecipeError as exc:
+                raise CorruptDataError("bad embedded recipe: %s" % exc) from None
+            if recipes is not None:
+                recipes[raw] = known
+        f.key = ("r", known[0])
+        f.recipe = known[1]
         pos += rlen
     if f.has_len:
         f.payload_len, pos = _read_varint(buf, pos, end)
@@ -914,6 +936,16 @@ def _data_of(buf, f: FrameInfo, memory_limit: Optional[int], fm: Optional[_Frame
     return out
 
 
+def _frame_memory(f: FrameInfo) -> int:
+    """Roughly the bytes that decoding frame ``f`` holds at its peak: the model, the data, and copies of both
+    the compressed and the decoded bytes."""
+    if f.method in (M_STORED, M_FILL):
+        return f.n
+    skip = primer.length(f.primer)
+    return (_recipe.memory_estimate(f.recipe, f.n + skip, f.shrink, validated=True)
+            + 2 * (f.n + f.payload_len) + skip)
+
+
 def _min_check(min_check: int) -> int:
     if min_check is True or min_check is False or min_check not in _CHECK_SIZES:
         raise ValueError("min_check must be 4, 2, 1 or 0 (bytes)")
@@ -926,6 +958,14 @@ def _max_frames(max_frames: Optional[int]) -> Optional[int]:
     if max_frames is True or max_frames is False or not isinstance(max_frames, int) or max_frames < 1:
         raise ValueError("max_frames must be a positive whole number, or None for no limit")
     return max_frames
+
+
+def _memory_total(memory_total: Optional[int]) -> Optional[int]:
+    if memory_total is None:
+        return None
+    if memory_total is True or memory_total is False or not isinstance(memory_total, int) or memory_total < 1:
+        raise ValueError("memory_total must be a positive number of bytes, or None for no limit")
+    return memory_total
 
 
 def _too_many_blocks(size: int, block_size: int) -> None:
@@ -943,6 +983,8 @@ def _walk(buf, max_size: Optional[int], min_check: int = 0,
     if end == 0:
         raise CorruptDataError("empty input is not a PuffinZip stream")
     frames = []
+    recipes: Dict[bytes, Tuple[bytes, Dict[str, Any]]] = {}
+    max_recipes = None if max_frames is None else MAX_STREAM_RECIPES
     pos = 0
     total = 0
     while pos < end:
@@ -951,7 +993,7 @@ def _walk(buf, max_size: Optional[int], min_check: int = 0,
                 "the data consists of more than %d frames. PuffinZip never writes that many into one file, so "
                 "this is damaged or hostile data - unless many compressed files were joined into one: then "
                 "allow more with max_frames (command line: --max-frames)" % max_frames)
-        f = _parse_frame(buf, pos, end)
+        f = _parse_frame(buf, pos, end, recipes, max_recipes)
         have = _CHECK_SIZES[f.check_code]
         if have < min_check:
             # The header says how long the check value is, and nothing protects the header itself.  Believing
@@ -1048,10 +1090,17 @@ def decompress(data, *, max_size: Optional[int] = None,
 
     Raises :class:`CorruptDataError` if the data is damaged and
     :class:`MemoryLimitError` if it would exceed ``max_size`` output bytes,
-    ``memory_limit`` bytes of model memory or ``max_frames`` frames (all three
-    guard against hostile input).  ``max_frames`` is 65,536 by default, which
-    is also the most that :func:`compress` writes; only a stream that was
-    joined from very many compressed pieces needs more (``None``: no limit).
+    ``memory_limit`` bytes of model memory (per frame) or ``max_frames`` frames
+    (all three guard against hostile input).  ``max_frames`` is 65,536 by
+    default, which is also the most that :func:`compress` writes; only a
+    stream that was joined from very many compressed pieces needs more
+    (``None``: no limit).  As long as ``max_frames`` is not ``None``, a stream
+    may also carry at most 64 different embedded recipes (the encoder writes
+    one).
+
+    ``threads`` frames are decoded at the same time, and each of them may
+    need up to ``memory_limit``: choose the two together, or use
+    :func:`decompress_file`, which can keep the total within a budget.
 
     ``min_check`` is the shortest check value that is accepted, in bytes.  The
     default of 4 matches what :func:`compress` writes by default.  Data that
@@ -1233,15 +1282,25 @@ def info_file(src: str, *, max_frames: Optional[int] = DEFAULT_MAX_FRAMES) -> Li
 def decompress_file(src: str, dst: str, *, max_size: Optional[int] = None,
                     memory_limit: Optional[int] = _recipe.DEFAULT_MEMORY_LIMIT, threads: int = 1,
                     min_check: int = 4, max_frames: Optional[int] = DEFAULT_MAX_FRAMES,
+                    memory_total: Optional[int] = None,
                     progress: Optional[Callable[[int, int], None]] = None,
                     meter: Optional[Meter] = None) -> Tuple[int, int]:
     """Decompress file ``src`` into ``dst``.  Returns (compressed, original) sizes.
 
     See :func:`decompress` for ``max_size``, ``memory_limit``, ``min_check`` and
     ``max_frames``, and :func:`compress_file` for ``progress`` and ``meter``.
+
+    ``memory_total`` (bytes) is a budget for everything that is decoded at the
+    same moment.  What a frame needs is known from its header - the model
+    (up to ``memory_limit``) plus its data - and a frame is only started when
+    it fits next to the ones that are running; a single frame is always
+    decoded, whatever it needs.  Without a budget, ``threads`` frames run at
+    once: fine for files you made yourself, but a file from somebody else may
+    ask for ``memory_limit`` in every frame.
     """
     min_check = _min_check(min_check)
     max_frames = _max_frames(max_frames)
+    memory_total = _memory_total(memory_total)
     _refuse_same_file(src, dst)
     workers = max(1, threads if _jit.HAVE_NUMBA else 1)
     out_total = 0
@@ -1253,22 +1312,29 @@ def decompress_file(src: str, dst: str, *, max_size: Optional[int] = None,
         if meter is not None:
             meter._begin(total)
         with open(dst, "wb") as fout, ThreadPoolExecutor(max_workers=workers) as pool:
-            pending = []
+            pending = []                         # (future, memory) of the frames in work, in their order
+            in_use = 0
 
             def drain(limit: int) -> None:
-                nonlocal out_total
+                nonlocal out_total, in_use
                 while len(pending) > limit:
-                    part = pending.pop(0).result()
+                    fut, need = pending.pop(0)
+                    part = fut.result()
+                    in_use -= need
                     fout.write(part)
                     out_total += len(part)
                     if progress:
                         progress(out_total, total)
 
             for f in frames:
-                if meter is None:
-                    pending.append(pool.submit(_decode_frame, buf, f, memory_limit))
-                else:
-                    pending.append(pool.submit(_decode_frame, buf, f, memory_limit, meter._frame(f.n)))
+                need = 0
+                if memory_total is not None:
+                    need = _frame_memory(f)
+                    while pending and in_use + need > memory_total:
+                        drain(len(pending) - 1)      # wait for the oldest frame before this one is started
+                args = (buf, f, memory_limit) if meter is None else (buf, f, memory_limit, meter._frame(f.n))
+                pending.append((pool.submit(_decode_frame, *args), need))
+                in_use += need
                 drain(workers - 1 if workers > 1 else 0)
             drain(0)
     return csize, out_total

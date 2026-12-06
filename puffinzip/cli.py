@@ -525,7 +525,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "files made with 'compress --checksum N' need '--min-check N'")
     sp.add_argument("--max-frames", type=_max_frames_arg, default=codec.DEFAULT_MAX_FRAMES, metavar="N",
                     help="most frames (parts) a file may consist of (default %(default)s, more than 'compress' "
-                         "ever writes; 0 = no limit, for a file that was joined from very many compressed files)")
+                         "ever writes; 0 = no limit, for a file that was joined from very many compressed files - "
+                         "that also allows more than 64 different models of their own in one file)")
     common(sp, False)
     sp.set_defaults(func=cmd_decompress)
 
@@ -587,7 +588,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "on a network you trust")
     sp.add_argument("--no-browser", action="store_true", help="only print the link, do not open the browser")
     sp.add_argument("--data-dir", metavar="FOLDER",
-                    help="where evolved models are kept (default: ~/.local/share/puffinzip on Linux)")
+                    help="where PuffinZip keeps what it stores between runs: your own models, in "
+                         "FOLDER/models (default: ~/.local/share/puffinzip on Linux)")
     sp.add_argument("--max-upload-mb", type=int, default=2048, metavar="MB",
                     help="largest file the page accepts, in MiB (default %(default)s)")
     sp.add_argument("--verbose", action="store_true", help="print every request")

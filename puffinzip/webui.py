@@ -28,8 +28,10 @@ How it is kept private
   "DNS rebinding"), and so is a request that the browser says another site
   caused.
 * Files are *sent to* the page.  They are copied into a private temporary
-  folder that is removed when the server stops; the server never opens a
-  path that a request names.
+  folder that is removed when the server stops - also when the terminal
+  window is closed or the program is ended with ``kill``; what a run leaves
+  behind that could not clean up (a crash, a power cut) is removed by the
+  next start.  The server never opens a path that a request names.
 
 One job runs at a time (the compressor uses all the cores that are useful by
 itself); further jobs wait in a queue.  The models found by the evolution
@@ -79,12 +81,14 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import sys
 import tempfile
 import threading
 import time
 import traceback
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -106,6 +110,7 @@ CHUNK = 1 << 18
 LOG_LINES = 400
 HISTORY_POINTS = 2000
 SESSION_KEY_SECONDS = 120.0             # how long the key that the browser is started with can be used
+WORK_PREFIX = "puffinzip-web-"          # the temporary folder of a run is called this plus a few random letters
 
 _ID = re.compile(r"^[0-9a-f]{16}$")
 _MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
@@ -259,6 +264,116 @@ def _find_tools() -> List[_Tool]:
 
 
 # ---------------------------------------------------------------------------
+# the temporary folder: whose it is, and what an interrupted run leaves behind
+# ---------------------------------------------------------------------------
+
+def _hold(folder: str) -> Optional[Tuple[int, str]]:
+    """Mark ``folder`` as in use: a file next to it that stays locked for as long as this program lives.
+
+    Whatever ends the program - also ``kill -9`` or a crash - ends the lock, and that is how a later start
+    recognises a folder nobody will clean up any more (:func:`sweep_leftovers`).  The file gets its name
+    only after it has been locked, so it never exists unlocked.  ``None`` where this kind of lock does not
+    exist (Windows): there nothing is ever swept.
+    """
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    lock = folder + ".lock"
+    try:
+        fd = os.open(lock + ".new", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(fd, b"%d\n" % os.getpid())
+        os.rename(lock + ".new", lock)
+    except OSError:
+        os.close(fd)
+        _remove(lock + ".new")
+        return None
+    return fd, lock
+
+
+def _release(held: Optional[Tuple[int, str]]) -> None:
+    if held is not None:
+        _remove(held[1])
+        try:
+            os.close(held[0])
+        except OSError:
+            pass
+
+
+def _process_exists(raw: bytes) -> bool:
+    try:
+        pid = int(raw.split()[0])
+    except (ValueError, IndexError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)                      # (signal 0 only asks; this code never runs on Windows)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def sweep_leftovers() -> List[str]:
+    """Remove the temporary folders of earlier runs that never got to clean up; returns what was removed.
+
+    A run that is ended in an orderly way - Quit, Ctrl-C, a closed terminal window, ``kill`` - removes its
+    folder itself.  One that is killed outright, or a computer that loses power, leaves copies of the
+    user's files behind.  A folder is only touched when it belongs to this user, when the lock that its
+    program held is free, and when no program with the recorded number is running.
+    """
+    try:
+        import fcntl
+    except ImportError:
+        return []
+    root = tempfile.gettempdir()
+    removed: List[str] = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return removed
+    for name in names:
+        if not (name.startswith(WORK_PREFIX) and name.endswith(".lock")):
+            continue
+        lock = os.path.join(root, name)
+        folder = lock[:-len(".lock")]
+        try:
+            fd = os.open(lock, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            continue
+        try:
+            mine = os.fstat(fd)
+            if not stat.S_ISREG(mine.st_mode) or mine.st_uid != os.getuid():
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue                     # locked: the program that made the folder is running
+            if _process_exists(os.read(fd, 32)):
+                continue                     # (for a file system on which a lock does not mean much)
+            try:
+                there = os.lstat(folder)
+                ours = stat.S_ISDIR(there.st_mode) and there.st_uid == os.getuid()
+            except OSError:
+                ours = False
+            if ours:
+                shutil.rmtree(folder, ignore_errors=True)
+                removed.append(folder)
+            _remove(lock)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+    return removed
+
+
+# ---------------------------------------------------------------------------
 # files and jobs
 # ---------------------------------------------------------------------------
 
@@ -327,23 +442,28 @@ class Job:
             self.steps = steps
 
     def begin(self, stage: str, units: float = 0.0, meter: Optional[codec.Meter] = None,
-              clock: Optional[float] = None, unknown: bool = False) -> None:
+              clock: Optional[float] = None, unknown: bool = False, since: Optional[float] = None,
+              closing: bool = False) -> None:
         """Start the next stage.  Its progress comes from a meter, from a clock (a
-        duration in seconds), from ``advance`` - or is not known (``unknown``)."""
-        self.check()
+        duration in seconds, counted from now or from the moment ``since``), from
+        ``advance`` - or is not known (``unknown``).  A ``closing`` stage is one
+        that finishes the work of a job that was asked to stop (see ``advance``)."""
+        if not closing:
+            self.check()
         with self._lock:
             self._units_done += self._units_stage
             self._units_stage = float(units)
             self.stage = stage
             self.step += 1
             self._meter = meter
-            self._clock = (time.time(), clock) if clock else None
+            self._clock = (since or time.time(), clock) if clock else None
             self._frac = None if (meter is not None or clock or unknown) else 0.0
 
-    def advance(self, fraction: float) -> None:
+    def advance(self, fraction: float, closing: bool = False) -> None:
         with self._lock:
             self._frac = max(0.0, min(1.0, fraction))
-        self.check()
+        if not closing:
+            self.check()
 
     def share(self, **values: Any) -> None:
         """Make (partial) results visible to the page."""
@@ -411,11 +531,17 @@ class App:
         self._once_spent: Optional[str] = None          # that key after it was used (to notice a second use)
         self.data_dir = data_dir or default_data_dir()
         self.models_dir = os.path.join(self.data_dir, "models")
-        self.work_dir = tempfile.mkdtemp(prefix="puffinzip-web-")
+        self.work_dir = tempfile.mkdtemp(prefix=WORK_PREFIX)
+        self._held = _hold(self.work_dir)               # says "in use" for as long as this program lives
         self.max_upload = int(max_upload)
         self.max_output = DEFAULT_MAX_OUTPUT
         self.memory = int(memory)
         self.threads = int(threads) if threads else default_threads(self.memory)
+        # Unpacking: what may be in memory at the same moment.  The number of threads was chosen so that
+        # every one of them can have a model of `memory` bytes; a block of the usual size and its copies
+        # come on top.  A file from somebody else may ask for four times that in every part - then fewer
+        # parts are decoded at once (see codec.decompress_file).
+        self.unpack_memory = self.threads * (self.memory + 3 * codec.DEFAULT_BLOCK_SIZE)
         self.started = time.time()
         self.engine: Dict[str, Any] = {"jit": _jit.HAVE_NUMBA, "numba": _jit.NUMBA_VERSION, "ready": False,
                                        "switched_off": not _jit.HAVE_NUMBA and _jit_switched_off(),
@@ -469,7 +595,8 @@ class App:
                 "\npuffinzip: the key that the browser was started with has been presented a second time and was\n"
                 "refused (it works once). If the page in your browser works, ignore this. If the page says that it\n"
                 "is not connected although it opened by itself, another program on this computer may have used\n"
-                "the key first: stop PuffinZip (Ctrl-C) and start it again with --no-browser.\n")
+                "the key first: stop PuffinZip (Ctrl-C), start it again with --no-browser, and copy the link it\n"
+                "prints into the address bar of your browser (a click on the link would show it to others).\n")
             sys.stderr.flush()
         return None
 
@@ -497,8 +624,9 @@ class App:
     def _need_space(self, size: int, what: str) -> None:
         free = self._free_space()
         if size + DISK_RESERVE > free:
-            raise WebError(507, "Not enough free disk space for %s: it needs %s, and %s are free in %s."
-                           % (what, _human(size), _human(free), self.work_dir))
+            raise WebError(507, "Not enough free disk space for %s: it needs %s, but only %s are free in %s, "
+                                "and %s of that are always left free."
+                           % (what, _human(size), _human(free), self.work_dir, _human(DISK_RESERVE)))
 
     def receive(self, name: str, length: int, stream: Any) -> FileEntry:
         """Store ``length`` bytes read from ``stream`` as a new file."""
@@ -766,6 +894,8 @@ class App:
         self._worker.join(15.0)
         codec.interrupt(False)
         shutil.rmtree(self.work_dir, ignore_errors=True)
+        _release(self._held)
+        self._held = None
 
     def _work(self) -> None:
         if self._warm:
@@ -1025,7 +1155,7 @@ class App:
         job.begin("Unpacking", total, meter)
         t0 = time.perf_counter()
         _c, n = codec.decompress_file(entry.path, out, max_size=self.max_output, threads=self.threads,
-                                      min_check=p["min_check"], meter=meter)
+                                      memory_total=self.unpack_memory, min_check=p["min_check"], meter=meter)
         seconds = time.perf_counter() - t0
         result = self._adopt(job, out, _unpacked_name(entry.name), "unpacked from " + entry.name)
         job.share(output=result.public(), size=n, seconds=seconds)
@@ -1065,72 +1195,219 @@ class App:
         job.share(totals=totals)
 
     def _run_evolve(self, job: Job) -> None:
+        """Search for a model, and say honestly what it is worth.
+
+        The search itself measures how many bytes a recipe needs for the *content* of the samples.  A file
+        that is compressed with a model of its own also carries that model (a few hundred bytes; a built-in
+        model is named by one byte), so here every recipe is charged for it: once for a sample that is a
+        whole file, in proportion for a sample that is a piece of a larger file.  All sizes that the page
+        gets while the search runs (``bytes``, ``seed_bytes``, ``history``) include that charge; ``extra``
+        and ``seed_extra`` say how much of them it is, ``carried`` what the model adds to one file.  The
+        yardstick (``seed_...``) is the best of the models the search started from: the built-in ones
+        unless ``start`` names others.  ``data_bytes`` is the smallest content size any recipe reached -
+        which can belong to a recipe that loses once its own bytes are counted; the page explains that
+        when nothing was saved.
+
+        These numbers are the search's own measure, and the compressor does more than the search: it
+        picks a built-in model for every file and helps small files with its primer.  So a recipe that
+        wins by that measure is put to the test before it is saved: the samples are compressed as files
+        (see ``_as_files``), with it and with what the user would use otherwise - Automatic, or the
+        starting model if ``start`` names one.  ``as_files`` holds those sizes, and they decide.  Only
+        when that last step cannot run (PuffinZip is being closed, or the job was stopped once more) is
+        a model saved on the strength of the search's own measure; ``as_files`` is ``None`` then.
+        """
         from . import evolve
 
         p = job.params
         entries = [self.file(fid) for fid in p["files"]]
-        names = {os.path.basename(e.path): e.name for e in entries}
-        job.plan(0, 3)
+        whole = {os.path.basename(e.path): e for e in entries}
+        job.plan(0, 4)
         job.begin("Preparing the samples", unknown=True)
         try:
             samples = evolve.load_samples([e.path for e in entries], sample_bytes=p["sample_kb"] << 10,
                                           max_total=int(p["total_mb"] * (1 << 20)), seed=p["seed"])
         except ValueError:
             raise WebError(400, "None of these files can be used as a sample: each must hold at least 256 bytes.")
+        files = 0.0                              # how many whole files the samples stand for
+        pairs = []                               # (sample, the file it was cut from)
         for s in samples:
-            s.name = names.get(s.name, s.name)
-        samples.sort(key=lambda s: s.name)
+            entry = whole.get(s.name)
+            files += min(1.0, s.n / float(max(1, entry.size))) if entry is not None else 1.0
+            if entry is not None:
+                s.name = entry.name
+            pairs.append((s, entry))
+        pairs.sort(key=lambda pair: pair[0].name)
+        samples = [s for s, _entry in pairs]
         job.share(samples=[{"name": s.name, "size": s.n, "kind": "text" if s.text else "binary"} for s in samples],
-                  input_bytes=sum(s.n for s in samples), history=[], evaluations=0)
+                  input_bytes=sum(s.n for s in samples), files=round(files, 3), history=[], evaluations=0)
         seeds = None
+        named: Dict[bytes, str] = {}             # the recipes that a file names with a single byte
         if p["start"]:
             seeds = []
             for model in p["start"]:
                 preset, rec = self.load_model(model)
-                seeds.append(rec if rec is not None else presets.get(preset))
+                if rec is None:
+                    rec = presets.get(preset)
+                    named[_recipe.to_bytes(rec)] = preset
+                seeds.append(rec)
+        else:
+            named.update((_recipe.to_bytes(presets.get(name)), name) for name in evolve.DEFAULT_SEEDS)
+
+        def carried(rec: Dict[str, Any]) -> int:
+            """Bytes that every file compressed with ``rec`` holds because of it, beyond the one byte that
+            names a built-in model."""
+            raw = _recipe.to_bytes(rec)
+            return 0 if raw in named else len(raw) + len(codec._varint(len(raw))) - 1
+
         history: List[Dict[str, Any]] = []
-        searching = [False]
+        best: Dict[str, Any] = {}                # the recipe with the smallest total so far
+        ref: Dict[str, Any] = {}                 # the best of the starting models: the yardstick
+        t0 = time.time()
 
         def progress(state: Dict[str, Any]) -> None:
             if state["phase"] == "seeds":
-                job.advance(state["done"] / float(max(1, state["total"])))
                 return
-            if not searching[0]:
-                searching[0] = True
-                left = max(1.0, p["minutes"] * 60.0 - state["seconds"])
-                job.begin("Searching: trying changes, keeping what makes the samples smaller", clock=left)
-                job.share(seed_bytes=state["seed_bytes"])
+            if not best:
+                job.begin("Searching: trying changes, keeping what makes the samples smaller",
+                          clock=p["minutes"] * 60.0, since=t0)
             if state["improved"]:
-                history.append({"seconds": round(state["seconds"], 1), "evaluations": state["evaluations"],
-                                "bytes": state["bytes"], "note": state["note"]})
-                if len(history) > HISTORY_POINTS:        # an all-night run: keep every other old point
-                    del history[1:len(history) // 2:2]
-                job.share(history=list(history), bytes=state["bytes"])
+                rec = state["recipe"]
+                per_file = carried(rec)
+                extra = int(round(files * per_file))
+                total = state["bytes"] + extra
+                if not best:
+                    ref.update(total=total, extra=extra, carried=per_file, recipe=rec,
+                               name=str(rec.get("name") or "the starting model"))
+                    job.share(seed_bytes=total, seed_extra=extra, seed_name=ref["name"])
+                if not best or total < best["total"]:
+                    best.update(total=total, extra=extra, carried=per_file, recipe=rec, sizes=list(state["sizes"]))
+                    history.append({"seconds": round(state["seconds"], 1), "evaluations": state["evaluations"],
+                                    "bytes": total, "note": state["note"]})
+                    if len(history) > HISTORY_POINTS:    # an all-night run: keep every other old point
+                        del history[1:len(history) // 2:2]
+                    job.share(history=list(history), bytes=total, extra=extra, carried=per_file)
+                job.share(data_bytes=state["bytes"], data_carried=per_file)
             job.share(evaluations=state["evaluations"], seconds=round(state["seconds"], 1))
 
-        job.begin("Measuring the starting models on your samples")
-        # The page promises the smallest result that is at most so much slower than the best built-in
-        # model: speed_weight=0 makes the size all that counts (so "the best so far" never gets larger),
-        # max_slowdown is the limit.
+        # One clock for both stages: the time the user gave counts from here (see evolve.evolve).
+        job.begin("Measuring the starting models on your samples", clock=p["minutes"] * 60.0)
+        job.say("(The sizes in this log are those of the sample content alone. The page adds what a model of "
+                "its own costs in every file.)")
+        # The page promises the smallest result that is at most so much slower than the best starting
+        # model: speed_weight=0 makes the size all that counts, max_slowdown is the limit.
         report = evolve.evolve(samples, seeds, minutes=p["minutes"], max_evaluations=p.get("max_evaluations"),
                                population=p["population"], workers=p.get("workers"),
                                max_slowdown=p["slowdown"], speed_weight=0.0, seed=p["seed"],
                                memory=self.memory, log=job.say, progress=progress)
-        improved = report["bytes"] < report["seed_bytes"]
+        improved = best["total"] < ref["total"]              # ... by the search's own measure
+        if not p["start"]:
+            than = "the best built-in model (%s)" % ref["name"]
+            other: Dict[str, Any] = {"preset": "auto"}       # what these files get without a model of their own
+            versus = "Automatic"
+        else:
+            than = "%s, %s" % (ref["name"], "the model the search started from" if len(p["start"]) == 1
+                               else "the best of the models the search started from")
+            start = named.get(_recipe.to_bytes(ref["recipe"]))
+            other = {"preset": start} if start else {"recipe": ref["recipe"]}
+            versus = than
+        as_files = None
+        if improved:
+            as_files = self._as_files(job, pairs, best["recipe"], best["carried"], other, ref["carried"])
+            if as_files is not None:
+                improved = as_files["bytes"] < as_files["seed_bytes"]
         saved = None
         if improved:
-            rec = dict(report["recipe"])
-            rec["description"] = ("Evolved on %d sample%s (%s): %s instead of %s, %.2f %% smaller than the best "
-                                  "built-in model." % (len(samples), "" if len(samples) == 1 else "s",
-                                                       _human(report["input_bytes"]), _human(report["bytes"]),
-                                                       _human(report["seed_bytes"]),
-                                                       100.0 * (1 - report["bytes"] / float(report["seed_bytes"]))))
+            intro = "Evolved on %d sample%s (%s)" % (len(samples), "" if len(samples) == 1 else "s",
+                                                     _human(report["input_bytes"]))
+            counted = "The %d bytes that this model adds to every file it compresses are counted in that." \
+                % best["carried"]
+            rec = dict(best["recipe"])
+            if as_files is not None:
+                rec["description"] = (
+                    "%s. Compressed as files, they take %s with this model and %s with %s: %.2f %% less. %s"
+                    % (intro, _human(as_files["bytes"]), _human(as_files["seed_bytes"]), versus,
+                       100.0 * (1 - as_files["bytes"] / float(as_files["seed_bytes"])), counted))
+            else:
+                rec["description"] = (
+                    "%s: by the search's own measure %s instead of %s, %.2f %% smaller than %s. %s The search was "
+                    "stopped before this could be checked by compressing the samples as files."
+                    % (intro, _human(best["total"]), _human(ref["total"]),
+                       100.0 * (1 - best["total"] / float(ref["total"])), than, counted))
             saved = self.save_model(p["name"], rec)
-            job.share(recipe_text=_recipe.describe(report["recipe"]))
-        job.share(bytes=report["bytes"], seed_bytes=report["seed_bytes"], evaluations=report["evaluations"],
-                  seconds=report["seconds"], stopped_early=bool(report["interrupted"]), improved=improved,
-                  saved=saved, model=("saved:" + saved) if saved else None, sizes=list(report["sizes"]),
-                  cost=report["complexity"] / max(1.0, report["seed_complexity"]), finished=True)
+            job.share(recipe_text=_recipe.describe(best["recipe"]))
+        job.share(bytes=best["total"], extra=best["extra"], carried=best["carried"], seed_bytes=ref["total"],
+                  seed_extra=ref["extra"], seed_name=ref["name"], data_bytes=report["bytes"],
+                  evaluations=report["evaluations"], seconds=report["seconds"],
+                  stopped_early=bool(report["interrupted"]), improved=improved, saved=saved,
+                  model=("saved:" + saved) if saved else None, sizes=list(best["sizes"]), as_files=as_files,
+                  cost=evolve.complexity(best["recipe"]) / max(1.0, report["seed_complexity"]), finished=True)
+
+    def _as_files(self, job: Job, pairs: List[Tuple[Any, Optional[FileEntry]]], rec: Dict[str, Any], per_file: int,
+                  other: Dict[str, Any], other_per_file: int) -> Optional[Dict[str, Any]]:
+        """What the samples of a search take as compressed files: with the recipe ``rec``, and with the
+        model the user would use otherwise (``other``: arguments for ``codec.compress``).
+
+        Every sample is compressed the way the Compress tab does it, so the result contains everything the
+        search does not see: the model that Automatic chooses for each file, the primer for small files,
+        the header of the file, and the recipe itself.  A sample that is a piece of a larger file is
+        compressed as that file would be (without the primer if the file is too large for it) and is
+        charged only its share of what a model of its own adds to a file (``per_file``,
+        ``other_per_file``).
+
+        Returns ``None`` if the work was stopped: PuffinZip is being closed, or a job that had already
+        been asked to stop was stopped once more.
+        """
+        with self._lock:
+            if self._closing:
+                return None
+            codec.interrupt(False)               # the search may have been stopped; this last step still runs
+        job.begin("Checking the result: compressing your samples as files", closing=True)
+
+        def measure(index: int, mine: bool) -> Tuple[int, bool, int, str]:
+            s, entry = pairs[index]
+            part = 1.0
+            args: Dict[str, Any] = {"effort": 1, "memory": self.memory}
+            if entry is None:
+                data = s.arr.tobytes()
+            else:
+                with open(entry.path, "rb") as fh:
+                    fh.seek(s.start)
+                    data = fh.read(s.n)
+                part = min(1.0, len(data) / float(max(1, entry.size)))
+                if entry.size > codec.PRIMER_LIMIT:
+                    args["primer"] = False
+            blob = codec.compress(data, **dict(args, recipe=rec) if mine else dict(args, **other))
+            model = ", ".join(_frame_summary(codec.info(blob))["models"])
+            size = len(blob)
+            if model == "custom recipe":         # (a piece carries its share of the model, not all of it)
+                size -= int(round((per_file if mine else other_per_file) * (1.0 - part)))
+            return index, mine, size, model
+
+        sizes = [0] * len(pairs)
+        seed_sizes = [0] * len(pairs)
+        seed_models = [""] * len(pairs)
+        total = float(sum(2 * s.n for s, _entry in pairs)) or 1.0
+        done = 0
+        tasks: List[Any] = []
+        pool = ThreadPoolExecutor(max_workers=self.threads)
+        try:
+            tasks.extend(pool.submit(measure, i, mine) for i in range(len(pairs)) for mine in (True, False))
+            for task in as_completed(tasks):
+                index, mine, size, model = task.result()
+                if mine:
+                    sizes[index] = size
+                else:
+                    seed_sizes[index], seed_models[index] = size, model
+                done += pairs[index][0].n
+                job.advance(done / total, closing=True)
+        except KeyboardInterrupt:
+            return None
+        finally:
+            for task in tasks:
+                task.cancel()
+            pool.shutdown(wait=True)
+        return {"bytes": sum(sizes), "seed_bytes": sum(seed_sizes), "sizes": sizes, "seed_sizes": seed_sizes,
+                "seed_models": seed_models, "versus": "auto" if other.get("preset") == "auto" else "start"}
 
 
 def _remove(path: str) -> None:
@@ -1460,9 +1737,59 @@ def _can_open_browser() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
+def _tell(out: Any, text: str) -> None:
+    """Write to the terminal - which may be gone (its window was closed), and that must not stop anything."""
+    try:
+        out.write(text)
+        out.flush()
+    except (OSError, ValueError):
+        try:                                             # give Python's last flush at exit somewhere to go
+            null = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(null, out.fileno())
+            os.close(null)
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def _on_end_signals(action: Callable[[], None]) -> Dict[Any, Any]:
+    """Let the signals that end a program - its terminal window was closed, ``kill``, logging out - call
+    ``action`` instead of ending it on the spot.  Returns what was in force before (for ``_restore``).
+
+    Only a signal that would end the program is taken over: one that is being ignored (``nohup``) stays
+    ignored.  Ctrl-C is not touched; it arrives as ``KeyboardInterrupt``.
+    """
+    import signal
+
+    before: Dict[Any, Any] = {}
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):           # (each of them exists on some systems only)
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            if signal.getsignal(sig) is signal.SIG_DFL:
+                before[sig] = signal.signal(sig, lambda *_: action())
+        except (ValueError, OSError):                        # not the main thread, or not allowed here
+            pass
+    return before
+
+
+def _restore(before: Dict[Any, Any]) -> None:
+    import signal
+
+    for sig, handler in before.items():
+        try:
+            signal.signal(sig, handler)
+        except (ValueError, OSError):
+            pass
+
+
 def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT, open_browser: bool = True,
           data_dir: Optional[str] = None, max_upload: int = DEFAULT_MAX_UPLOAD, verbose: bool = False) -> int:
-    """Run the page until Ctrl-C (or the page's "Quit" button).  Must be called in the main thread."""
+    """Run the page until it is ended: Ctrl-C, the page's "Quit" button, a closed terminal window or
+    ``kill``.  All of these stop the job that is running (a search keeps the best model it has found) and
+    remove the temporary folder.  Must be called in the main thread."""
+    out = sys.stdout
+    swept = sweep_leftovers()
     app = App(data_dir=data_dir, max_upload=max_upload)
     try:
         server = make_server(app, host, port, verbose)
@@ -1474,28 +1801,31 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT, open_browser: bool 
     base = "http://%s:%d/" % (shown, server.server_address[1])
     done = threading.Event()
     app.on_shutdown = done.set
+    before = _on_end_signals(done.set)
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2},
                               name="puffinzip-web", daemon=True)
     thread.start()
-    out = sys.stdout
-    out.write("\nPuffinZip %s is running. Open this link in your browser:\n\n    %s?token=%s\n\n"
-              % (__version__, base, app.token))
+    text = "\nPuffinZip %s is running. Open this link in your browser:\n\n    %s?token=%s\n\n" % (
+        __version__, base, app.token)
     if server.hosts is None:
-        out.write("WARNING: the page can be reached from other computers (--host %s). Anyone who learns the\n"
-                  "link above can use it, and the connection is not encrypted. Use this on a network you trust.\n\n"
-                  % host)
+        text += ("WARNING: the page can be reached from other computers (--host %s). Anyone who learns the\n"
+                 "link above can use it, and the connection is not encrypted. Use this on a network you trust.\n\n"
+                 % host)
     else:
-        out.write("The page works on this computer only. Files you give it are copied to a temporary folder\n"
-                  "(%s)\nthat is removed when you stop PuffinZip.\n\n" % app.work_dir)
+        text += ("The page works on this computer only. Files you give it are copied to a temporary folder\n"
+                 "(%s)\nthat is removed when you stop PuffinZip.\n\n" % app.work_dir)
+    for folder in swept:
+        text += ("An earlier run of PuffinZip was ended without a chance to clean up; its temporary folder\n"
+                 "(%s) has been removed now.\n\n" % folder)
     if not _jit.HAVE_NUMBA:
         if _jit_switched_off():
-            out.write("The fast engine is switched off (PUFFINZIP_NO_JIT is set): PuffinZip runs in slow mode,\n"
-                      "about a thousand times slower.\n\n")
+            text += ("The fast engine is switched off (PUFFINZIP_NO_JIT is set): PuffinZip runs in slow mode,\n"
+                     "about a thousand times slower.\n\n")
         else:
-            out.write("Numba is not installed: PuffinZip runs in slow mode (about a thousand times slower).\n"
-                      "Install it with:  pip install numba\n\n")
-    out.write("Press Ctrl-C in this window to stop it.\n")
-    out.flush()
+            text += ("Numba is not installed: PuffinZip runs in slow mode (about a thousand times slower).\n"
+                     "Install it with:  pip install numba\n\n")
+    text += "Press Ctrl-C in this window to stop it.\n"
+    _tell(out, text)
     if open_browser and _can_open_browser():
         def launch() -> None:
             import webbrowser
@@ -1510,12 +1840,14 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT, open_browser: bool 
             pass
     except KeyboardInterrupt:
         pass
-    out.write("\nStopping PuffinZip ...\n")
-    out.flush()
+    _tell(out, "\nStopping PuffinZip ...\n")
     try:
         server.shutdown()
         server.server_close()
         app.close()
     except KeyboardInterrupt:                            # a second Ctrl-C: do not wait
         shutil.rmtree(app.work_dir, ignore_errors=True)
+        _release(app._held)
+    finally:
+        _restore(before)
     return 0

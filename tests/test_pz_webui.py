@@ -4,6 +4,11 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from urllib.parse import quote
@@ -15,7 +20,9 @@ from puffinzip import codec, presets, recipe, webui
 
 from pz_samples import noise, records, text
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAST = puffinzip.HAVE_NUMBA
+POSIX = os.name == "posix" and hasattr(signal, "SIGHUP")
 SMALL = 20000 if FAST else 400              # (the plain-Python kernel codes about a kilobyte per second)
 
 
@@ -444,6 +451,28 @@ def test_unpack_says_what_is_wrong(site):
     assert sorted(os.listdir(site.app.work_dir)) == sorted(f["id"] for f in site.state()["files"])
 
 
+def test_unpacking_keeps_to_a_memory_budget(site, monkeypatch):
+    # a file from somebody else may ask for the full memory limit in every part: the page gives the
+    # decoder a budget for everything it works on at once
+    app = site.app
+    assert app.unpack_memory == app.threads * (app.memory + 3 * codec.DEFAULT_BLOCK_SIZE)
+    asked = []
+    real = codec.decompress_file
+
+    def watched(src, dst, **kw):
+        asked.append(kw)
+        return real(src, dst, **kw)
+
+    monkeypatch.setattr(codec, "decompress_file", watched)
+    data = text(SMALL, 21)
+    entry = site.upload("budget.txt.pz", puffinzip.compress(data))
+    done = site.wait(site.start(kind="unpack", file=entry["id"])["id"])
+    assert done["state"] == "done", done
+    assert site.download(done["result"]["output"]["id"])[1] == data
+    assert len(asked) == 1 and asked[0]["memory_total"] == app.unpack_memory and asked[0]["threads"] == app.threads
+    assert asked[0]["max_size"] == app.max_output
+
+
 def test_a_file_that_claims_millions_of_parts_is_refused_quickly(site):
     # 8 MB of empty frames: reading them all would take seconds and hundreds of megabytes (see test_pz_format)
     t0 = time.time()
@@ -622,12 +651,26 @@ def test_evolve_finds_and_saves_a_model_that_can_then_be_used(site):
     assert res["improved"] and res["bytes"] < res["seed_bytes"] and res["saved"] == "notes"
     assert res["history"][0]["bytes"] == res["seed_bytes"] and res["history"][-1]["bytes"] == res["bytes"]
     assert done["log"] and "model" in res["recipe_text"]
+    # the yardstick is the model the search was told to start from, and it is named
+    assert res["seed_name"] == "tiny" and res["seed_extra"] == 0
+    # a model of its own travels in every file: that is counted (here two pieces of 16 KiB out of 30,000 bytes)
+    assert res["files"] == round(2 * 16384 / 30000.0, 3) and res["carried"] > 0
+    assert res["extra"] == int(round(2 * 16384 / 30000.0 * res["carried"]))
+    assert res["bytes"] == res["sizes"][0] + res["sizes"][1] + res["extra"] and res["data_bytes"] <= res["bytes"] - res["extra"]
+    # ... and what decided is the samples compressed as files
+    real = res["as_files"]
+    assert real["versus"] == "start" and real["seed_models"] == ["tiny", "tiny"]
+    assert real["bytes"] == sum(real["sizes"]) < real["seed_bytes"] == sum(real["seed_sizes"])
     listed = {m["id"]: m for m in site.state()["models"]}
-    assert listed["saved:notes"]["kind"] == "saved" and "Evolved on 2 samples" in listed["saved:notes"]["description"]
+    said = listed["saved:notes"]["description"]
+    assert listed["saved:notes"]["kind"] == "saved" and "Evolved on 2 samples" in said
+    assert "Compressed as files" in said and "tiny, the model the search started from" in said
+    assert "The %d bytes that this model adds to every file" % res["carried"] in said
     assert os.path.exists(os.path.join(site.app.models_dir, "notes.json"))
 
     details = site.json("GET", "/api/models/" + quote("saved:notes", safe=""), expect=200)[1]
     assert details["embedded_bytes"] > 0 and recipe.from_json(details["json"])
+    assert res["carried"] == details["embedded_bytes"] + len(codec._varint(details["embedded_bytes"])) - 1
     status, head, body = site.request("GET", "/api/models/saved:notes/download")
     assert status == 200 and "notes.json" in head["content-disposition"] and recipe.from_json(body.decode())
 
@@ -654,9 +697,13 @@ def test_stopping_a_search_keeps_the_best_so_far(site):
     job = site.start(kind="evolve", files=ids, name="stopped", start=["tiny"], minutes=30, workers=2, seed=5,
                      sample_kb=64, total_mb=0.2)
     deadline = time.time() + 300
+    share = -1.0
     while True:
         now = site.job(job["id"])
         assert now["state"] in ("queued", "running"), now
+        if now["overall"] is not None:                   # one clock for the whole search: it never starts again
+            assert now["overall"] >= share
+            share = now["overall"]
         if len(now["result"].get("history", [])) >= 3:
             break
         assert time.time() < deadline
@@ -666,10 +713,168 @@ def test_stopping_a_search_keeps_the_best_so_far(site):
     done = site.wait(job["id"], 60)
     assert done["state"] == "done" and done["result"]["stopped_early"] and done["result"]["saved"] == "stopped"
     assert done["result"]["bytes"] == done["result"]["history"][-1]["bytes"] < done["result"]["seed_bytes"]
+    # a search that is stopped still puts its result to the test before it keeps it
+    assert done["stage"].startswith("Checking the result")
+    real = done["result"]["as_files"]
+    assert real["versus"] == "start" and real["bytes"] < real["seed_bytes"]
     site.json("DELETE", "/api/models/stopped", expect=200)
     # the engine is free again
     small = site.upload("after-search.txt", text(SMALL, 99))
     assert site.wait(site.start(kind="compress", file=small["id"], compare=False)["id"])["state"] == "done"
+
+
+def _custom(change=1):
+    """A recipe that is nobody's built-in model, and what it adds to every file it compresses."""
+    rec = recipe.clone(presets.get("tiny"))              # (a copy: the built-in model itself stays as it is)
+    rec["verify"] = 400 + change
+    rec = recipe.validate(rec)
+    raw = recipe.to_bytes(rec)
+    return rec, len(raw) + len(codec._varint(len(raw))) - 1
+
+
+@pytest.mark.skipif(not FAST, reason="compresses a dozen times")
+def test_what_a_search_found_is_measured_on_real_files(site):
+    from puffinzip import evolve
+
+    datas = {"whole.txt": text(700, 1), "cut.txt": text(1000, 2), "large.txt": text((1 << 20) + 5000, 3)}
+    entries = {}
+    for name, data in datas.items():
+        entry = site.app.file(site.upload(name, data)["id"])
+        entries[os.path.basename(entry.path)] = entry
+    samples = evolve.load_samples([e.path for e in entries.values()], sample_bytes=700, max_total=10000, seed=1)
+    pairs = [(smp, entries[smp.name]) for smp in samples]
+    assert sorted((e.name, smp.n) for smp, e in pairs) == [("cut.txt", 700), ("large.txt", 700), ("whole.txt", 700)]
+    rec, per_file = _custom(1)
+    other, other_per_file = _custom(2)
+    job = webui.Job("evolve", {}, [], "a search")
+    job.state = "running"
+
+    def expected(smp, entry, per, **how):
+        data = datas[entry.name][smp.start:smp.start + smp.n]
+        if entry.size > codec.PRIMER_LIMIT:
+            how["primer"] = False                        # a file of that size is compressed without the primer
+        blob = puffinzip.compress(data, **how)
+        frame = puffinzip.info(blob)[0]
+        size = len(blob)
+        if frame["method"] == "model+recipe":            # a piece carries its share of the model, not all of it
+            size -= int(round(per * (1.0 - smp.n / float(entry.size))))
+        return size, frame.get("preset", frame["method"])
+
+    res = site.app._as_files(job, pairs, rec, per_file, {"preset": "auto"}, 0)
+    assert job.public()["stage"].startswith("Checking the result") and job.public()["fraction"] == 1.0
+    assert res["versus"] == "auto"
+    for i, (smp, entry) in enumerate(pairs):
+        assert res["sizes"][i] == expected(smp, entry, per_file, recipe=rec)[0], entry.name
+        assert (res["seed_sizes"][i], res["seed_models"][i]) == expected(smp, entry, 0), entry.name
+    assert res["bytes"] == sum(res["sizes"]) and res["seed_bytes"] == sum(res["seed_sizes"])
+    whole = [i for i, (_smp, e) in enumerate(pairs) if e.name == "whole.txt"][0]
+    assert res["sizes"][whole] == len(puffinzip.compress(datas["whole.txt"], recipe=rec))      # exactly the file
+    assert res["seed_sizes"][whole] == len(puffinzip.compress(datas["whole.txt"]))
+    assert puffinzip.info(puffinzip.compress(datas["whole.txt"]))[0]["primer"]             # (small files get the primer)
+
+    # against a model of the user's own, both carry their recipe
+    res = site.app._as_files(job, pairs, rec, per_file, {"recipe": other}, other_per_file)
+    assert res["versus"] == "start" and res["seed_models"] == ["custom recipe"] * 3
+    for i, (smp, entry) in enumerate(pairs):
+        assert res["seed_sizes"][i] == expected(smp, entry, other_per_file, recipe=other)[0], entry.name
+
+    # the step also runs for a job that was asked to stop - but not while PuffinZip is being closed
+    job.cancel = True
+    assert site.app._as_files(job, pairs, rec, per_file, {"preset": "tiny"}, 0)["versus"] == "start"
+    site.app._closing = True
+    try:
+        assert site.app._as_files(job, pairs, rec, per_file, {"preset": "tiny"}, 0) is None
+    finally:
+        site.app._closing = False
+
+
+@pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
+def test_a_search_result_must_win_on_real_files_to_be_kept(site, monkeypatch):
+    ids = [site.upload("n-%d.txt" % i, text(30000, 80 + i))["id"] for i in range(2)]
+    search = dict(kind="evolve", files=ids, start=["tiny"], minutes=5, max_evaluations=40, workers=1, seed=3,
+                  sample_kb=16, total_mb=0.05)
+
+    def lost(job, pairs, rec, per_file, other, other_per_file):
+        assert other == {"preset": "tiny"} and other_per_file == 0 and per_file > 0 and len(pairs) == 2
+        return {"bytes": 1001, "seed_bytes": 1000, "sizes": [501, 500], "seed_sizes": [500, 500],
+                "seed_models": ["tiny", "tiny"], "versus": "start"}
+
+    monkeypatch.setattr(site.app, "_as_files", lost)
+    done = site.wait(site.start(name="loser", **search)["id"], 600)
+    res = done["result"]
+    assert done["state"] == "done" and res["finished"]
+    assert res["bytes"] < res["seed_bytes"]                  # by the search's own measure it had looked better
+    assert not res["improved"] and res["saved"] is None and res["model"] is None and "recipe_text" not in res
+    assert res["as_files"]["bytes"] == 1001
+    assert not [m for m in site.state()["models"] if m["kind"] == "saved"]
+
+    # when that last step cannot run (PuffinZip is being closed), the model is kept on the search's word
+    monkeypatch.setattr(site.app, "_as_files", lambda *args: None)
+    done = site.wait(site.start(name="unchecked", **search)["id"], 600)
+    res = done["result"]
+    assert res["improved"] and res["saved"] == "unchecked" and res["as_files"] is None
+    said = [m for m in site.state()["models"] if m["id"] == "saved:unchecked"][0]["description"]
+    assert "by the search's own measure" in said and "stopped before this could be checked" in said
+    assert "smaller than tiny, the model the search started from" in said
+    site.json("DELETE", "/api/models/unchecked", expect=200)
+    monkeypatch.undo()
+
+    # without a starting model the result has to beat Automatic, on the files as they are
+    ids = [site.upload("w-%d.txt" % i, text(12000, 60 + i))["id"] for i in range(2)]
+    done = site.wait(site.start(name="general", **dict(search, files=ids, start=[], max_evaluations=24))["id"], 600)
+    res = done["result"]
+    from puffinzip import evolve
+    assert done["state"] == "done" and res["seed_name"] in evolve.DEFAULT_SEEDS and res["files"] == 2.0
+    real = res["as_files"]
+    if real is None:                                         # nothing looked better: nothing to check, nothing kept
+        assert not res["improved"] and res["saved"] is None and res["bytes"] == res["seed_bytes"]
+    else:
+        assert real["versus"] == "auto"
+        assert real["seed_sizes"] == [len(puffinzip.compress(text(12000, 60 + i))) for i in range(2)]
+        assert res["improved"] == (real["bytes"] < real["seed_bytes"]) == (res["saved"] is not None)
+        if res["saved"]:
+            said = [m for m in site.state()["models"] if m["id"] == res["model"]][0]["description"]
+            assert "with Automatic" in said
+            site.json("DELETE", "/api/models/" + res["saved"], expect=200)
+
+
+@pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
+def test_a_model_of_its_own_must_earn_the_bytes_it_adds_to_every_file(site):
+    ids = [site.upload("little-%d.txt" % i, text(400, 40 + i))["id"] for i in range(3)]
+    done = site.wait(site.start(kind="evolve", files=ids, name="little", start=["tiny"], minutes=5, max_evaluations=60,
+                                workers=1, seed=2)["id"], 600)
+    res = done["result"]
+    assert done["state"] == "done" and res["finished"] and res["files"] == 3.0 and res["seed_extra"] == 0
+    # whatever the search found for the content: three files of 400 bytes cannot pay for a recipe of their own
+    assert not res["improved"] and res["saved"] is None and res["as_files"] is None
+    assert res["bytes"] == res["seed_bytes"] and len(res["history"]) == 1 and res["extra"] == 0
+    assert res["data_bytes"] <= res["seed_bytes"]
+    if res["data_bytes"] < res["seed_bytes"]:                # ... and the page is told what ate the gain
+        assert res["data_carried"] > 0 and res["data_bytes"] + 3 * res["data_carried"] >= res["seed_bytes"]
+    assert not [m for m in site.state()["models"] if m["kind"] == "saved"]
+
+
+def test_the_stages_of_a_job_can_share_one_clock():
+    job = webui.Job("evolve", {}, [], "a search")
+    job.state, job.started = "running", time.time() - 30
+    job.plan(0, 4)
+    job.begin("measuring", clock=120.0)
+    now = job.public()
+    assert now["overall"] < 0.01 and 119 < now["eta"] <= 120 and now["step"] == 1
+    job.begin("searching", clock=120.0, since=time.time() - 30)       # the time already spent counts
+    now = job.public()
+    assert 0.24 < now["overall"] < 0.27 and 89 < now["eta"] <= 90 and now["step"] == 2
+    # the stage that finishes a job begins although the job was asked to stop
+    job.cancel = True
+    with pytest.raises(webui.Cancelled):
+        job.begin("more of the same")
+    job.begin("checking", closing=True)
+    job.advance(0.5, closing=True)
+    now = job.public()
+    assert (now["stage"], now["step"], now["fraction"], now["overall"], now["eta"]) == ("checking", 3, 0.5, None, None)
+    assert now["stopping"]
+    with pytest.raises(webui.Cancelled):
+        job.advance(0.6)
 
 
 @pytest.mark.skipif(FAST, reason="only without the compiled kernel")
@@ -750,9 +955,10 @@ def test_closing_stops_a_running_job_and_removes_everything(tmp_path):
     job = client.start(kind="compress", file=entry["id"], model="text-code")
     client.wait(job["id"], 120, until=("running",))
     work = client.app.work_dir
+    assert not POSIX or os.path.isfile(work + ".lock")
     t0 = time.time()
     _close(client)
-    assert time.time() - t0 < 20 and not os.path.exists(work)
+    assert time.time() - t0 < 20 and not os.path.exists(work) and not os.path.exists(work + ".lock")
     assert client.app.job(job["id"]).state == "cancelled"
     # the stop flag of the kernel is not left set: the library works as before
     assert puffinzip.decompress(puffinzip.compress(b"still working " * 20)) == b"still working " * 20
@@ -766,3 +972,170 @@ def test_the_command_line_knows_the_page():
     assert webui.default_data_dir().endswith("puffinzip")
     for name in ("index.html", "app.js", "style.css", "favicon.svg"):
         assert os.path.isfile(os.path.join(os.path.dirname(webui.__file__), "web", name)), name
+
+
+@pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
+def test_closing_during_a_search_keeps_the_model_it_has_found(tmp_path):
+    client = _site(tmp_path)
+    try:
+        ids = [client.upload("s-%d.txt" % i, text(60000, 70 + i))["id"] for i in range(3)]
+        job = client.start(kind="evolve", files=ids, name="overnight", start=["tiny"], minutes=600, workers=2, seed=5,
+                           sample_kb=64, total_mb=0.2)
+        deadline = time.time() + 300
+        while len(client.job(job["id"])["result"].get("history", [])) < 2:
+            assert time.time() < deadline
+            time.sleep(0.05)
+    finally:
+        _close(client)
+    assert client.app.job(job["id"]).state == "done"
+    path = os.path.join(client.app.models_dir, "overnight.json")
+    with open(path, encoding="utf-8") as fh:
+        rec = recipe.from_json(fh.read())
+    assert "stopped before this could be checked" in rec["description"]
+    assert not os.path.exists(client.app.work_dir)
+
+
+# ---------------------------------------------------------------------------
+# the program is ended from outside
+# ---------------------------------------------------------------------------
+
+def _program(tmp, quiet=False):
+    """``puffinzip web`` as a program of its own with a temporary directory of its own.
+    Returns (process, its temporary directory, the folder it made there, what it printed at the start)."""
+    temp = tmp / "temp"
+    temp.mkdir(exist_ok=True)
+    before = set(os.listdir(str(temp)))
+    env = dict(os.environ, TMPDIR=str(temp), PUFFINZIP_NO_JIT="1", PYTHONUNBUFFERED="",
+               PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    proc = subprocess.Popen([sys.executable, "-m", "puffinzip", "web", "--no-browser", "--port", "0",
+                             "--data-dir", str(tmp / "data")], cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL if quiet else subprocess.PIPE)
+    said = b""
+    while b"Press Ctrl-C" not in said:
+        line = proc.stdout.readline()
+        assert line, (said, proc.poll())
+        said += line
+    folders = [n for n in set(os.listdir(str(temp))) - before if not n.endswith(".lock")]
+    assert len(folders) == 1 and folders[0].startswith("puffinzip-web-")
+    folder = str(temp / folders[0])
+    assert os.path.isdir(folder) and os.path.isfile(folder + ".lock") and folder.encode() in said
+    return proc, temp, folder, said.decode()
+
+
+def _give(said, name, data):
+    """Give a running program a file, as the page does."""
+    port, token = re.search(r"http://127\.0\.0\.1:(\d+)/\?token=(\S+)", said).groups()
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=60)
+    try:
+        conn.request("POST", "/api/files?name=" + quote(name), body=data, headers={"X-PuffinZip-Token": token})
+        resp = conn.getresponse()
+        assert resp.status == 201, resp.read()
+        return json.loads(resp.read().decode())["id"]
+    finally:
+        conn.close()
+
+
+@pytest.mark.skipif(not POSIX, reason="signals as Linux and macOS have them")
+@pytest.mark.parametrize("how", ["kill", "the terminal window is closed"])
+def test_ending_the_program_from_outside_removes_the_copies_of_the_files(tmp_path, how):
+    proc, temp, folder, said = _program(tmp_path, quiet=True)
+    try:
+        fid = _give(said, "private.txt", b"my own words")
+        assert os.path.isfile(os.path.join(folder, fid))
+        if how == "kill":
+            proc.send_signal(signal.SIGTERM)
+            rest = proc.stdout.read()
+            assert b"Stopping PuffinZip" in rest
+        else:
+            proc.stdout.close()                          # nobody reads what it writes any more ...
+            proc.send_signal(signal.SIGHUP)              # ... and it is told that its terminal is gone
+        assert proc.wait(60) == 0
+        assert os.listdir(str(temp)) == []               # the folder and its lock
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+@pytest.mark.skipif(not POSIX, reason="signals as Linux and macOS have them")
+def test_what_a_killed_run_leaves_behind_is_removed_by_the_next_start(tmp_path, monkeypatch):
+    proc, temp, folder, said = _program(tmp_path, quiet=True)
+    try:
+        fid = _give(said, "private.txt", b"my own words")
+    finally:
+        proc.kill()                                      # no chance to clean up
+        proc.wait()
+        proc.stdout.close()
+    assert os.path.isfile(os.path.join(folder, fid)) and os.path.isfile(folder + ".lock")
+    # things that look similar but are not leftovers of a run that has ended
+    nobody = temp / "puffinzip-web-nobody"               # a folder without a lock: not known to be ours
+    nobody.mkdir()
+    alive = temp / "puffinzip-web-alive"                 # a lock that names a running program (this one)
+    alive.mkdir()
+    (temp / "puffinzip-web-alive.lock").write_bytes(b"%d\n" % os.getpid())
+    kept = ["puffinzip-web-alive", "puffinzip-web-alive.lock", "puffinzip-web-nobody"]
+
+    second, _temp, folder2, said = _program(tmp_path, quiet=True)
+    try:
+        assert "ended without a chance to clean up" in said and folder in said
+        assert not os.path.exists(folder) and not os.path.exists(folder + ".lock")
+        assert nobody.is_dir() and alive.is_dir()
+        # ... and a start never touches the folder of a program that is running
+        monkeypatch.setattr(tempfile, "tempdir", str(temp))
+        assert webui.sweep_leftovers() == []
+        assert os.path.isdir(folder2) and os.path.isfile(folder2 + ".lock")
+        second.send_signal(signal.SIGTERM)
+        assert second.wait(60) == 0
+        assert sorted(os.listdir(str(temp))) == kept
+    finally:
+        if second.poll() is None:
+            second.kill()
+            second.wait()
+        second.stdout.close()
+    # a lock whose program is gone, found by a later start in this very process
+    stale = temp / "puffinzip-web-stale"
+    stale.mkdir()
+    (stale / "copy-of-a-file").write_bytes(b"left behind")
+    (temp / "puffinzip-web-stale.lock").write_bytes(b"%d\n" % proc.pid)
+    assert webui.sweep_leftovers() == [str(stale)]
+    assert sorted(os.listdir(str(temp))) == kept
+
+
+@pytest.mark.skipif(not POSIX, reason="signals as Linux and macOS have them")
+def test_a_signal_that_is_being_ignored_stays_ignored():
+    # "nohup puffinzip web" asks for exactly that: the program is to survive its terminal
+    calls = []
+    old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        before = webui._on_end_signals(lambda: calls.append("end"))
+        try:
+            assert signal.SIGHUP not in before and signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+            if signal.SIGTERM in before:                 # (taken over only where nothing else handles it)
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.05)
+                assert calls == ["end"]
+        finally:
+            webui._restore(before)
+        for sig, handler in before.items():
+            assert signal.getsignal(sig) is handler
+    finally:
+        signal.signal(signal.SIGHUP, old)
+
+
+def test_writing_to_a_terminal_that_is_gone_does_not_stop_anything(tmp_path):
+    class Gone:
+        def write(self, text):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def flush(self):
+            raise AssertionError("not reached")
+
+        def fileno(self):
+            raise ValueError("no file")
+
+    webui._tell(Gone(), "anybody there?")                # must not raise
+    with open(str(tmp_path / "out"), "w") as fh:
+        webui._tell(fh, "written")
+    assert (tmp_path / "out").read_text() == "written"

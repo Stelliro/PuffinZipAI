@@ -58,7 +58,7 @@ It needs Python 3.8 or newer. It was tested with 3.8, 3.9, 3.10, 3.12, 3.13 and 
 | **Compress** | drop a file, download the `.pz` file, and see what gzip, bzip2 and xz make of the same file |
 | **Unpack** | drop a `.pz` file, download the original |
 | **Compare** | several files at once: every compressor on every file, as a table and a chart |
-| **Evolve** | let the search look for a model that fits your own kind of files, and watch it improve |
+| **Evolve** | let the search look for a model that fits your own kind of files, and watch it improve; it is kept only if it really beats the built-in models on your files |
 | **Models** | the built-in models and your own, how fast each is on your computer, and what is inside |
 
 It is a program on your own computer, not a website: nothing is sent anywhere, it listens on this computer only and answers only to the link it prints in the terminal. Keep the terminal open while you use the page, and stop it with the page's Quit button or Ctrl-C. **[docs/PUFFINZIP_WEB.md](docs/PUFFINZIP_WEB.md)** has the details. (The files in the picture are from this repository; the picture of the Evolve tab is in that document.)

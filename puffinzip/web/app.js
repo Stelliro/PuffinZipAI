@@ -12,8 +12,15 @@
   // program on this computer, whatever its port.
   let TOKEN = null;
 
+  // A secret consists of letters, digits, "-" and "_".  Anything else is not one - and some of it could not
+  // even be sent, which would look as if PuffinZip had stopped.
+  const plausible = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{20,200}$/.test(value);
+
   function keptToken() {
-    try { return localStorage.getItem('pz.token') || null; } catch (err) { return null; }
+    try {
+      const kept = localStorage.getItem('pz.token');
+      return plausible(kept) ? kept : null;
+    } catch (err) { return null; }
   }
 
   function keepToken(token) {
@@ -57,14 +64,37 @@
     return el;
   }
 
-  /** Rebuild the content of `el` only when the data it shows has changed. */
+  const CONTROLS = 'a[href], button, input, select, textarea, [tabindex]';
+
+  /** What tells a control apart from the others in its part of the page: its key, or its kind and label. */
+  const nameOf = (node) => node.dataset.k || node.tagName + '|' + (node.getAttribute('aria-label') || node.textContent);
+
+  /**
+   * Rebuild the content of `el` only when the data it shows has changed.  If the keyboard was on a control
+   * in there, it is put on the control that takes its place: the page rebuilds parts of itself whenever new
+   * numbers arrive, and that must not throw somebody who works with the keyboard back to the top.
+   */
   function put(el, data, build) {
     const key = JSON.stringify(data === undefined ? null : data);
     if (el._key === key) return;
     el._key = key;
     const made = build();
+    const held = document.activeElement && document.activeElement !== el && el.contains(document.activeElement)
+      ? document.activeElement : null;
+    let nth = 0;
+    if (held) {
+      for (const node of el.querySelectorAll(CONTROLS)) {
+        if (node === held) break;
+        if (nameOf(node) === nameOf(held)) nth += 1;
+      }
+    }
+    const name = held ? nameOf(held) : null;
     el.replaceChildren(...[].concat(made === null || made === undefined || made === false ? [] : made).flat(3)
       .filter((x) => x !== null && x !== undefined && x !== false));
+    if (held) {
+      const same = [...el.querySelectorAll(CONTROLS)].filter((node) => nameOf(node) === name);
+      if (same.length) same[Math.min(nth, same.length - 1)].focus({ preventScroll: true });
+    }
   }
 
   const num = (n) => Math.round(n).toLocaleString('en-US');
@@ -86,10 +116,13 @@
 
   function secs(s) {
     if (s < 0.05) return 'under 0.1 s';
-    if (s < 10) return s.toFixed(1) + ' s';
-    if (s < 90) return Math.round(s) + ' s';
-    if (s < 3600) return Math.floor(s / 60) + ' min ' + String(Math.round(s % 60)).padStart(2, '0') + ' s';
-    return Math.floor(s / 3600) + ' h ' + String(Math.round((s % 3600) / 60)).padStart(2, '0') + ' min';
+    if (s < 9.95) return s.toFixed(1) + ' s';
+    // round first, split afterwards - the other way round gives "3 min 60 s"
+    const whole = Math.round(s);
+    if (whole < 90) return whole + ' s';
+    if (whole < 3600) return Math.floor(whole / 60) + ' min ' + String(whole % 60).padStart(2, '0') + ' s';
+    const minutes = Math.round(s / 60);
+    return Math.floor(minutes / 60) + ' h ' + String(minutes % 60).padStart(2, '0') + ' min';
   }
 
   function about(s) {
@@ -162,8 +195,9 @@
         if (xhr.status === 201 && xhr.response) resolve(xhr.response);
         else reject(new Error((xhr.response && xhr.response.error) || file.name + ' could not be read (' + xhr.status + ').'));
       };
-      xhr.onerror = () => reject(new Error(file.name + ' could not be read. (A folder cannot be given to this page: ' +
-        'choose the files inside it, or pack the folder into one file first.)'));
+      xhr.onerror = () => reject(new Error(file.name + ' could not be sent: either PuffinZip is not running any more, ' +
+        'or the file cannot be read (a folder cannot be given to this page: choose the files inside it, or pack ' +
+        'the folder into one file first).'));
       xhr.send(file);
     });
   }
@@ -204,6 +238,9 @@
   // ---------------------------------------------------------------- messages
 
   function say(message, kind, sticky) {
+    // While the page is cut off from PuffinZip, the message that says so stays: nothing else can work then,
+    // and whatever fails is a consequence of it.
+    if (!sticky && S.trouble) return;
     const el = $('banner');
     el.className = 'banner' + (kind === 'info' ? ' info' : '');
     el.replaceChildren(h('div', { class: 'grow', text: message }));
@@ -258,9 +295,8 @@
         candidates.push((await call('POST', '/api/session', { key: given.get('key') }, false, null)).token);
       } catch (err) { /* used already, or too old: a secret from before may still be good */ }
     }
-    if (given.get('token')) candidates.push(given.get('token'));
-    if (keptToken()) candidates.push(keptToken());
-    for (const candidate of candidates) {
+    candidates.push(given.get('token'), keptToken());
+    for (const candidate of candidates.filter(plausible)) {
       try {
         await call('GET', '/api/state', undefined, false, candidate);
       } catch (err) {
@@ -276,7 +312,7 @@
 
   // Another tab opened a newer link: this one can go on with the secret that tab has kept.
   addEventListener('storage', (event) => {
-    if (event.key === 'pz.token' && event.newValue && S.trouble === 'locked') {
+    if (event.key === 'pz.token' && plausible(event.newValue) && S.trouble === 'locked') {
       TOKEN = event.newValue;
       refresh();
     }
@@ -591,7 +627,8 @@
   function figure(id, title, sub, chart, table, caption) {
     const asTable = !!S.table[id];
     const toggle = h('button', {
-      class: 'btn small', type: 'button', 'aria-pressed': String(asTable), text: asTable ? 'Show the chart' : 'Show as a table',
+      class: 'btn small', type: 'button', 'data-k': 'toggle-' + id, 'aria-pressed': String(asTable),
+      text: asTable ? 'Show the chart' : 'Show as a table',
       onclick: () => { S.table[id] = !asTable; render(true); },
     });
     return h('figure', {},
@@ -680,6 +717,7 @@
     const box = h('div', { class: 'plot', tabindex: '0', role: 'img' });
     let points = [];
     let now = 0;
+    let origin = 'the model the search started with';
     let inside = false;          // someone is reading values off the chart: it holds still meanwhile
     let keys = false;            // ... and does so with the keyboard
     let stale = false;
@@ -752,7 +790,7 @@
         showTip(r.left + X(p.seconds), r.top + Y(p.bytes), {
           value: num(p.bytes) + ' bytes', name: 'best model so far', accent: true,
           more: 'after ' + clock(p.seconds) + ' · ' + num(p.evaluations) + ' recipes tried · ' +
-            (at ? pct(100 * (1 - p.bytes / first.bytes), 2) + ' smaller than at the start' : 'the best built-in model'),
+            (at ? pct(100 * (1 - p.bytes / first.bytes), 2) + ' smaller than at the start' : origin),
         });
       };
       const hit = svg('rect', { class: 'hit', x: m.left, y: m.top, width: pw + m.right, height: ph });
@@ -790,9 +828,10 @@
       if (points.length && box.matches(':focus-visible')) { inside = true; keys = true; point(points.length - 1); }
     });
     box.addEventListener('blur', leave);
-    box.update = (newPoints, newNow) => {
+    box.update = (newPoints, newNow, newOrigin) => {
       points = newPoints;
       now = newNow;
+      if (newOrigin) origin = newOrigin;
       if (inside) stale = true; else draw();
     };
     box._draw = () => { if (!inside) draw(); };
@@ -876,6 +915,7 @@
       const original = res.input.size;
       const share = original ? 100 * res.size / original : 100;
       const shrank = res.size < original;
+      const asIs = res.models.length > 0 && res.models.every((m) => m === 'stored');
       const rows = [{ name: 'PuffinZip', size: res.size, seconds: res.seconds, accent: true }]
         .concat((res.baselines || []).map((b) => ({ name: b.label, size: b.size, seconds: b.seconds })));
       const comparing = active(job) && job.params.compare;
@@ -895,7 +935,7 @@
         h('div', { class: 'tiles' },
           tile('of the original size', original ? pct(share) : '–',
             !original ? 'an empty file' : shrank ? (original / res.size).toFixed(original / res.size < 10 ? 2 : 1) + ' times smaller'
-              : 'This file cannot be made smaller: it is stored as it is.', true),
+              : asIs ? 'This file cannot be made smaller: it is stored as it is.' : 'PuffinZip could not make this file smaller.', true),
           tile('Original', bytes(original), exactly(original)),
           tile('Compressed', bytes(res.size), exactly(res.size)),
           tile('Time', secs(res.seconds), res.seconds > 0.05 && original ? bytes(original / res.seconds) + ' per second' : '')),
@@ -1010,7 +1050,7 @@
           .concat(tools.map((t) => ({ name: t.label, size: tot.baselines[t.key].size, seconds: tot.baselines[t.key].seconds })));
         const n = res.rows.length;
         const caption = verdict(rows[0], rows.slice(1), n > 1 ? 'files are together' : 'file is') + ' ' +
-          (n > 1 ? 'It made the smallest file for ' + tot.wins_all + ' of the ' + n + ' files. ' : '') +
+          (n > 1 ? 'PuffinZip made the smallest file for ' + tot.wins_all + ' of the ' + n + ' files. ' : '') +
           'PuffinZip took ' + secs(tot.seconds) + ' in total; every one of its results was unpacked again and compared with the original.';
         parts.push(figure('compare', n > 1 ? 'All ' + n + ' files together' : 'Size after compression', 'in bytes – shorter bars are better',
           () => sizeBars(rows, tot.size), () => sizeTable(rows, tot.size), caption));
@@ -1039,6 +1079,20 @@
     evolveResult($('evolve-result'), job, force);
   }
 
+  /** What the gain of a search is measured against, in the words the page uses for it. */
+  function yardstick(job, res) {
+    const start = (job.params && job.params.start) || [];
+    const name = res.seed_name || '';
+    if (!start.length) {
+      return { than: 'the best built-in model' + (name ? ' (' + name + ')' : ''), label: 'Best built-in model', short: 'the best built-in model' };
+    }
+    if (start.length === 1) {
+      return { than: (name || 'the model') + ', the model the search started from', label: 'Starting model', short: 'the model the search started from' };
+    }
+    return { than: 'the best of the models the search started from' + (name ? ' (' + name + ')' : ''), label: 'Best starting model',
+      short: 'the best of the models the search started from' };
+  }
+
   /** The search as it goes and its outcome.  Built once per search and then updated in place, so that an
    *  opened section stays open and the chart can be read while the numbers keep coming. */
   function evolveResult(el, job, force) {
@@ -1063,8 +1117,13 @@
     const seed = res.seed_bytes || points[0].bytes;
     const gain = 100 * (1 - best / seed);
     const now = Math.max(res.seconds || 0, points[points.length - 1].seconds);
+    const Y = yardstick(job, res);
+    // The verdict: what the samples take as compressed files, with the new recipe and with what one would use otherwise.
+    const real = res.finished && res.as_files ? res.as_files : null;
+    const other = real ? (real.versus === 'auto' ? 'Automatic' : Y.than) : '';
+    const realGain = real ? 100 * (1 - real.bytes / real.seed_bytes) : 0;
 
-    put(P.head, [!!res.finished, res.saved, res.model, res.stopped_early, res.cost, best, seed], () => {
+    put(P.head, [!!res.finished, res.saved, res.model, res.stopped_early, res.cost, best, seed, res.carried, res.data_bytes, Y, real], () => {
       if (!res.finished) return h('div', { class: 'result-head' }, h('h2', { text: 'The search so far' }));
       const head = h('div', { class: 'result-head' },
         h('h2', { text: res.saved ? 'Your model “' + res.saved + '” is ready' : 'Nothing better was found' }),
@@ -1075,22 +1134,60 @@
           document.querySelector('#panel-compress details').open = true;
           render();
         } }));
+      const early = res.stopped_early ? ' The search was stopped early; a longer one may find more.' : '';
+      if (!res.saved && real) {
+        return [head, statusLine('warn', 'By its own measure – the content of your samples – the search found a recipe that needs ' +
+          pct(gain, 2) + ' less than ' + Y.than + '. But compressed as files, your samples take ' + num(real.bytes) +
+          ' bytes with it and ' + num(real.seed_bytes) + ' bytes with ' + other + ', so it was not saved. ' +
+          (real.versus === 'auto' ? 'Automatic picks the built-in model that suits each file best, and it' : 'The compressor') +
+          ' gives files of up to 1 MB a head start that the search does not use (a short built-in text the model reads first; ' +
+          'results list it as “primer”).' + (res.carried ? ' A model of your own also adds ' + num(res.carried) +
+          ' bytes to every file.' : '') + ' Larger files, or more of them, give a search more to win.' + early)];
+      }
       if (!res.saved) {
-        return [head, statusLine('warn', 'In this time the search found no recipe that beats the built-in models on your samples. ' +
+        // Did a recipe code the content smaller, and only its own bytes in every file ate the gain?
+        const content = seed - (res.seed_extra || 0);
+        const perByte = res.input_bytes ? (content - res.data_bytes) / res.input_bytes : 0;
+        if (res.data_bytes < content && res.data_carried) {
+          const even = (res.data_carried - (res.files ? (res.seed_extra || 0) / res.files : 0)) / perByte;
+          return [head, statusLine('warn', 'The search did find recipes that code the content of your samples smaller, by up to ' +
+            pct(100 * (1 - res.data_bytes / content), 2) + '. But a model of your own is stored in every file it compresses – ' +
+            num(res.data_carried) + ' bytes here – and for files as small as these samples that costs more than it saves, so ' +
+            Y.short + ' stays the better choice for them. A model of your own pays off on larger files' +
+            (even > 0 && isFinite(even) ? ' (with this one: from about ' + bytes(even) + ' each)' : '') + '.' + early)];
+        }
+        return [head, statusLine('warn', 'In this time the search found no recipe that beats ' + Y.than + ' on your samples. ' +
           'A longer search, or more sample files of the same kind, may help.')];
       }
       let speed = '';
       if (res.cost > 1.005) speed = ' Compressing with it is estimated to take about ' + Math.round(100 * (res.cost - 1)) + ' % longer than with that model.';
       else if (res.cost < 0.995) speed = ' It is also estimated to be about ' + Math.round(100 * (1 - res.cost)) + ' % faster than that model.';
-      return [head, statusLine('good', 'It makes your samples ' + pct(gain, 2) + ' smaller than the best built-in model does.' + speed +
-        ' You find it in the model list (Compress → Options → Model). On files the search has not seen, expect a ' +
-        'smaller gain than on the samples.' + (res.stopped_early ? ' The search was stopped early; a longer one may find more.' : ''))];
+      const counted = res.carried ? ' The ' + num(res.carried) + ' bytes that a model of your own adds to every file it compresses are counted in that.' : '';
+      const where = ' You find it in the model list (Compress → Options → Model). On files the search has not seen, expect a ' +
+        'smaller gain than on the samples.';
+      if (!real) {
+        return [head, statusLine('good', 'By the search’s own measure it makes your samples ' + pct(gain, 2) + ' smaller than ' + Y.than +
+          ' does.' + counted + ' The search was stopped before this could be checked by compressing the samples as files; ' +
+          'the Compare tab shows what the model does for your files.' + speed + where)];
+      }
+      return [head, statusLine('good', 'Compressed as files, your samples take ' + num(real.bytes) + ' bytes with it and ' +
+        num(real.seed_bytes) + ' bytes with ' + other + ': ' + pct(realGain, 2) + ' less.' + counted + speed + where + early)];
     });
 
-    put(P.tiles, [!!res.finished, best, seed, res.evaluations, res.input_bytes], () => h('div', { class: 'tiles' },
-      tile(res.finished ? 'Best model found' : 'Best model so far', bytes(best), num(best) + ' bytes for all samples'),
-      tile('Best built-in model', bytes(seed), exactly(seed)),
-      tile('Improvement', pct(gain, 2), gain > 0 ? num(seed - best) + ' bytes saved' : 'none yet'),
+    put(P.tiles, [!!res.finished, best, seed, res.extra, res.evaluations, res.input_bytes, Y, real, res.saved], () => h('div', { class: 'tiles' },
+      real ? [
+        tile(res.saved ? 'With your new model' : 'With the best recipe found', bytes(real.bytes), num(real.bytes) + ' bytes: your samples as compressed files'),
+        tile(real.versus === 'auto' ? 'With Automatic' : 'With the ' + Y.label.toLowerCase(), bytes(real.seed_bytes),
+          [real.versus === 'auto' ? '' : res.seed_name, exactly(real.seed_bytes)].filter(Boolean).join(' · ')),
+        tile('Difference', (realGain > 0 ? '−' : '+') + pct(Math.abs(realGain), 2),
+          num(Math.abs(real.seed_bytes - real.bytes)) + (real.bytes < real.seed_bytes ? ' bytes saved' : ' bytes more')),
+      ] : [
+        tile(res.finished ? 'Best model found' : 'Best model so far', bytes(best), num(best) + ' bytes for all samples' +
+          (res.extra ? ', ' + num(res.extra) + ' of them the model itself' : '')),
+        tile(Y.label, bytes(seed), [res.seed_name, exactly(seed)].filter(Boolean).join(' · ')),
+        tile(res.finished ? 'Improvement' : 'Improvement so far', pct(gain, 2), gain > 0 ? num(seed - best) + ' bytes saved' +
+          (res.finished ? '' : ' – checked on whole files at the end') : 'none yet'),
+      ],
       tile('Recipes tried', num(res.evaluations || 0), res.input_bytes ? 'on ' + bytes(res.input_bytes) + ' of samples' : '')));
 
     const unit = unitFor(Math.max(...points.map((p) => p.bytes)));
@@ -1100,17 +1197,30 @@
       'Size of the samples with the best model so far',
       'in ' + unit.name + ' – lower is better; along the bottom the time since the start (minutes:seconds)',
       () => P.plot, () => historyTable(points),
-      'The line steps down each time a changed recipe makes the samples smaller. Most changes do not help and leave no trace here.'));
-    if (!asTable) P.plot.update(points, now);
+      'The line steps down each time a changed recipe makes the content of the samples smaller – counting the bytes that a model ' +
+      'of your own adds to every file it compresses. Most changes do not help and leave no trace here. This is the search’s own ' +
+      'measure; at the end the best recipe is put to the test by compressing your samples as files, and only that decides.'));
+    if (!asTable) P.plot.update(points, now, Y.short);
 
     const samples = res.samples || [];
     P.samplesBox.firstChild.textContent = 'The samples (' + samples.length + ')';
-    put(P.samples, [samples, res.sizes], () => h('div', { class: 'table-wrap' }, h('table', {},
+    put(P.samples, [samples, res.sizes, res.carried, real, res.saved], () => h('div', {}, h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', { text: 'File' }), h('th', { text: 'Kind' }), h('th', { class: 'num', text: 'Bytes used' }),
-        res.sizes && h('th', { class: 'num', text: 'With the best model' }))),
+        real ? [h('th', { class: 'num', text: res.saved ? 'With your new model' : 'With the best recipe' }),
+          h('th', { class: 'num', text: real.versus === 'auto' ? 'With Automatic' : 'With the starting model' }),
+          real.versus === 'auto' && h('th', { text: 'Automatic chose' })]
+          : res.sizes && h('th', { class: 'num', text: 'With the best model' }))),
       h('tbody', {}, samples.map((smp, i) => h('tr', {},
         h('td', { class: 'name', title: smp.name, text: smp.name }), h('td', { text: smp.kind }), h('td', { class: 'num', text: num(smp.size) }),
-        res.sizes && h('td', { class: 'num', text: num(res.sizes[i]) })))))));
+        real ? [h('td', { class: 'num' + (real.sizes[i] < real.seed_sizes[i] ? ' best' : ''), text: num(real.sizes[i]) }),
+          h('td', { class: 'num' + (real.seed_sizes[i] < real.sizes[i] ? ' best' : ''), text: num(real.seed_sizes[i]) }),
+          real.versus === 'auto' && h('td', { text: real.seed_models[i] })]
+          : res.sizes && h('td', { class: 'num', text: num(res.sizes[i]) })))))),
+    real ? h('p', { class: 'muted', text: 'Each sample compressed as a file, the way the Compress tab does it; sizes in bytes, the smaller ' +
+      'one in each row is marked ◀.' + (res.carried ? ' A file compressed with a model of your own carries that model (' + num(res.carried) +
+      ' bytes here); a sample that is a piece of a larger file is charged its share of them.' : '') })
+      : res.sizes && res.carried ? h('p', { class: 'muted', text: 'The last column is the content alone. Compressed as a file of its own, each ' +
+        'sample also carries the model: ' + num(res.carried) + ' bytes.' }) : null));
 
     P.recipeBox.hidden = !res.recipe_text;
     put(P.recipe, res.recipe_text || null, () => res.recipe_text && h('pre', { text: res.recipe_text }));
