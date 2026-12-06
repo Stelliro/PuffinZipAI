@@ -558,6 +558,8 @@ class App:
         self._incoming = 0                               # uploads that are being received
         self._model_cache: Dict[str, Tuple[Tuple[int, int], Dict[str, Any]]] = {}
         self._closing = False
+        self._ended = False                              # the worker thread has come to its end
+        self._left = False                               # close() has stopped waiting for it
         self._warm = warm
         self.on_shutdown: Optional[Callable[[], None]] = None
         self._worker = threading.Thread(target=self._work, name="puffinzip-web-worker", daemon=True)
@@ -884,8 +886,10 @@ class App:
                 raise WebError(409, "This job is not finished - stop it first.")
             del self._jobs[jid]
 
-    def close(self) -> None:
-        """Stop the work and remove the temporary folder."""
+    def stop(self) -> None:
+        """Ask the work to stop.  This is the first half of ``close`` and costs no time, so whoever ends the
+        program calls it before anything that can take a while: the job - which may be minutes away from
+        finishing by itself - starts to stop at once, and a search gets on with saving its model."""
         with self._lock:
             self._closing = True
             for job in self._jobs.values():
@@ -893,13 +897,34 @@ class App:
                     job.cancel = True
             codec.interrupt()
             self._wake.notify_all()
-        self._worker.join(15.0)
-        codec.interrupt(False)
+
+    def close(self, wait: float = 15.0) -> None:
+        """Stop the work, wait until it has stopped (``wait`` seconds at most) and remove the temporary
+        folder.  May be called again, also with a shorter ``wait`` by somebody who is in a hurry."""
+        self.stop()
+        self._worker.join(wait)
+        with self._lock:
+            if self._ended:
+                codec.interrupt(False)
+            else:
+                # Still at it (a slow computer, or code that cannot be interrupted).  "Stop" stays in force,
+                # so that it ends as soon as it looks - and so that the end of the program does not wait
+                # for blocks that are still being compressed.  The worker lifts it when it gets there.
+                self._left = True
         shutil.rmtree(self.work_dir, ignore_errors=True)
         _release(self._held)
         self._held = None
 
     def _work(self) -> None:
+        try:
+            self._work_through()
+        finally:
+            with self._lock:
+                self._ended = True
+                if self._left:
+                    codec.interrupt(False)
+
+    def _work_through(self) -> None:
         if self._warm:
             self._warm_up()
         while True:
@@ -1732,14 +1757,17 @@ class Handler(BaseHTTPRequestHandler):
 
 def make_server(app: App, host: str = "127.0.0.1", port: int = DEFAULT_PORT, verbose: bool = False) -> Server:
     """Bind the server; if ``port`` is taken the next twenty are tried (``port`` 0: any free one)."""
+    if not 0 <= port <= 65535:
+        raise OSError("a port is a number from 0 to 65535, not %d" % port)
     local = host in ("127.0.0.1", "localhost", "::1")
     last: Optional[OSError] = None
-    for candidate in ([0] if port == 0 else range(port, min(65535, port + 20) + 1)):
+    highest = min(65535, port + 20)
+    for candidate in ([0] if port == 0 else range(port, highest + 1)):
         try:
             return Server((host, candidate), app, any_host=not local, verbose=verbose)
         except OSError as exc:
             last = exc
-    raise OSError("no free port from %d to %d (%s)" % (port, port + 20, last))
+    raise OSError("no free port from %d to %d (%s)" % (port, highest, last))
 
 
 def _jit_switched_off() -> bool:
@@ -1754,7 +1782,10 @@ def _can_open_browser() -> bool:
 
 
 def _tell(out: Any, text: str) -> None:
-    """Write to the terminal - which may be gone (its window was closed), and that must not stop anything."""
+    """Write to the terminal - which may be gone (its window was closed) or may never have been there (the
+    program was started without one: ``out`` is ``None``), and that must not stop anything."""
+    if out is None or not text:
+        return
     try:
         out.write(text)
         out.flush()
@@ -1823,28 +1854,7 @@ def _restore(before: Dict[Any, Any]) -> None:
             pass
 
 
-def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT, open_browser: bool = True,
-          data_dir: Optional[str] = None, max_upload: int = DEFAULT_MAX_UPLOAD, verbose: bool = False) -> int:
-    """Run the page until it is ended: Ctrl-C, the page's "Quit" button, a closed terminal window or
-    ``kill``.  All of these stop the job that is running (a search keeps the best model it has found) and
-    remove the temporary folder.  Must be called in the main thread."""
-    out = sys.stdout
-    swept = sweep_leftovers()
-    app = App(data_dir=data_dir, max_upload=max_upload)
-    try:
-        server = make_server(app, host, port, verbose)
-    except OSError as exc:
-        app.close()
-        sys.stderr.write("puffinzip: cannot start the web page: %s\n" % exc)
-        return 1
-    shown = "[%s]" % host if ":" in host else ("127.0.0.1" if host == "0.0.0.0" else host)
-    base = "http://%s:%d/" % (shown, server.server_address[1])
-    end = _End()
-    app.on_shutdown = end.ask
-    before = _on_end_signals(end.ask)
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2},
-                              name="puffinzip-web", daemon=True)
-    thread.start()
+def _greeting(app: App, server: Server, host: str, base: str, swept: str) -> str:
     text = "\nPuffinZip %s is running. Open this link in your browser:\n\n    %s?token=%s\n\n" % (
         __version__, base, app.token)
     if server.hosts is None:
@@ -1854,9 +1864,7 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT, open_browser: bool 
     else:
         text += ("The page works on this computer only. Files you give it are copied to a temporary folder\n"
                  "(%s)\nthat is removed when you stop PuffinZip.\n\n" % app.work_dir)
-    for folder in swept:
-        text += ("An earlier run of PuffinZip was ended without a chance to clean up; its temporary folder\n"
-                 "(%s) has been removed now.\n\n" % folder)
+    text += swept
     if not _jit.HAVE_NUMBA:
         if _jit_switched_off():
             text += ("The fast engine is switched off (PUFFINZIP_NO_JIT is set): PuffinZip runs in slow mode,\n"
@@ -1864,29 +1872,71 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT, open_browser: bool 
         else:
             text += ("Numba is not installed: PuffinZip runs in slow mode (about a thousand times slower).\n"
                      "Install it with:  pip install numba\n\n")
-    text += "Press Ctrl-C in this window to stop it.\n"
-    _tell(out, text)
-    if open_browser and _can_open_browser():
-        def launch() -> None:
-            import webbrowser
+    return text + "Press Ctrl-C in this window to stop it.\n"
 
-            try:
-                webbrowser.open("%s?key=%s" % (base, app.one_time_key()))
-            except Exception:
-                pass                                     # the link is printed above
-        threading.Thread(target=launch, daemon=True).start()
+
+def _no_more_ctrl_c(before: Dict[Any, Any]) -> None:
+    """From here on Ctrl-C does nothing (until ``_restore``): what follows is short and has to be done."""
+    import signal
+
     try:
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError):                            # not the main thread
+        return
+    before.setdefault(signal.SIGINT, old)
+
+
+def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT, open_browser: bool = True,
+          data_dir: Optional[str] = None, max_upload: int = DEFAULT_MAX_UPLOAD, verbose: bool = False) -> int:
+    """Run the page until it is ended: Ctrl-C, the page's "Quit" button, a closed terminal window or
+    ``kill``.  All of these stop the job that is running (a search keeps the best model it has found) and
+    remove the temporary folder - also Ctrl-C pressed twice or held down, which only shortens the wait for
+    the job, and also a start that fails.  Must be called in the main thread."""
+    out = sys.stdout
+    swept = "".join("An earlier run of PuffinZip was ended without a chance to clean up; its temporary folder\n"
+                    "(%s) has been removed now.\n\n" % folder for folder in sweep_leftovers())
+    before: Dict[Any, Any] = {}
+    app = App(data_dir=data_dir, max_upload=max_upload)
+    try:
+        try:
+            server = make_server(app, host, port, verbose)
+        except (OSError, OverflowError) as exc:
+            app.close()
+            _tell(out, swept)
+            _tell(sys.stderr, "puffinzip: cannot start the web page: %s\n" % exc)
+            return 1
+        shown = "[%s]" % host if ":" in host else ("127.0.0.1" if host == "0.0.0.0" else host)
+        base = "http://%s:%d/" % (shown, server.server_address[1])
+        end = _End()
+        app.on_shutdown = end.ask
+        before.update(_on_end_signals(end.ask))
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2},
+                         name="puffinzip-web", daemon=True).start()
+        _tell(out, _greeting(app, server, host, base, swept))
+        if open_browser and _can_open_browser():
+            def launch() -> None:
+                import webbrowser
+
+                try:
+                    webbrowser.open("%s?key=%s" % (base, app.one_time_key()))
+                except Exception:
+                    pass                                 # the link is printed above
+            threading.Thread(target=launch, daemon=True).start()
         try:
             end.wait()
         except KeyboardInterrupt:
             pass
-        _tell(out, "\nStopping PuffinZip ...\n")
-        server.shutdown()
+        app.stop()                                       # first of all, because it costs no time: the job
+        _tell(out, "\nStopping PuffinZip ...\n")         # starts to stop while the rest (which can take a
+        server.shutdown()                                # moment) is being done
         server.server_close()
         app.close()
-    except KeyboardInterrupt:                            # a second Ctrl-C: do not wait for the job to stop
-        shutil.rmtree(app.work_dir, ignore_errors=True)
-        _release(app._held)
+    except KeyboardInterrupt:                            # Ctrl-C once more: do not wait that long for the job
+        _no_more_ctrl_c(before)
+        app.close(2.0)
+    except BaseException:                                # a mistake in this program: leave nothing behind
+        app.close(2.0)
+        raise
     finally:
         _restore(before)
     return 0

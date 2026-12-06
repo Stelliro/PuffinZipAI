@@ -420,6 +420,8 @@ def cmd_web(a: argparse.Namespace) -> int:
 
     if a.max_upload_mb < 1:
         raise SystemExit("puffinzip: --max-upload-mb must be at least 1")
+    if not 0 <= a.port <= 65535:
+        raise SystemExit("puffinzip: --port must be a number from 0 to 65535")
     return webui.serve(host=a.host, port=a.port, open_browser=not a.no_browser, data_dir=a.data_dir,
                        max_upload=a.max_upload_mb << 20, verbose=a.verbose)
 
@@ -635,6 +637,17 @@ def _run_command(func: Callable[[argparse.Namespace], Any], args: argparse.Names
     return int(box.get("value") or 0)
 
 
+def _no_more_ctrl_c() -> None:
+    """The command is over and only the end of the program is left.  A Ctrl-C that arrives now - the key is
+    held down, or was pressed once more - has nothing to stop; it would only end in an error message."""
+    import signal
+
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (ValueError, OSError):                       # not the main thread
+        pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         # a file name the console cannot display must not stop the program (Windows, output sent to a file)
@@ -654,7 +667,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--output can only be used with a single input file")
     try:
         if getattr(args, "foreground", False):
-            return int(args.func(args) or 0)            # (the web page waits for Ctrl-C by itself)
+            try:
+                return int(args.func(args) or 0)        # (the web page waits for Ctrl-C by itself)
+            finally:
+                _no_more_ctrl_c()
         return _run_command(args.func, args)
     except KeyboardInterrupt:
         sys.stderr.write("\npuffinzip: interrupted\n")

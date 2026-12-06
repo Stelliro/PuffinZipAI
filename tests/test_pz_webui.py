@@ -1013,17 +1013,26 @@ def test_closing_during_a_search_keeps_the_model_it_has_found(tmp_path):
 # the program is ended from outside
 # ---------------------------------------------------------------------------
 
-def _program(tmp, quiet=False, through=None):
+def _environment(temp, fast=False):
+    """For a program of its own: a temporary directory of its own, no browser, and - unless ``fast`` - the
+    plain-Python kernel, which needs no time to get ready."""
+    env = dict(os.environ, TMPDIR=str(temp), PYTHONUNBUFFERED="",
+               PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "PUFFINZIP_NO_JIT"):
+        env.pop(name, None)
+    if not fast:
+        env["PUFFINZIP_NO_JIT"] = "1"
+    return env
+
+
+def _program(tmp, quiet=False, through=None, fast=False):
     """``puffinzip web`` as a program of its own with a temporary directory of its own.
     Returns (process, its temporary directory, the folder it made there, what it printed at the start).
     ``through``: Python code that starts the program in place of ``python -m puffinzip``."""
     temp = tmp / "temp"
     temp.mkdir(exist_ok=True)
     before = set(os.listdir(str(temp)))
-    env = dict(os.environ, TMPDIR=str(temp), PUFFINZIP_NO_JIT="1", PYTHONUNBUFFERED="",
-               PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""))
-    env.pop("DISPLAY", None)
-    env.pop("WAYLAND_DISPLAY", None)
+    env = _environment(temp, fast)
     proc = subprocess.Popen([sys.executable] + (["-c", through] if through else ["-m", "puffinzip"])
                             + ["web", "--no-browser", "--port", "0", "--data-dir", str(tmp / "data")],
                             cwd=ROOT, env=env, stdout=subprocess.PIPE,
@@ -1040,17 +1049,25 @@ def _program(tmp, quiet=False, through=None):
     return proc, temp, folder, said.decode()
 
 
-def _give(said, name, data):
-    """Give a running program a file, as the page does."""
+def _ask(said, method, path, body=None, expect=200):
+    """Ask a running program for something, as the page does (``said``: what it printed at the start)."""
     port, token = re.search(r"http://127\.0\.0\.1:(\d+)/\?token=(\S+)", said).groups()
     conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=60)
     try:
-        conn.request("POST", "/api/files?name=" + quote(name), body=data, headers={"X-PuffinZip-Token": token})
+        if body is not None and not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        conn.request(method, path, body=body, headers={"X-PuffinZip-Token": token})
         resp = conn.getresponse()
-        assert resp.status == 201, resp.read()
-        return json.loads(resp.read().decode())["id"]
+        data = resp.read()
+        assert resp.status == expect, (resp.status, data[:300])
+        return json.loads(data.decode())
     finally:
         conn.close()
+
+
+def _give(said, name, data):
+    """Give a running program a file, as the page does."""
+    return _ask(said, "POST", "/api/files?name=" + quote(name), data, expect=201)["id"]
 
 
 @pytest.mark.skipif(not POSIX, reason="signals as Linux and macOS have them")
