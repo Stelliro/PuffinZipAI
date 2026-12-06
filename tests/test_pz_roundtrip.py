@@ -50,7 +50,6 @@ def test_effort_levels(effort):
 def test_checksum_options(checksum):
     data = text(3000, 7)
     blob = puffinzip.compress(data, checksum=checksum)
-    assert puffinzip.decompress(blob) == data
     if checksum == "auto":
         expect = 2
     elif checksum is True:
@@ -60,6 +59,49 @@ def test_checksum_options(checksum):
     else:
         expect = checksum
     assert puffinzip.info(blob)[0]["check_bytes"] == expect
+    # the decompressor accepts a check value of this length only if it was told to expect no more
+    for min_check in (0, 1, 2, 4):
+        if min_check <= expect:
+            assert puffinzip.decompress(blob, min_check=min_check) == data
+        else:
+            with pytest.raises(puffinzip.CorruptDataError, match="min_check=%d" % expect):
+                puffinzip.decompress(blob, min_check=min_check)
+    if expect == 4:
+        assert puffinzip.decompress(blob) == data               # the default on both sides
+    for bad in (3, -1, 8, "auto", True, None):
+        with pytest.raises(ValueError):
+            puffinzip.decompress(blob, min_check=bad)
+
+
+def test_damage_to_the_header_cannot_switch_the_check_off():
+    """The length of the check value is itself stored in the (unprotected) header."""
+    data = text(120, 43)
+    blob = puffinzip.compress(data, primer=False)
+    assert puffinzip.info(blob)[0]["check_bytes"] == 4
+    accepted = 0
+    for code in (0, 1, 2):                                      # 0, 1 or 2 bytes instead of 4
+        bad = bytearray(blob)
+        bad[1] = (bad[1] & ~0x0C) | (code << 2)
+        assert puffinzip.info(bytes(bad))[0]["check_bytes"] == (0, 1, 2)[code]
+        with pytest.raises(puffinzip.CorruptDataError):
+            puffinzip.decompress(bytes(bad))
+        try:                                                    # ... which is what makes the default necessary:
+            accepted += puffinzip.decompress(bytes(bad), min_check=0) != data
+        except puffinzip.CorruptDataError:
+            pass
+    assert accepted <= 3
+
+
+def test_the_default_is_the_full_check_for_every_size(tmp_path):
+    for n in (0, 1, 40, 255, 256, 5000, 70000):
+        data = text(n, 9)
+        assert puffinzip.info(puffinzip.compress(data))[0]["check_bytes"] == 4
+        assert puffinzip.info(puffinzip.compress(data, checksum="auto"))[0]["check_bytes"] == (
+            0 if n == 0 else 1 if n < 256 else 2 if n < 65536 else 4)
+    src = tmp_path / "in.txt"
+    src.write_bytes(text(9000, 10))
+    puffinzip.compress_file(str(src), str(tmp_path / "out.pz"), block_size=4096)
+    assert {f["check_bytes"] for f in puffinzip.info_file(str(tmp_path / "out.pz"))} == {4}
 
 
 def test_text_compresses_well():

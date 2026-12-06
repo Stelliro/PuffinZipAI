@@ -125,10 +125,32 @@ def test_empty_file_round_trip(tmp_path):
     src.write_bytes(b"")
     assert run("compress", src, "-q") == 0
     packed = tmp_path / "nothing.pz"
-    assert 0 < packed.stat().st_size <= 4
+    assert 0 < packed.stat().st_size <= 8
     src.unlink()
     assert run("decompress", packed, "-q") == 0
     assert src.read_bytes() == b""
+
+
+def test_the_check_value_can_be_chosen(tmp_path):
+    src = tmp_path / "note.txt"
+    src.write_bytes(text(120, 41))
+    sizes = {}
+    for value in ("default", "4", "2", "1", "0", "auto"):
+        packed = tmp_path / f"note.{value}.pz"
+        extra = [] if value == "default" else ["--checksum", value]
+        assert run("compress", src, "-q", "-o", packed, *extra) == 0
+        frame = puffinzip.info_file(str(packed))[0]
+        sizes[value] = (frame["check_bytes"], packed.stat().st_size)
+        assert puffinzip.decompress(packed.read_bytes(), min_check=0) == src.read_bytes()
+        # unpacking needs to be told when the check is shorter than the usual 4 bytes
+        back = tmp_path / f"back.{value}.txt"
+        strict = run("decompress", packed, "-q", "-o", back)
+        assert (strict == 0) == (frame["check_bytes"] == 4) and back.exists() == (strict == 0)
+        assert run("decompress", packed, "-q", "-f", "-o", back, "--min-check", frame["check_bytes"]) == 0
+        assert back.read_bytes() == src.read_bytes()
+    assert [sizes[v][0] for v in ("default", "4", "2", "1", "0", "auto")] == [4, 4, 2, 1, 0, 1]
+    assert sizes["default"][1] == sizes["0"][1] + 4 == sizes["auto"][1] + 3
+    assert run("compress", src, "-q", "-o", tmp_path / "x.pz", "--checksum", "3") == 2      # not a valid choice
 
 
 def test_show_and_recipe_file(sample, tmp_path, capsys):
@@ -194,7 +216,7 @@ def test_reference_frames_of_the_selftest(monkeypatch):
         names.add(info["preset"])
         if needs_primer and not puffinzip.HAVE_NUMBA:
             continue
-        assert puffinzip.decompress(blob) == data
+        assert puffinzip.decompress(blob, min_check=0) == data
         assert puffinzip.compress(data, **opts) == blob
     assert names == set(presets.PRESET_IDS)                 # every built-in model is covered
     # a machine that computes something else must not pass

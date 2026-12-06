@@ -132,7 +132,7 @@ def _check_code(checksum: Union[str, int], n: int) -> int:
         return 0
     if checksum in _CHECK_SIZES:
         return _CHECK_SIZES.index(checksum)
-    raise ValueError("checksum must be 'auto', 0, 1, 2 or 4 (bytes)")
+    raise ValueError("checksum must be 4, 2, 1 or 0 (bytes), or 'auto'")
 
 
 def _frame_header(method: int, check_code: int, n: int, crc: int, *, filt: int = 0, primer_id: int = 0,
@@ -764,7 +764,13 @@ def _decode_frame(buf, f: FrameInfo, memory_limit: Optional[int]) -> bytes:
     return out
 
 
-def _walk(buf, max_size: Optional[int]) -> List[FrameInfo]:
+def _min_check(min_check: int) -> int:
+    if min_check is True or min_check is False or min_check not in _CHECK_SIZES:
+        raise ValueError("min_check must be 4, 2, 1 or 0 (bytes)")
+    return int(min_check)
+
+
+def _walk(buf, max_size: Optional[int], min_check: int = 0) -> List[FrameInfo]:
     end = len(buf)
     if end == 0:
         raise CorruptDataError("empty input is not a PuffinZip stream")
@@ -773,6 +779,15 @@ def _walk(buf, max_size: Optional[int]) -> List[FrameInfo]:
     total = 0
     while pos < end:
         f = _parse_frame(buf, pos, end)
+        have = _CHECK_SIZES[f.check_code]
+        if have < min_check:
+            # The header says how long the check value is, and nothing protects the header itself.  Believing
+            # it would let damage in that one place weaken or switch off the check.
+            raise CorruptDataError(
+                "the data carries %s where %d bytes are required: either its header is damaged, or it was "
+                "written with a shorter check - then allow that with min_check=%d (command line: --min-check %d)"
+                % ("no check value" if have == 0 else "a check value of %d byte%s" % (have, "s" if have > 1 else ""),
+                   min_check, have, have))
         total += f.n
         if max_size is not None and total > max_size:
             raise MemoryLimitError("decompressed size exceeds max_size (%d bytes)" % max_size)
@@ -786,7 +801,7 @@ def _walk(buf, max_size: Optional[int]) -> List[FrameInfo]:
 # ---------------------------------------------------------------------------
 
 def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[Dict[str, Any]] = None,
-             effort: int = 1, checksum: Union[str, int] = "auto", filter: str = "auto",
+             effort: int = 1, checksum: Union[str, int] = 4, filter: str = "auto",
              records: Union[str, int] = "auto", primer: Union[str, bool] = "auto",
              block_size: int = DEFAULT_BLOCK_SIZE, memory: int = DEFAULT_MEMORY,
              threads: int = 1) -> bytes:
@@ -803,9 +818,13 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
         output, so no extra file is needed to decompress.
     effort : 0 quick (no trial runs), 1 normal (candidates are compared on a
         sample), 2 thorough (every candidate compresses everything).
-    checksum : ``"auto"`` scales the integrity check with the input (1 byte
-        below 256 bytes, 2 below 64 KiB, otherwise a full CRC-32); or give the
-        number of bytes explicitly (0, 1, 2 or 4).
+    checksum : how many bytes of the CRC-32 of the data are stored, so that
+        damage is noticed when decompressing: 4 (default, the whole CRC-32),
+        2, 1 or 0.  ``"auto"`` scales the check with the input (1 byte below
+        256 bytes, 2 below 64 KiB, otherwise 4).  That saves 2-3 bytes on
+        small inputs, but a shorter check is a weaker one: of all possible
+        damage, about 1 case in 256 (1 byte) or 1 in 65,536 (2 bytes) goes
+        unnoticed and wrong data is returned.
     filter : ``"auto"``, ``"none"`` or ``"x86"`` (see :mod:`puffinzip.filters`).
     records : ``"auto"`` looks for fixed-length records (bitmaps, tables of
         structs) and tells the model about them when that helps; ``0`` turns
@@ -847,17 +866,24 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
 
 
 def decompress(data, *, max_size: Optional[int] = None,
-               memory_limit: Optional[int] = _recipe.DEFAULT_MEMORY_LIMIT, threads: int = 1) -> bytes:
+               memory_limit: Optional[int] = _recipe.DEFAULT_MEMORY_LIMIT, threads: int = 1,
+               min_check: int = 4) -> bytes:
     """Decompress the output of :func:`compress`.
 
     Raises :class:`CorruptDataError` if the data is damaged and
     :class:`MemoryLimitError` if it would exceed ``max_size`` output bytes or
     ``memory_limit`` bytes of model memory (both guard against hostile input).
+
+    ``min_check`` is the shortest check value that is accepted, in bytes.  The
+    default of 4 matches what :func:`compress` writes by default.  Data that
+    was compressed with a shorter ``checksum`` needs the same number here
+    (``min_check=0`` accepts everything, including data without any check).
     """
+    min_check = _min_check(min_check)
     mv = memoryview(data)
     if mv.ndim != 1 or mv.itemsize != 1:
         mv = mv.cast("B")
-    frames = _walk(mv, max_size)
+    frames = _walk(mv, max_size, min_check)
     if threads > 1 and len(frames) > 1 and _jit.HAVE_NUMBA:
         with ThreadPoolExecutor(max_workers=min(threads, len(frames))) as pool:
             parts = list(pool.map(lambda f: _decode_frame(mv, f, memory_limit), frames))
@@ -877,7 +903,7 @@ def info(data) -> List[Dict[str, Any]]:
 def warmup() -> None:
     """Compile the kernel now (Numba compiles on first use, which takes a few seconds once)."""
     blob = compress(b"puffinzip warm-up " * 8, preset="tiny", checksum=0, primer=False)
-    decompress(blob)
+    decompress(blob, min_check=0)
     x = np.zeros(16, np.uint8)
     _x86(x, 16, 0)
     _x86_count(x, 16)
@@ -899,7 +925,7 @@ def _refuse_same_file(src: str, dst: str) -> None:
 
 def compress_file(src: str, dst: str, preset: Union[str, int, None] = "auto", *,
                   recipe: Optional[Dict[str, Any]] = None, effort: int = 1,
-                  checksum: Union[str, int] = "auto", filter: str = "auto",
+                  checksum: Union[str, int] = 4, filter: str = "auto",
                   records: Union[str, int] = "auto", primer: Union[str, bool] = "auto",
                   block_size: int = DEFAULT_BLOCK_SIZE, memory: int = DEFAULT_MEMORY, threads: int = 1,
                   progress: Optional[Callable[[int, int], None]] = None) -> Tuple[int, int]:
@@ -1004,15 +1030,20 @@ def info_file(src: str) -> List[Dict[str, Any]]:
 
 def decompress_file(src: str, dst: str, *, max_size: Optional[int] = None,
                     memory_limit: Optional[int] = _recipe.DEFAULT_MEMORY_LIMIT, threads: int = 1,
+                    min_check: int = 4,
                     progress: Optional[Callable[[int, int], None]] = None) -> Tuple[int, int]:
-    """Decompress file ``src`` into ``dst``.  Returns (compressed, original) sizes."""
+    """Decompress file ``src`` into ``dst``.  Returns (compressed, original) sizes.
+
+    See :func:`decompress` for ``max_size``, ``memory_limit`` and ``min_check``.
+    """
+    min_check = _min_check(min_check)
     _refuse_same_file(src, dst)
     workers = max(1, threads if _jit.HAVE_NUMBA else 1)
     out_total = 0
     with open(src, "rb") as fin:
         buf = _open_view(fin)
         csize = len(buf)
-        frames = _walk(buf, max_size)
+        frames = _walk(buf, max_size, min_check)
         total = sum(f.n for f in frames)
         with open(dst, "wb") as fout, ThreadPoolExecutor(max_workers=workers) as pool:
             pending = []

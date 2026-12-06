@@ -126,6 +126,16 @@ _CUSTOM = {
     "mix_weight": 12,
 }
 
+def _options(opts: dict) -> dict:
+    """The options a golden file is written with.
+
+    The first golden files were made when the size-scaled check ("auto": 1 or 2
+    bytes for small inputs) was the default.  They keep that setting, so that
+    their bytes never change; "default" and "default-tiny" pin today's default.
+    """
+    return dict({"checksum": "auto"}, **opts)
+
+
 # name -> (function building the input, compress() options, expected info() of the first frame)
 CASES = {
     "empty": (lambda: b"", {}, {"method": "stored", "original_size": 0}),
@@ -154,6 +164,8 @@ CASES = {
     "checksum-4": (lambda: prose(500, 17), {"preset": "fast", "primer": False, "checksum": 4}, {"check_bytes": 4}),
     "frames": (lambda: table(4096, 16, 18) + prose(4096, 19) + noise(300, 20),
                {"preset": "fast", "primer": False, "block_size": 4096, "threads": 1}, {"original_size": 4096}),
+    "default": (lambda: prose(700, 23), {"checksum": 4, "preset": "fast", "primer": False}, {"check_bytes": 4}),
+    "default-tiny": (lambda: prose(60, 24), {"checksum": 4, "preset": "tiny", "primer": False}, {"check_bytes": 4}),
 }
 
 
@@ -211,7 +223,7 @@ def test_golden_files_still_decode(name):
     """The one test in this project that must never be 'fixed' by changing the expected value."""
     build, _, expect = CASES[name]
     blob = bytes.fromhex(G.BLOBS[name])
-    assert puffinzip.decompress(blob) == build()
+    assert puffinzip.decompress(blob, min_check=0) == build()
     frame = puffinzip.info(blob)[0]
     for key, value in expect.items():
         if value is None:
@@ -231,7 +243,7 @@ def test_encoder_output_is_unchanged(name):
     stay in the list and keep decoding.
     """
     build, opts, _ = CASES[name]
-    assert puffinzip.compress(build(), **opts).hex() == G.BLOBS[name]
+    assert puffinzip.compress(build(), **_options(opts)).hex() == G.BLOBS[name]
 
 
 def test_golden_inputs_are_what_they_should_be():
@@ -255,8 +267,8 @@ def _regenerate(path: str) -> None:
     lines += ["}", "", "BLOBS = {"]
     for name, (build, opts, _) in CASES.items():
         data = build()
-        blob = puffinzip.compress(data, **opts)
-        assert puffinzip.decompress(blob) == data
+        blob = puffinzip.compress(data, **_options(opts))
+        assert puffinzip.decompress(blob, min_check=0) == data
         hexed = blob.hex()
         lines.append("    %r: (" % name)
         for i in range(0, max(len(hexed), 1), 100):
@@ -277,7 +289,7 @@ def _regenerate_reference() -> None:
     for name, kind, n, seed, opts, needs_primer, _old in ref.FRAMES:
         data = ref.sample(kind, n, seed)
         blob = puffinzip.compress(data, **opts)
-        assert puffinzip.decompress(blob) == data and puffinzip.info(blob)[0]["method"] == "model"
+        assert puffinzip.decompress(blob, min_check=0) == data and puffinzip.info(blob)[0]["method"] == "model"
         hexed = blob.hex()
         lines.append("    (%r, %r, %d, %d, %r, %r,\n" % (name, kind, n, seed, opts, needs_primer)
                      + "\n".join('     "%s"' % hexed[i:i + 96] for i in range(0, len(hexed), 96)) + "),")

@@ -201,6 +201,14 @@ def _records_arg(value: str):
         raise argparse.ArgumentTypeError("expected 'auto', 'off' or a record length") from None
 
 
+def _checksum_arg(value: str):
+    if value == "auto":
+        return "auto"
+    if value in ("0", "1", "2", "4"):
+        return int(value)
+    raise argparse.ArgumentTypeError("expected 4, 2, 1, 0 or 'auto'")
+
+
 # ---------------------------------------------------------------------------
 
 def cmd_compress(a: argparse.Namespace) -> int:
@@ -221,7 +229,7 @@ def cmd_compress(a: argparse.Namespace) -> int:
         try:
             dst, tmp = _plan_output(src, a.output if a.output else src + EXT, a.force)
             n, c = codec.compress_file(src, tmp or dst, a.preset, recipe=recipe, effort=a.effort,
-                                       filter=a.filter, records=a.records,
+                                       checksum=a.checksum, filter=a.filter, records=a.records,
                                        primer="auto" if not a.no_primer else False,
                                        block_size=a.block_mb << 20, memory=memory, threads=threads,
                                        progress=prog)
@@ -268,7 +276,7 @@ def cmd_decompress(a: argparse.Namespace) -> int:
         try:
             dst, tmp = _plan_output(src, dst, a.force)
             c, n = codec.decompress_file(src, tmp or dst, memory_limit=None if a.memory_mb == 0 else memory,
-                                         threads=threads, progress=prog)
+                                         threads=threads, min_check=a.min_check, progress=prog)
             _finish_output(src, dst, tmp)
         except (_Refused, OSError) as exc:
             prog.finish()
@@ -428,7 +436,7 @@ def cmd_selftest(a: argparse.Namespace) -> int:
         data = _reference.sample(kind, n, seed)
         blob = bytes.fromhex(hexblob)
         try:
-            reads = codec.decompress(blob) == data
+            reads = codec.decompress(blob, min_check=0) == data
         except codec.PuffinZipError:
             reads = False
         writes = codec.compress(data, **opts) == blob
@@ -478,6 +486,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--records", default="auto", type=_records_arg,
                     help="record length of fixed-width data: auto (default), off, or a number")
     sp.add_argument("--no-primer", action="store_true", help="do not let the model read the built-in primer first")
+    sp.add_argument("--checksum", default=4, type=_checksum_arg, metavar="BYTES",
+                    help="bytes of the check value that reveals a damaged file: 4 (default), 2, 1, 0, or auto "
+                         "(1 to 4 depending on the size; saves 2-3 bytes on small files, but is a weaker check)")
     sp.add_argument("-f", "--force", action="store_true", help="overwrite existing output files")
     sp.add_argument("-q", "--quiet", action="store_true")
     common(sp, True)
@@ -488,6 +499,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("-o", "--output", help="output file (only with a single input)")
     sp.add_argument("-f", "--force", action="store_true", help="overwrite existing output files")
     sp.add_argument("-q", "--quiet", action="store_true")
+    sp.add_argument("--min-check", type=int, default=4, choices=[4, 2, 1, 0], metavar="BYTES",
+                    help="shortest check value that is accepted (default 4, which is what 'compress' writes); "
+                         "files made with 'compress --checksum N' need '--min-check N'")
     common(sp, False)
     sp.set_defaults(func=cmd_decompress)
 
