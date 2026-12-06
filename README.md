@@ -94,7 +94,7 @@ Compression is prediction: whatever can be predicted does not have to be written
 | `cli.py` | the `python -m puffinzip` command line |
 | `webui.py`, `web/` | the page in the browser (`puffinzip web`): a small local server and the page it serves |
 
-Tests: `pip install pytest`, then `python -m pytest tests -k pz` (two to three minutes; `-k pz` selects the compressor's tests, the Web UI of the original platform has its own).
+Tests: `pip install pytest`, then `python -m pytest tests -k pz` (about three minutes; `-k pz` selects the compressor's tests, the Web UI of the original platform has its own).
 
 ---
 

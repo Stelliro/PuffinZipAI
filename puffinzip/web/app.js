@@ -1123,7 +1123,7 @@
     const other = real ? (real.versus === 'auto' ? 'Automatic' : Y.than) : '';
     const realGain = real ? 100 * (1 - real.bytes / real.seed_bytes) : 0;
 
-    put(P.head, [!!res.finished, res.saved, res.model, res.stopped_early, res.cost, best, seed, res.carried, res.data_bytes, Y, real], () => {
+    put(P.head, [!!res.finished, res.saved, res.model, res.stopped_early, res.cost, best, seed, res.carried, res.data_bytes, Y, real, res.unchecked], () => {
       if (!res.finished) return h('div', { class: 'result-head' }, h('h2', { text: 'The search so far' }));
       const head = h('div', { class: 'result-head' },
         h('h2', { text: res.saved ? 'Your model “' + res.saved + '” is ready' : 'Nothing better was found' }),
@@ -1147,28 +1147,28 @@
       if (!res.saved) {
         // Did a recipe code the content smaller, and only its own bytes in every file ate the gain?
         const content = seed - (res.seed_extra || 0);
-        const perByte = res.input_bytes ? (content - res.data_bytes) / res.input_bytes : 0;
         if (res.data_bytes < content && res.data_carried) {
-          const even = (res.data_carried - (res.files ? (res.seed_extra || 0) / res.files : 0)) / perByte;
           return [head, statusLine('warn', 'The search did find recipes that code the content of your samples smaller, by up to ' +
             pct(100 * (1 - res.data_bytes / content), 2) + '. But a model of your own is stored in every file it compresses – ' +
             num(res.data_carried) + ' bytes here – and for files as small as these samples that costs more than it saves, so ' +
-            Y.short + ' stays the better choice for them. A model of your own pays off on larger files' +
-            (even > 0 && isFinite(even) ? ' (with this one: from about ' + bytes(even) + ' each)' : '') + '.' + early)];
+            Y.short + ' stays the better choice for them. A model of your own can only pay off on larger files.' + early)];
         }
         return [head, statusLine('warn', 'In this time the search found no recipe that beats ' + Y.than + ' on your samples. ' +
           'A longer search, or more sample files of the same kind, may help.')];
       }
+      // (the cost of a recipe is known relative to the best of the models the search started from)
+      const from = (res.seed_name ? res.seed_name + ', ' : '') + Y.short;
       let speed = '';
-      if (res.cost > 1.005) speed = ' Compressing with it is estimated to take about ' + Math.round(100 * (res.cost - 1)) + ' % longer than with that model.';
-      else if (res.cost < 0.995) speed = ' It is also estimated to be about ' + Math.round(100 * (1 - res.cost)) + ' % faster than that model.';
+      if (res.cost > 1.005) speed = ' Compressing with it is estimated to take about ' + Math.round(100 * (res.cost - 1)) + ' % longer than with ' + from + '.';
+      else if (res.cost < 0.995) speed = ' It is also estimated to be about ' + Math.round(100 * (1 - res.cost)) + ' % faster than ' + from + '.';
       const counted = res.carried ? ' The ' + num(res.carried) + ' bytes that a model of your own adds to every file it compresses are counted in that.' : '';
       const where = ' You find it in the model list (Compress → Options → Model). On files the search has not seen, expect a ' +
         'smaller gain than on the samples.';
       if (!real) {
         return [head, statusLine('good', 'By the search’s own measure it makes your samples ' + pct(gain, 2) + ' smaller than ' + Y.than +
-          ' does.' + counted + ' The search was stopped before this could be checked by compressing the samples as files; ' +
-          'the Compare tab shows what the model does for your files.' + speed + where)];
+          ' does.' + counted + ' This was not checked by compressing the samples as files, because ' +
+          (res.unchecked === 'failed' ? 'that last step failed (see the log of the search)' : 'the search was stopped before that last step had finished') +
+          '; the Compare tab shows what the model does for your files.' + speed + where)];
       }
       return [head, statusLine('good', 'Compressed as files, your samples take ' + num(real.bytes) + ' bytes with it and ' +
         num(real.seed_bytes) + ' bytes with ' + other + ': ' + pct(realGain, 2) + ' less.' + counted + speed + where + early)];
@@ -1194,7 +1194,7 @@
     const asTable = !!S.table.evolve;
     if (force) P.fig._key = null;
     put(P.fig, [asTable, unit.name, asTable ? points : null], () => figure('evolve',
-      'Size of the samples with the best model so far',
+      'The search’s own measure: the samples with the best recipe so far',
       'in ' + unit.name + ' – lower is better; along the bottom the time since the start (minutes:seconds)',
       () => P.plot, () => historyTable(points),
       'The line steps down each time a changed recipe makes the content of the samples smaller – counting the bytes that a model ' +

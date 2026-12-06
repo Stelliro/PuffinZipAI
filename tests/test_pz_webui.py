@@ -805,18 +805,24 @@ def test_a_search_result_must_win_on_real_files_to_be_kept(site, monkeypatch):
     assert done["state"] == "done" and res["finished"]
     assert res["bytes"] < res["seed_bytes"]                  # by the search's own measure it had looked better
     assert not res["improved"] and res["saved"] is None and res["model"] is None and "recipe_text" not in res
-    assert res["as_files"]["bytes"] == 1001
+    assert res["as_files"]["bytes"] == 1001 and res["unchecked"] is None
     assert not [m for m in site.state()["models"] if m["kind"] == "saved"]
 
-    # when that last step cannot run (PuffinZip is being closed), the model is kept on the search's word
-    monkeypatch.setattr(site.app, "_as_files", lambda *args: None)
-    done = site.wait(site.start(name="unchecked", **search)["id"], 600)
-    res = done["result"]
-    assert res["improved"] and res["saved"] == "unchecked" and res["as_files"] is None
-    said = [m for m in site.state()["models"] if m["id"] == "saved:unchecked"][0]["description"]
-    assert "by the search's own measure" in said and "stopped before this could be checked" in said
-    assert "smaller than tiny, the model the search started from" in said
-    site.json("DELETE", "/api/models/unchecked", expect=200)
+    # when that last step does not happen, the model is kept on the search's word - and says so
+    def broken(*args):
+        raise RuntimeError("no luck")
+
+    for step, why, words in ((lambda *args: None, "stopped", "the search was stopped before that last step had finished"),
+                             (broken, "failed", "that last step failed")):
+        monkeypatch.setattr(site.app, "_as_files", step)
+        done = site.wait(site.start(name="unchecked", **search)["id"], 600)
+        res = done["result"]
+        assert done["state"] == "done" and res["improved"] and res["saved"] == "unchecked" and res["as_files"] is None
+        assert res["unchecked"] == why and ("no luck" in "".join(done["log"])) == (why == "failed")
+        said = [m for m in site.state()["models"] if m["id"] == "saved:unchecked"][0]["description"]
+        assert "by the search's own measure" in said and "not checked by compressing the samples as files: " + words in said
+        assert "smaller than tiny, the model the search started from" in said
+        site.json("DELETE", "/api/models/unchecked", expect=200)
     monkeypatch.undo()
 
     # without a starting model the result has to beat Automatic, on the files as they are
@@ -991,7 +997,7 @@ def test_closing_during_a_search_keeps_the_model_it_has_found(tmp_path):
     path = os.path.join(client.app.models_dir, "overnight.json")
     with open(path, encoding="utf-8") as fh:
         rec = recipe.from_json(fh.read())
-    assert "stopped before this could be checked" in rec["description"]
+    assert "the search was stopped before that last step had finished" in rec["description"]
     assert not os.path.exists(client.app.work_dir)
 
 
@@ -999,9 +1005,10 @@ def test_closing_during_a_search_keeps_the_model_it_has_found(tmp_path):
 # the program is ended from outside
 # ---------------------------------------------------------------------------
 
-def _program(tmp, quiet=False):
+def _program(tmp, quiet=False, through=None):
     """``puffinzip web`` as a program of its own with a temporary directory of its own.
-    Returns (process, its temporary directory, the folder it made there, what it printed at the start)."""
+    Returns (process, its temporary directory, the folder it made there, what it printed at the start).
+    ``through``: Python code that starts the program in place of ``python -m puffinzip``."""
     temp = tmp / "temp"
     temp.mkdir(exist_ok=True)
     before = set(os.listdir(str(temp)))
@@ -1009,8 +1016,9 @@ def _program(tmp, quiet=False):
                PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""))
     env.pop("DISPLAY", None)
     env.pop("WAYLAND_DISPLAY", None)
-    proc = subprocess.Popen([sys.executable, "-m", "puffinzip", "web", "--no-browser", "--port", "0",
-                             "--data-dir", str(tmp / "data")], cwd=ROOT, env=env, stdout=subprocess.PIPE,
+    proc = subprocess.Popen([sys.executable] + (["-c", through] if through else ["-m", "puffinzip"])
+                            + ["web", "--no-browser", "--port", "0", "--data-dir", str(tmp / "data")],
+                            cwd=ROOT, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL if quiet else subprocess.PIPE)
     said = b""
     while b"Press Ctrl-C" not in said:
@@ -1057,6 +1065,83 @@ def test_ending_the_program_from_outside_removes_the_copies_of_the_files(tmp_pat
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+# Starts the program so that, while it handles one end signal, the next one arrives - at every call and
+# every line of the handling, a few levels deep, and not only when the timing happens to be unlucky.
+_SIGNALS_INSIDE_EACH_OTHER = r"""
+import atexit, runpy, signal, sys
+
+install = signal.signal
+left = [200]                                     # how many more signals are sent (so that it comes to an end)
+deep = [0]                                       # how many handlers are running inside each other
+
+def another(frame, event, arg):                  # called at every call, line and return while a handler runs
+    if 0 < deep[0] < 4 and left[0] > 0:
+        left[0] -= 1
+        signal.raise_signal(signal.SIGHUP)       # (handled at the next opportunity: a few instructions later)
+    return another
+
+def interrupted(sig, handler):
+    if not callable(handler):                    # SIG_DFL, SIG_IGN
+        return install(sig, handler)
+    def handle(*args):
+        deep[0] += 1
+        sys.settrace(another)
+        try:
+            return handler(*args)
+        finally:
+            deep[0] -= 1
+            if not deep[0]:
+                sys.settrace(None)
+    return install(sig, handle)
+
+signal.signal = interrupted
+atexit.register(lambda: sys.stdout.write("signals inside each other: %d\n" % (200 - left[0])))
+runpy.run_module("puffinzip", run_name="__main__", alter_sys=True)
+"""
+
+
+@pytest.mark.skipif(not POSIX, reason="signals as Linux and macOS have them")
+def test_end_signals_that_arrive_inside_each_other_still_end_the_program(tmp_path):
+    # Closing a terminal window sends the signal twice in the same instant (the system tells the program,
+    # and so does the shell that started it); the end of a login session sends two different ones.  The
+    # second then arrives while the first is being handled.  A handler that takes a lock waits for itself
+    # then, for ever: the program stays, keeps serving the page, and only "kill -9" ends it.
+    proc, temp, folder, said = _program(tmp_path, quiet=True, through=_SIGNALS_INSIDE_EACH_OTHER)
+    try:
+        fid = _give(said, "private.txt", b"my own words")
+        assert os.path.isfile(os.path.join(folder, fid))
+        proc.send_signal(signal.SIGTERM)
+        try:
+            code = proc.wait(30)
+        except subprocess.TimeoutExpired:
+            pytest.fail("the program did not end: its end signals are waiting for each other")
+        rest = proc.stdout.read()
+        assert code == 0 and b"Stopping PuffinZip" in rest
+        assert int(re.search(rb"signals inside each other: (\d+)", rest).group(1)) >= 3
+        assert os.listdir(str(temp)) == []               # the folder and its lock
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+
+
+def test_asking_for_the_end_takes_no_lock():
+    # (what the test above shows from outside, here at the source: nothing in it can wait for anything)
+    end = webui._End()
+    assert not end.asked
+    end.ask(signal.SIGTERM, None)                        # as a signal handler is called ...
+    end.ask()                                            # ... and as the page's "Quit" calls it
+    assert end.asked
+    t0 = time.time()
+    end.wait()
+    assert time.time() - t0 < 1
+    late = webui._End()
+    threading.Timer(0.2, late.ask).start()
+    late.wait()
+    assert late.asked and 0.1 < time.time() - t0 < 5
 
 
 @pytest.mark.skipif(not POSIX, reason="signals as Linux and macOS have them")

@@ -266,15 +266,25 @@ def test_a_memory_budget_for_everything_decoded_at_once(tmp_path, monkeypatch):
     import threading
     import time
 
-    data = text(40000, 12)
+    # what a frame needs is known before it is decoded: the model's tables and its data, twice
+    frame = codec._walk(_blob(preset="tiny", primer=False), None)[0]
+    tables = recipe.memory_estimate(frame.recipe, frame.n, frame.shrink, validated=True)
+    assert tables > 20 * frame.n and codec._frame_memory(frame) == tables + 2 * (frame.n + frame.payload_len)
+    plain = codec._walk(puffinzip.compress(noise(3000, 5)), None)[0]
+    fill = codec._walk(puffinzip.compress(b"\x07" * 3000), None)[0]
+    assert (plain.method, fill.method) == (codec.M_STORED, codec.M_FILL)
+    assert codec._frame_memory(plain) == codec._frame_memory(fill) == 3000
+
+    # ten frames (runs of one byte, so that this test is quick without the compiled kernel too)
+    data = b"".join(bytes([i]) * 4096 for i in range(10))
     src, packed, out = (str(tmp_path / name) for name in ("in", "in.pz", "out"))
     with open(src, "wb") as fh:
         fh.write(data)
-    puffinzip.compress_file(src, packed, "tiny", block_size=4096, primer=False, effort=0)
+    puffinzip.compress_file(src, packed, block_size=4096)
     frames = codec._walk(open(packed, "rb").read(), None)
-    assert len(frames) == 10
-    need = max(codec._frame_memory(f) for f in frames)
-    assert need > 4096                                       # the model's tables, and the data twice
+    assert [f.method for f in frames] == [codec.M_FILL] * 10
+    need = codec._frame_memory(frames[0])
+    assert need == 4096
 
     real = codec._decode_frame
     lock = threading.Lock()
@@ -305,16 +315,21 @@ def test_a_memory_budget_for_everything_decoded_at_once(tmp_path, monkeypatch):
     assert run(threads=4, memory_total=need) == 1            # room for one frame
     assert run(threads=4, memory_total=1) == 1               # ... and one frame is always decoded
     assert run(threads=4, memory_total=2 * need) == min(2, threads)
+    assert run(threads=4, memory_total=3 * need + need // 2) == min(3, threads)
     assert run(threads=4, memory_total=100 * need) == threads
     assert run(threads=1, memory_total=100 * need) == 1
     for bad in (0, -1, True, 2.5, "3"):
         with pytest.raises(ValueError, match="memory_total"):
             puffinzip.decompress_file(packed, out, memory_total=bad)
-    # stored and fill frames count with their size
-    plain = codec._walk(puffinzip.compress(noise(3000, 5)), None)[0]
-    fill = codec._walk(puffinzip.compress(b"\x07" * 3000), None)[0]
-    assert (plain.method, fill.method) == (codec.M_STORED, codec.M_FILL)
-    assert codec._frame_memory(plain) == codec._frame_memory(fill) == 3000
+
+    # a frame that fails does not leave the others running or the budget wrong: the error comes out as it is
+    broken = bytearray(open(packed, "rb").read())
+    broken[frames[4].end - 1] ^= 0xFF                        # the check value of the fifth frame
+    with open(packed, "wb") as fh:
+        fh.write(bytes(broken))
+    with pytest.raises(CorruptDataError):
+        puffinzip.decompress_file(packed, out, threads=4, memory_total=2 * need)
+    assert seen["now"] == 0
 
 
 def test_info_reports_frames():

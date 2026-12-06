@@ -1213,8 +1213,10 @@ class App:
         wins by that measure is put to the test before it is saved: the samples are compressed as files
         (see ``_as_files``), with it and with what the user would use otherwise - Automatic, or the
         starting model if ``start`` names one.  ``as_files`` holds those sizes, and they decide.  Only
-        when that last step cannot run (PuffinZip is being closed, or the job was stopped once more) is
-        a model saved on the strength of the search's own measure; ``as_files`` is ``None`` then.
+        when that last step does not happen is a model saved on the strength of the search's own
+        measure: ``as_files`` is ``None`` then and ``unchecked`` says why - ``"stopped"`` (PuffinZip is
+        being closed, or the job was stopped once more) or ``"failed"``.  What a search of hours has
+        found is never lost to its last step.
         """
         from . import evolve
 
@@ -1311,10 +1313,19 @@ class App:
             other = {"preset": start} if start else {"recipe": ref["recipe"]}
             versus = than
         as_files = None
+        unchecked = None                         # why the last step did not happen, if it did not
         if improved:
-            as_files = self._as_files(job, pairs, best["recipe"], best["carried"], other, ref["carried"])
-            if as_files is not None:
-                improved = as_files["bytes"] < as_files["seed_bytes"]
+            try:
+                as_files = self._as_files(job, pairs, best["recipe"], best["carried"], other, ref["carried"])
+            except Exception as exc:             # (KeyboardInterrupt is not one: _as_files answers None)
+                unchecked = "failed"
+                job.say("The last step - compressing the samples as files - failed (%s). The model is kept on "
+                        "the search's own measure." % (str(exc) or type(exc).__name__))
+            else:
+                if as_files is None:
+                    unchecked = "stopped"
+                else:
+                    improved = as_files["bytes"] < as_files["seed_bytes"]
         saved = None
         if improved:
             intro = "Evolved on %d sample%s (%s)" % (len(samples), "" if len(samples) == 1 else "s",
@@ -1329,10 +1340,12 @@ class App:
                        100.0 * (1 - as_files["bytes"] / float(as_files["seed_bytes"])), counted))
             else:
                 rec["description"] = (
-                    "%s: by the search's own measure %s instead of %s, %.2f %% smaller than %s. %s The search was "
-                    "stopped before this could be checked by compressing the samples as files."
+                    "%s: by the search's own measure %s instead of %s, %.2f %% smaller than %s. %s This was not "
+                    "checked by compressing the samples as files: %s."
                     % (intro, _human(best["total"]), _human(ref["total"]),
-                       100.0 * (1 - best["total"] / float(ref["total"])), than, counted))
+                       100.0 * (1 - best["total"] / float(ref["total"])), than, counted,
+                       "that last step failed" if unchecked == "failed"
+                       else "the search was stopped before that last step had finished"))
             saved = self.save_model(p["name"], rec)
             job.share(recipe_text=_recipe.describe(best["recipe"]))
         job.share(bytes=best["total"], extra=best["extra"], carried=best["carried"], seed_bytes=ref["total"],
@@ -1340,6 +1353,7 @@ class App:
                   evaluations=report["evaluations"], seconds=report["seconds"],
                   stopped_early=bool(report["interrupted"]), improved=improved, saved=saved,
                   model=("saved:" + saved) if saved else None, sizes=list(best["sizes"]), as_files=as_files,
+                  unchecked=unchecked,
                   cost=evolve.complexity(best["recipe"]) / max(1.0, report["seed_complexity"]), finished=True)
 
     def _as_files(self, job: Job, pairs: List[Tuple[Any, Optional[FileEntry]]], rec: Dict[str, Any], per_file: int,
@@ -1751,12 +1765,36 @@ def _tell(out: Any, text: str) -> None:
             pass
 
 
+class _End:
+    """Has the program been asked to end?
+
+    The question is put by a signal handler, and a signal handler runs in the middle of whatever the main
+    thread is doing at that moment - also in the middle of the handler of another signal, or of the wait
+    below.  So nothing here takes a lock.  (``threading.Event`` does, in ``set`` and in ``wait``.  Two end
+    signals in the same instant - closing a terminal window sends two - then wait for each other for ever:
+    the program does not end, keeps serving the page, and no further signal gets through.)
+    """
+
+    def __init__(self) -> None:
+        self.asked = False
+
+    def ask(self, *_: Any) -> None:
+        self.asked = True
+
+    def wait(self) -> None:
+        while not self.asked:
+            time.sleep(0.05)                                 # (Ctrl-C ends the sleep; so does a signal)
+
+
 def _on_end_signals(action: Callable[[], None]) -> Dict[Any, Any]:
     """Let the signals that end a program - its terminal window was closed, ``kill``, logging out - call
     ``action`` instead of ending it on the spot.  Returns what was in force before (for ``_restore``).
 
     Only a signal that would end the program is taken over: one that is being ignored (``nohup``) stays
     ignored.  Ctrl-C is not touched; it arrives as ``KeyboardInterrupt``.
+
+    ``action`` runs inside the signal handler, possibly inside itself (see ``_End``): it must not take a
+    lock, write to a file or wait for anything.
     """
     import signal
 
@@ -1799,9 +1837,9 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT, open_browser: bool 
         return 1
     shown = "[%s]" % host if ":" in host else ("127.0.0.1" if host == "0.0.0.0" else host)
     base = "http://%s:%d/" % (shown, server.server_address[1])
-    done = threading.Event()
-    app.on_shutdown = done.set
-    before = _on_end_signals(done.set)
+    end = _End()
+    app.on_shutdown = end.ask
+    before = _on_end_signals(end.ask)
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2},
                               name="puffinzip-web", daemon=True)
     thread.start()
@@ -1836,16 +1874,15 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT, open_browser: bool 
                 pass                                     # the link is printed above
         threading.Thread(target=launch, daemon=True).start()
     try:
-        while not done.wait(0.2):                        # (a wait with a time limit: Windows needs it to see Ctrl-C)
+        try:
+            end.wait()
+        except KeyboardInterrupt:
             pass
-    except KeyboardInterrupt:
-        pass
-    _tell(out, "\nStopping PuffinZip ...\n")
-    try:
+        _tell(out, "\nStopping PuffinZip ...\n")
         server.shutdown()
         server.server_close()
         app.close()
-    except KeyboardInterrupt:                            # a second Ctrl-C: do not wait
+    except KeyboardInterrupt:                            # a second Ctrl-C: do not wait for the job to stop
         shutil.rmtree(app.work_dir, ignore_errors=True)
         _release(app._held)
     finally:
