@@ -36,7 +36,8 @@ How it is kept private
 One job runs at a time (the compressor uses all the cores that are useful by
 itself); further jobs wait in a queue.  The models found by the evolution
 search are kept in a folder of their own, so they survive a restart:
-``~/.local/share/puffinzip/models`` on Linux.
+``~/.local/share/puffinzip/models`` on Linux; the searches themselves, to be
+continued, are kept next to it in ``searches``.
 
 The interface between the page and the server
 ---------------------------------------------
@@ -63,6 +64,9 @@ GET    /api/models/ID             what is inside a model
 POST   /api/models?name=NAME      the body is a recipe as JSON: add it
 GET    /api/models/ID/download    the recipe as a JSON file; the secret, or ``?k=KEY``
 DELETE /api/models/NAME           delete one of your own models
+GET    /api/searches              the searches that can be continued (also part
+                                  of ``/api/state``)
+DELETE /api/searches/NAME         delete a kept search (not the model it saved)
 POST   /api/shutdown              the "Quit" button
 ====== ========================== ==================================================
 
@@ -73,9 +77,11 @@ from __future__ import annotations
 
 import bz2
 import collections
+import hashlib
 import hmac
 import json
 import lzma
+import math
 import os
 import re
 import secrets
@@ -109,6 +115,8 @@ MAX_EVOLVE_FILES = 500
 CHUNK = 1 << 18
 LOG_LINES = 400
 HISTORY_POINTS = 2000
+GENERATION_ROWS = 600                   # generations of a search the page is told about (of a longer one, fewer)
+LINEAGE_STEPS = 60                      # steps of the way to the best recipe the page is told about (the last ones)
 CANDIDATES = 3                          # how many of a search's best recipes are compressed as files at its end
 SESSION_KEY_SECONDS = 120.0             # how long the key that the browser is started with can be used
 WORK_PREFIX = "puffinzip-web-"          # the temporary folder of a run is called this plus a few random letters
@@ -532,6 +540,7 @@ class App:
         self._once_spent: Optional[str] = None          # that key after it was used (to notice a second use)
         self.data_dir = data_dir or default_data_dir()
         self.models_dir = os.path.join(self.data_dir, "models")
+        self.searches_dir = os.path.join(self.data_dir, "searches")   # searches that can be continued
         self.work_dir = tempfile.mkdtemp(prefix=WORK_PREFIX)
         self._held = _hold(self.work_dir)               # says "in use" for as long as this program lives
         self.max_upload = int(max_upload)
@@ -558,6 +567,7 @@ class App:
         self._running: Optional[Job] = None
         self._incoming = 0                               # uploads that are being received
         self._model_cache: Dict[str, Tuple[Tuple[int, int], Dict[str, Any]]] = {}
+        self._search_cache: Dict[str, Tuple[Tuple[int, int], Dict[str, Any]]] = {}
         self._closing = False
         self._ended = False                              # the worker thread has come to its end
         self._left = False                               # close() has stopped waiting for it
@@ -808,6 +818,151 @@ class App:
             except FileNotFoundError:
                 raise WebError(404, "The model %s does not exist (any more)." % name)
 
+    # ---- searches that can be continued ---------------------------------------------
+    #
+    # A search keeps its state - population, family tree, random numbers, counters, but never the content of the
+    # samples - in the folder "searches" beside the models, under the name the search was given.  It is written
+    # at the end of a generation (at most every 30 seconds) and at the end, so that a search of hours survives
+    # a crash, and can be continued later: with the same files exactly where it stopped, with other files after
+    # its recipes have been measured on those.  What the page needs besides is kept with it (see _web_part).
+
+    def _search_path(self, name: str) -> str:
+        self._model_path(name)                           # (the same rules as for the name of a model)
+        return os.path.join(self.searches_dir, name + ".json")
+
+    def _searching(self, name: str) -> Optional[Job]:
+        """The search job of that name that is waiting or running, if there is one."""
+        with self._lock:
+            for job in self._jobs.values():
+                if job.kind == "evolve" and job.state in ("queued", "running") and job.params.get("name") == name:
+                    return job
+        return None
+
+    @staticmethod
+    def _web_part(state: Dict[str, Any]) -> Dict[str, Any]:
+        """What this page keeps with a search (``state["extra"]["web"]``), checked: the file may come back damaged,
+        or may have been written by ``puffinzip evolve``, which keeps less (its ``extra["samples"]``)."""
+        extra = state.get("extra") if isinstance(state.get("extra"), dict) else {}
+        web = extra.get("web") if isinstance(extra.get("web"), dict) else {}
+        cut = extra.get("samples") if isinstance(extra.get("samples"), dict) else {}
+
+        def whole(v: Any, lo: int = 0, hi: int = 1 << 62) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+
+        def number(v: Any, lo: float = 0.0, hi: float = 1e18) -> bool:
+            return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and lo <= v <= hi
+
+        def pick(key: str, fits: Callable[[Any], bool], default: Any) -> Any:
+            for source in (web, cut):
+                if fits(source.get(key)):
+                    return source[key]
+            return default
+
+        def rows(name: str, wholes: Tuple[str, ...], numbers: Tuple[str, ...], flags: Tuple[str, ...], most: int,
+                 note: bool = False) -> List[Dict[str, Any]]:
+            got = web.get(name)
+            out: List[Dict[str, Any]] = []
+            if not isinstance(got, list):
+                return out
+            for row in got[-most:]:
+                if not (isinstance(row, dict) and all(whole(row.get(k)) for k in wholes)
+                        and all(number(row.get(k)) for k in numbers) and all(isinstance(row.get(k), bool) for k in flags)
+                        and (not note or isinstance(row.get("note"), str))):
+                    return []                            # (damaged: better nothing than half of it)
+                item = {k: row[k] for k in wholes + numbers + flags}
+                if note:
+                    item["note"] = row["note"][:300]
+                out.append(item)
+            return out
+
+        model = web.get("model")
+        if not (isinstance(model, dict) and isinstance(model.get("name"), str) and _MODEL_NAME.match(model["name"])
+                and isinstance(model.get("digest"), str) and re.match(r"^[0-9a-f]{32}$", model["digest"])):
+            model = None
+        start = web.get("start")
+        files = web.get("files")
+        return {
+            "start": [x for x in start if isinstance(x, str)][:8] if isinstance(start, list) else [],
+            "sample_kb": pick("sample_kb", lambda v: whole(v, 4, 4096), 256),
+            "total_mb": pick("total_mb", lambda v: number(v, 0.05, 64.0), 3.0),
+            "seed": pick("seed", lambda v: whole(v, 0, 2 ** 31 - 1), 1),
+            "slowdown": pick("slowdown", lambda v: number(v, 1.0, 3.0), 1.15),
+            "files": [x[:300] for x in files if isinstance(x, str)][:MAX_EVOLVE_FILES] if isinstance(files, list) else [],
+            "history": rows("history", ("evaluations", "bytes"), ("seconds",), (), HISTORY_POINTS, note=True),
+            "generations": rows("generations", ("generation", "evaluations", "best", "worst", "members", "tried",
+                                                "joined"), ("seconds", "mean"), ("improved",), GENERATION_ROWS),
+            "bytes": web["bytes"] if whole(web.get("bytes")) else None,
+            "seed_bytes": web["seed_bytes"] if whole(web.get("seed_bytes")) else None,
+            "model": {"name": model["name"], "digest": model["digest"]} if model else None,
+        }
+
+    def kept_searches(self) -> List[Dict[str, Any]]:
+        """The searches that can be continued, newest first.  A file that cannot be used is listed as
+        ``broken`` (with the reason), so that it can be deleted."""
+        from . import evolve
+
+        try:
+            names = os.listdir(self.searches_dir)
+        except OSError:
+            names = []
+        out = []
+        for fname in names:
+            name = fname[:-5]
+            if not fname.endswith(".json") or not _MODEL_NAME.match(name) or name.split(".")[0].lower() in _RESERVED:
+                continue
+            path = os.path.join(self.searches_dir, fname)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            stamp = (st.st_mtime_ns, st.st_size)
+            known = self._search_cache.get(name)
+            if known is None or known[0] != stamp:       # (the page asks every second: read a file only once)
+                try:
+                    state = evolve.load_state(path)
+                except evolve.StateError as exc:
+                    info: Dict[str, Any] = {"name": name, "broken": str(exc)}
+                else:
+                    web = self._web_part(state)
+                    info = {"name": name, "broken": None, "generation": state["generation"],
+                            "evaluations": state["evaluations"], "seconds": state["seconds"],
+                            "population": state["settings"]["population"], "samples": len(state["samples"]),
+                            "files": web["files"][:20], "start": web["start"], "slowdown": web["slowdown"],
+                            "model": web["model"]["name"] if web["model"] else None,
+                            "bytes": web["bytes"], "seed_bytes": web["seed_bytes"]}
+                known = (stamp, dict(info, updated=st.st_mtime))
+                self._search_cache[name] = known
+            out.append(dict(known[1], busy=self._searching(name) is not None))
+        out.sort(key=lambda info: (-info["updated"], info["name"]))
+        return out
+
+    def load_search(self, name: str) -> Dict[str, Any]:
+        from . import evolve
+
+        path = self._search_path(name)
+        if not os.path.exists(path):
+            raise WebError(404, "There is no kept search called %s." % name)
+        try:
+            return evolve.load_state(path)
+        except evolve.StateError as exc:
+            raise WebError(400, "The search %s cannot be continued: %s." % (name, str(exc)[:1].lower() + str(exc)[1:]))
+
+    def keep_search(self, name: str, state: Dict[str, Any]) -> None:
+        from . import evolve
+
+        evolve.save_state(state, self._search_path(name))
+
+    def delete_search(self, name: str) -> None:
+        path = self._search_path(name)
+        with self._lock:
+            if self._searching(name) is not None:
+                raise WebError(409, "The search %s is running or waiting to run - stop it first." % name)
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                raise WebError(404, "There is no kept search called %s." % name)
+        self._search_cache.pop(name, None)
+
     # ---- the state the page shows ---------------------------------------------------
     def state(self) -> Dict[str, Any]:
         builtin = [{"id": "auto", "name": "Automatic", "kind": "auto",
@@ -832,9 +987,9 @@ class App:
             "version": __version__, "engine": engine, "threads": self.threads,
             "limits": {"max_upload": self.max_upload, "max_compare_files": MAX_COMPARE_FILES,
                        "max_evolve_files": MAX_EVOLVE_FILES, "free_space": self._free_space()},
-            "files": files, "jobs": jobs, "models": builtin + saved,
+            "files": files, "jobs": jobs, "models": builtin + saved, "searches": self.kept_searches(),
             "tools": [{"key": t.key, "label": t.label, "cost": t.cost} for t in baseline_tools()],
-            "folders": {"work": self.work_dir, "models": self.models_dir},
+            "folders": {"work": self.work_dir, "models": self.models_dir, "searches": self.searches_dir},
         }
 
     # ---- jobs: the queue ----------------------------------------------------------------
@@ -1060,9 +1215,16 @@ class App:
         entries = self._many_files(body, MAX_COMPARE_FILES)
         params = {"files": [e.id for e in entries], "model": self._model_param(body),
                   "effort": self._int(body, "effort", 1, 0, 2)}
+        # a model of one's own is measured against what one would use otherwise, too: Automatic
+        params["also_auto"] = self._flag(body, "also_auto", False) and params["model"] != "auto"
         return params, params["files"], "Compare on %d file%s" % (len(entries), "" if len(entries) == 1 else "s")
 
     def _params_evolve(self, body: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str], str]:
+        """A new search (the name must not be that of a kept search, unless ``new`` says to replace it), or one
+        that is continued (``continue``): it keeps its starting models and its settings, only ``population``,
+        ``minutes`` and the files can be chosen anew."""
+        from . import evolve
+
         if not _jit.HAVE_NUMBA:
             raise WebError(400, "The evolution search needs Numba (pip install numba): without it every "
                                 "attempt would take minutes instead of seconds.")
@@ -1070,9 +1232,33 @@ class App:
         name = body.get("name", "my-model")
         if not isinstance(name, str):
             raise WebError(400, "The name of the model is missing.")
-        self._model_path(name)
+        kept = self._search_path(name)
         if name == "auto" or name in presets.ALL_NAMES:
             raise WebError(400, "'%s' is the name of a built-in model - please choose another one." % name)
+        if self._searching(name) is not None:
+            raise WebError(409, "A search called %s is running or waiting to run already." % name)
+        go_on = self._flag(body, "continue", False)
+        params: Dict[str, Any] = {"files": [e.id for e in entries], "name": name, "continue": go_on,
+                                  "minutes": self._number(body, "minutes", 5.0, 0.05, 24 * 60.0)}
+        if body.get("max_evaluations") is not None:
+            params["max_evaluations"] = self._int(body, "max_evaluations", 0, 1, 10 ** 9)
+        if body.get("workers") is not None:
+            params["workers"] = self._int(body, "workers", 1, 1, 256)
+        if go_on:
+            for key in ("start", "slowdown", "seed", "sample_kb", "total_mb", "new"):
+                if key in body:
+                    raise WebError(400, "A search that is continued keeps its starting models and its settings: "
+                                        "'%s' cannot be given." % key)
+            state = self.load_search(name)
+            web = self._web_part(state)
+            params.update(start=web["start"], seed=web["seed"], slowdown=web["slowdown"],
+                          sample_kb=web["sample_kb"], total_mb=web["total_mb"],
+                          population=self._int(body, "population", state["settings"]["population"], 2,
+                                               evolve.MAX_POPULATION))
+            return params, params["files"], "Continue the search '%s'" % name
+        if os.path.exists(kept) and not self._flag(body, "new", False):
+            raise WebError(409, "A search called %s is kept from before. Continue it, start a new search in its "
+                                "place, or give this one another name." % name)
         start = body.get("start", [])
         if not isinstance(start, list) or len(start) > 8 or not all(isinstance(s, str) for s in start):
             raise WebError(400, "'start' must be a list of model names.")
@@ -1080,19 +1266,14 @@ class App:
             if s == "auto" or s in presets.FAMILIES:
                 raise WebError(400, "The search starts from single models, not from '%s'." % s)
             self.load_model(s)
-        params: Dict[str, Any] = {
-            "files": [e.id for e in entries], "name": name, "start": list(start),
-            "minutes": self._number(body, "minutes", 5.0, 0.05, 24 * 60.0),
-            "population": self._int(body, "population", 8, 2, 64),
+        params.update({
+            "start": list(start),
+            "population": self._int(body, "population", evolve.DEFAULT_POPULATION, 2, evolve.MAX_POPULATION),
             "seed": self._int(body, "seed", 1, 0, 2 ** 31 - 1),
             "slowdown": self._number(body, "slowdown", 1.15, 1.0, 3.0),
             "sample_kb": self._int(body, "sample_kb", 256, 4, 4096),
             "total_mb": self._number(body, "total_mb", 3.0, 0.05, 64.0),
-        }
-        if body.get("max_evaluations") is not None:
-            params["max_evaluations"] = self._int(body, "max_evaluations", 0, 1, 10 ** 9)
-        if body.get("workers") is not None:
-            params["workers"] = self._int(body, "workers", 1, 1, 256)
+        })
         return params, params["files"], "Evolve the model '%s'" % name
 
     # ---- jobs: doing the work --------------------------------------------------------------------
@@ -1192,9 +1373,11 @@ class App:
         p = job.params
         entries = [self.file(fid) for fid in p["files"]]
         tools = baseline_tools()
-        per_byte = 2.0 + sum(t.cost for t in tools)
-        job.plan(sum(e.size for e in entries) * per_byte, len(entries) * (2 + len(tools)))
-        job.share(tools=[{"key": t.key, "label": t.label} for t in tools], rows=[], files=len(entries))
+        auto = bool(p.get("also_auto"))                  # the model that was chosen, and Automatic beside it
+        per_byte = 2.0 + sum(t.cost for t in tools) + (2.0 if auto else 0.0)
+        job.plan(sum(e.size for e in entries) * per_byte, len(entries) * (2 + len(tools) + (2 if auto else 0)))
+        job.share(tools=[{"key": t.key, "label": t.label} for t in tools], rows=[], files=len(entries),
+                  model=p["model"], also_auto=auto)
         rows: List[Dict[str, Any]] = []
         for entry in entries:
             packed, size, seconds = self._pack(job, entry, "%s: compressing" % entry.name, p["model"], p["effort"])
@@ -1206,6 +1389,14 @@ class App:
                                    "puffinzip": {"size": size, "seconds": seconds,
                                                  "unpack_seconds": unpack_seconds, "models": models},
                                    "baselines": {}}
+            if auto:
+                packed, size, seconds = self._pack(job, entry, "%s: compressing with Automatic" % entry.name, "auto",
+                                                   p["effort"])
+                models = _frame_summary(codec.info_file(packed))["models"]
+                unpack_seconds = self._verify(job, entry, packed, "%s: checking that result" % entry.name)
+                _remove(packed)
+                job.temps.remove(packed)
+                row["auto"] = {"size": size, "seconds": seconds, "unpack_seconds": unpack_seconds, "models": models}
             for tool in tools:
                 res = self._baseline(job, tool, entry, "%s: %s" % (entry.name, tool.label))
                 row["baselines"][tool.key] = {"size": res["size"], "seconds": res["seconds"]}
@@ -1220,20 +1411,36 @@ class App:
                                 for t in tools},
                   "wins_all": sum(1 for r in rows if all(r["puffinzip"]["size"] < b["size"]
                                                          for b in r["baselines"].values()))}
+        if auto:
+            totals["auto"] = {"size": sum(r["auto"]["size"] for r in rows),
+                              "seconds": sum(r["auto"]["seconds"] for r in rows),
+                              "wins": sum(1 for r in rows if r["puffinzip"]["size"] < r["auto"]["size"]),
+                              "losses": sum(1 for r in rows if r["puffinzip"]["size"] > r["auto"]["size"])}
         job.share(totals=totals)
 
     def _run_evolve(self, job: Job) -> None:
-        """Search for a model, and say honestly what it is worth.
+        """Search for a model - or continue a search that was kept - and say honestly what it is worth.
 
         The search itself measures how many bytes a recipe needs for the *content* of the samples.  A file
         that is compressed with a model of its own also carries that model (a few hundred bytes; a built-in
         model is named by one byte), so here every recipe is charged for it: once for a sample that is a
-        whole file, in proportion for a sample that is a piece of a larger file.  All sizes that the page
-        gets while the search runs (``bytes``, ``seed_bytes``, ``history``) include that charge; ``extra``
-        and ``seed_extra`` say how much of them it is, ``carried`` what the model adds to one file.  The
-        yardstick (``seed_...``) is the best of the models the search started from, with that charge: the
-        built-in ones unless ``start`` names others.  ``data_bytes`` is the smallest content size any
-        recipe reached.
+        whole file, in proportion for a sample that is a piece of a larger file.  The sizes of the result
+        (``bytes``, ``seed_bytes``, ``history``) include that charge; ``extra`` and ``seed_extra`` say how
+        much of them it is, ``carried`` what the model adds to one file.  The yardstick (``seed_...``) is
+        the best of the models the search started from, with that charge: the built-in ones unless
+        ``start`` names others.  ``data_bytes`` is the smallest content size any recipe reached.  The
+        ``history`` only ever steps down: it is the best so far, also for a search that is continued.
+
+        At the end of every generation the page gets the ``generations`` so far (for each: the best, mean and
+        worst size of the population, how many recipes were tried and how many joined), the ``population``
+        (best first: ``id``, ``parents``, ``born``, ``note``, ``bytes``) and the ``lineage``: the last
+        ``LINEAGE_STEPS`` steps of the way from a starting model to the best recipe (``lineage_steps`` is how
+        many there are; ``bytes`` of a step is ``None`` where it was measured on other samples).  These
+        describe the search itself, so their sizes are the content alone, without the charge: by that the
+        search ranks its recipes (a built-in starting model, which costs a file nothing, would otherwise look
+        better than the recipes that beat it and then pushed it out).  The state of the
+        search is kept in the folder of searches under the search's name (see ``keep_search``), and ``kept``
+        says so when the search ends: such a search can be continued.
 
         These numbers are the search's own measure - an estimate.  The compressor does more than the
         search sees: it picks a built-in model for every file, helps small files with its primer, and
@@ -1242,23 +1449,29 @@ class App:
         them, at most ``CANDIDATES``, chosen by that estimate) are put to the test: the samples are
         compressed as files (see ``_as_files``), with each of them and with everything the user could use
         instead - Automatic and each of the built-in starting models, or each of the models that ``start``
-        names.  ``as_files`` holds the sizes of the recipe that did best and of the alternative that did
-        best (``versus`` says what kind that is: ``"auto"``, ``"builtin"`` - then ``auto_bytes`` is what
-        Automatic needs - or ``"start"``; ``seed_name`` is its name).  They decide whether a model is saved:
-        only a recipe that beats every alternative is.  ``bytes``, ``carried``, ``sizes`` and ``cost`` then
-        describe that recipe.  Only when that last step does not happen is a model saved on the strength of
-        the estimate (if the estimate says it wins): ``as_files`` is ``None`` then and ``unchecked`` says
-        why - ``"stopped"`` (PuffinZip is being closed, or the job was stopped once more) or ``"failed"``.
-        What a search of hours has found is never lost to its last step.
+        names, and for a search that is continued the model it saved before, if that is still there as it
+        was.  ``as_files`` holds the sizes of the recipe that did best and of the alternative that did best
+        (``versus`` says what kind that is: ``"auto"``, ``"builtin"`` - then ``auto_bytes`` is what
+        Automatic needs -, ``"start"`` or ``"before"``; ``seed_name`` is its name).  They decide whether a
+        model is saved: only a recipe that beats every alternative is.  (The model a continued search saved
+        before is replaced then: it is the same search's model.)  ``bytes``, ``carried``, ``sizes`` and
+        ``cost`` then describe that recipe.  Only when that last step does not happen is a model saved on
+        the strength of the estimate (if the estimate says it wins, and never in the place of the model a
+        continued search saved before): ``as_files`` is ``None`` then and ``unchecked`` says why -
+        ``"stopped"`` (PuffinZip is being closed, or the job was stopped once more) or ``"failed"``.  What a
+        search of hours has found is never lost to its last step.
         """
         from . import evolve
 
         p = job.params
+        kept = self.load_search(p["name"]) if p.get("continue") else None
+        before_web = self._web_part(kept) if kept is not None else None
         entries = [self.file(fid) for fid in p["files"]]
         whole = {os.path.basename(e.path): e for e in entries}
         job.plan(0, 4)
         job.begin("Preparing the samples", unknown=True)
         try:
+            # (a search that is continued cuts its samples as before: the same files then give the same samples)
             samples = evolve.load_samples([e.path for e in entries], sample_bytes=p["sample_kb"] << 10,
                                           max_total=int(p["total_mb"] * (1 << 20)), seed=p["seed"])
         except ValueError:
@@ -1274,10 +1487,22 @@ class App:
         pairs.sort(key=lambda pair: pair[0].name)
         samples = [s for s, _entry in pairs]
         job.share(samples=[{"name": s.name, "size": s.n, "kind": "text" if s.text else "binary"} for s in samples],
-                  input_bytes=sum(s.n for s in samples), files=round(files, 3), history=[], evaluations=0)
-        seeds = None
-        named: Dict[bytes, str] = {}             # the recipes that a file names with a single byte
-        if p["start"]:
+                  input_bytes=sum(s.n for s in samples), files=round(files, 3), history=[], evaluations=0,
+                  generations=[], population=[], lineage=[], lineage_steps=0, generation=0,
+                  resumed=kept is not None, same_samples=None, kept=None)
+        seeds = None                             # the recipes a new search starts from (None: the built-in ones)
+        begun = None                             # ... and what its result has to beat: those, or (None) Automatic
+        named: Dict[bytes, str] = {}             #     and the built-in models.  A file names those with one byte.
+        if kept is not None:
+            # A search that is continued has its starting models in its state: the yardstick stays as it was,
+            # also if a model of one's own that it started from has been changed or deleted since.
+            builtin = {_recipe.to_bytes(presets.PRESETS[pid]): presets.PRESETS[pid]["name"] for pid in presets.PRESETS}
+            started = [e["recipe"] for e in kept["starts"]]
+            named.update((_recipe.to_bytes(rec), builtin[_recipe.to_bytes(rec)]) for rec in started
+                         if _recipe.to_bytes(rec) in builtin)
+            if p["start"]:
+                begun = started
+        elif p["start"]:
             seeds = []
             for model in p["start"]:
                 preset, rec = self.load_model(model)
@@ -1285,6 +1510,7 @@ class App:
                     rec = presets.get(preset)
                     named[_recipe.to_bytes(rec)] = preset
                 seeds.append(rec)
+            begun = seeds
         else:
             named.update((_recipe.to_bytes(presets.get(name)), name) for name in evolve.DEFAULT_SEEDS)
 
@@ -1294,12 +1520,22 @@ class App:
             raw = _recipe.to_bytes(rec)
             return 0 if raw in named else len(raw) + len(codec._varint(len(raw))) - 1
 
-        starts = set(named) if seeds is None else {_recipe.to_bytes(rec) for rec in seeds}
+        if kept is not None:
+            starts = {_recipe.to_bytes(e["recipe"]) for e in kept["starts"]}
+        else:
+            starts = set(named) if seeds is None else {_recipe.to_bytes(rec) for rec in seeds}
         history: List[Dict[str, Any]] = []
+        gens: List[Dict[str, Any]] = []          # one row for each generation, with the charge (see above)
         best: Dict[str, Any] = {}                # the recipe with the smallest total so far
         ref: Dict[str, Any] = {}                 # the best of the starting models: the yardstick
         found: List[Dict[str, Any]] = []         # the best few recipes that the search itself has come up with
         t0 = time.time()
+        # What the page keeps with the search, to continue it (see _web_part).  The search reads it every time it
+        # keeps its state, so what is changed here is kept along.
+        web: Dict[str, Any] = {"start": list(p["start"]), "sample_kb": p["sample_kb"], "total_mb": p["total_mb"],
+                               "seed": p["seed"], "slowdown": p["slowdown"], "files": [s.name for s in samples],
+                               "history": history, "generations": gens, "bytes": None, "seed_bytes": None,
+                               "model": before_web["model"] if before_web else None}
 
         def weigh(state: Dict[str, Any]) -> Dict[str, Any]:
             rec = state["recipe"]
@@ -1308,69 +1544,157 @@ class App:
             return {"total": int(state["bytes"]) + extra, "extra": extra, "carried": per_file, "recipe": rec,
                     "sizes": list(state["sizes"]), "name": str(rec.get("name") or "the starting model")}
 
+        def point(state: Dict[str, Any], total: int, note: str) -> None:
+            history.append({"seconds": round(state["seconds"], 1), "evaluations": state["evaluations"],
+                            "bytes": total, "note": note[:300]})
+            if len(history) > HISTORY_POINTS:            # an all-night run: keep every other old point
+                del history[1:len(history) // 2:2]
+
+        def generation(state: Dict[str, Any]) -> None:
+            members = state.get("members") or []
+            if not members:
+                return
+            sizes = [int(m["bytes"]) for m in members]   # (the content alone: see above)
+            done = state.get("summary")
+            if done is not None:
+                row = {"generation": done["generation"], "evaluations": done["evaluations"],
+                       "seconds": round(float(done["seconds"]), 1), "best": min(sizes),
+                       "mean": round(sum(sizes) / float(len(sizes)), 1), "worst": max(sizes),
+                       "members": len(sizes), "tried": done["tried"], "joined": done["joined"],
+                       "improved": bool(done["improved"])}
+                if gens and gens[-1]["generation"] == row["generation"]:
+                    gens[-1] = row                       # (the same generation, described once more)
+                else:
+                    gens.append(row)
+                if len(gens) > GENERATION_ROWS:          # a search of days: keep every other old generation
+                    del gens[1:len(gens) // 2:2]
+            team = sorted(({"id": m["id"], "parents": list(m["parents"]), "born": m["born"], "note": m["note"][:300],
+                            "bytes": size} for m, size in zip(members, sizes)), key=lambda m: (m["bytes"], m["id"]))
+            way = state.get("lineage") or []
+            job.share(generations=list(gens), population=team, generation=state["generation"],
+                      lineage=[dict(step, note=step["note"][:300]) for step in way[-LINEAGE_STEPS:]],
+                      lineage_steps=len(way))
+
         def progress(state: Dict[str, Any]) -> None:
-            if state["phase"] == "seeds":
+            phase = state["phase"]
+            if phase == "generation":
+                generation(state)
+                return
+            if phase == "seeds":
                 if state.get("recipe") is not None:      # a starting model has been measured
                     one = weigh(state)
                     if not ref or one["total"] < ref["total"]:
                         ref.clear()
                         ref.update(one)
                 return
+            if phase == "resume":
+                if "starts" in state:                    # (the last of these reports: the yardstick is known)
+                    for start in state["starts"]:
+                        one = weigh(start)
+                        if not ref or one["total"] < ref["total"]:
+                            ref.clear()
+                            ref.update(one)
+                    if state["same_samples"] and before_web is not None:
+                        # the same samples: the chart and the generations go on where they stopped
+                        history[:] = before_web["history"]
+                        gens[:] = before_web["generations"]
+                    job.share(same_samples=bool(state["same_samples"]))
+                return
             if not best:
                 job.begin("Searching: trying changes, keeping what makes the samples smaller",
                           clock=p["minutes"] * 60.0, since=t0)
-                if not ref:                              # (the first report of a search is its best starting model)
+                if not ref:                              # (the first report of a new search is its best starting model)
                     ref.update(weigh(state))
-                best.update(ref)
-                history.append({"seconds": round(state["seconds"], 1), "evaluations": state["evaluations"],
-                                "bytes": ref["total"], "note": state["note"]})
+                if kept is None:
+                    best.update(ref)
+                    point(state, ref["total"], state["note"])
+                else:
+                    # ... of a search that is continued, the best of its population - with the charge that may be a
+                    # starting model, as in a new search.  The chart is the best so far: it never steps up.
+                    one = weigh(state)
+                    best.update(one if one["total"] < ref["total"] else ref)
+                    if not history:
+                        point(state, ref["total"], "the best starting model, on these samples")
+                    if best["total"] < history[-1]["bytes"]:
+                        point(state, best["total"], "the best recipe of the search, on these samples")
                 job.share(seed_bytes=ref["total"], seed_extra=ref["extra"], seed_name=ref["name"],
-                          history=list(history), bytes=ref["total"], extra=ref["extra"], carried=ref["carried"])
+                          history=list(history), bytes=best["total"], extra=best["extra"], carried=best["carried"])
             if state["improved"]:
                 one = weigh(state)
-                if _recipe.to_bytes(one["recipe"]) not in starts:
+                if _recipe.to_bytes(one["recipe"]) not in starts and not any(
+                        _recipe.to_bytes(f["recipe"]) == _recipe.to_bytes(one["recipe"]) for f in found):
                     found.append(one)
                     found.sort(key=lambda r: r["total"])
                     del found[CANDIDATES:]
                 if one["total"] < best["total"]:
                     best.clear()
                     best.update(one)
-                    history.append({"seconds": round(state["seconds"], 1), "evaluations": state["evaluations"],
-                                    "bytes": one["total"], "note": state["note"]})
-                    if len(history) > HISTORY_POINTS:    # an all-night run: keep every other old point
-                        del history[1:len(history) // 2:2]
+                    point(state, one["total"], state["note"])
                     job.share(history=list(history), bytes=one["total"], extra=one["extra"], carried=one["carried"])
                 job.share(data_bytes=state["bytes"], data_carried=one["carried"])
+            web["bytes"], web["seed_bytes"] = best["total"], ref["total"]
             job.share(evaluations=state["evaluations"], seconds=round(state["seconds"], 1))
 
+        def checkpoint(state: Dict[str, Any]) -> None:
+            self.keep_search(p["name"], state)           # (an error is said once in the log; the search goes on)
+
         # One clock for both stages: the time the user gave counts from here (see evolve.evolve).
-        job.begin("Measuring the starting models on your samples", clock=p["minutes"] * 60.0)
+        if kept is None:
+            job.begin("Measuring the starting models on your samples", clock=p["minutes"] * 60.0)
+        else:
+            job.begin("Continuing the search: generation %d, %s recipes tried so far"
+                      % (kept["generation"], "{:,}".format(kept["evaluations"])), clock=p["minutes"] * 60.0)
         job.say("(The sizes in this log are those of the sample content alone. The page adds what a model of "
                 "its own costs in every file.)")
         # The page promises the smallest result that is at most so much slower than the best starting
-        # model: speed_weight=0 makes the size all that counts, max_slowdown is the limit.
-        report = evolve.evolve(samples, seeds, minutes=p["minutes"], max_evaluations=p.get("max_evaluations"),
-                               population=p["population"], workers=p.get("workers"),
-                               max_slowdown=p["slowdown"], speed_weight=0.0, seed=p["seed"],
-                               memory=self.memory, log=job.say, progress=progress)
+        # model: speed_weight=0 makes the size all that counts, max_slowdown is the limit.  (A search that is
+        # continued keeps the limit it was given at its start.)
+        common = dict(minutes=p["minutes"], max_evaluations=p.get("max_evaluations"), population=p["population"],
+                      workers=p.get("workers"), memory=self.memory, log=job.say, progress=progress,
+                      checkpoint=checkpoint, extra={"web": web})
+        if kept is None:
+            report = evolve.evolve(samples, seeds, max_slowdown=p["slowdown"], speed_weight=0.0, seed=p["seed"],
+                                   **common)
+        else:
+            report = evolve.evolve(samples, resume=kept, **common)
+        if report.get("population"):
+            # the population as it is at the end: a generation may have been begun since the last one ended
+            generation({"members": report["population"], "lineage": report.get("lineage"),
+                        "generation": report["generation"]})
         improved = best["total"] < ref["total"]              # ... by the search's own measure: an estimate
         # What the result has to beat, as files: everything these files could be compressed with instead.
-        if seeds is None:
-            others: List[Dict[str, Any]] = [{"name": "Automatic", "how": {"preset": "auto"}, "carried": 0}]
-            others.extend({"name": name, "how": {"preset": name}, "carried": 0} for name in evolve.DEFAULT_SEEDS)
+        if begun is None:
+            others: List[Dict[str, Any]] = [{"name": "Automatic", "how": {"preset": "auto"}, "carried": 0,
+                                             "kind": "auto"}]
+            others.extend({"name": name, "how": {"preset": name}, "carried": 0, "kind": "builtin"}
+                          for name in evolve.DEFAULT_SEEDS)
             role = ""
             than = "the best built-in model (%s)" % ref["name"]
         else:
             others = []
-            for rec in seeds:
+            for rec in begun:
                 raw = _recipe.to_bytes(rec)
                 if raw not in [o["raw"] for o in others]:
-                    others.append({"name": str(rec.get("name") or "the starting model"), "raw": raw,
+                    others.append({"name": str(rec.get("name") or "the starting model"), "raw": raw, "kind": "start",
                                    "how": {"preset": named[raw]} if raw in named else {"recipe": rec},
                                    "carried": carried(rec)})
             role = "the model the search started from" if len(others) == 1 \
                 else "the best of the models the search started from"
             than = "%s, %s" % (ref["name"], role)
+        # The model that this search saved before - if it is still there as it was: then it is the search's own,
+        # and a new model must beat it to take its place.
+        before: Optional[Dict[str, Any]] = None
+        if web["model"] is not None:
+            try:
+                _preset, rec = self.load_model("saved:" + web["model"]["name"])
+            except WebError:
+                rec = None
+            if rec is not None and _digest(rec) == web["model"]["digest"]:
+                before = {"name": web["model"]["name"], "recipe": rec}
+                others.append({"name": before["name"], "how": {"recipe": rec}, "carried": carried(rec),
+                               "kind": "before"})
+            else:
+                web["model"] = None                      # gone or changed: no longer this search's model
         as_files = None
         versus = ""
         unchecked = None                         # why the last step did not happen, if it did not
@@ -1381,7 +1705,7 @@ class App:
                 unchecked = "failed"
                 job.say("The last step - compressing the samples as files - failed (%s).%s"
                         % (str(exc) or type(exc).__name__,
-                           " The model is kept on the search's own measure." if improved else ""))
+                           " The model is kept on the search's own measure." if improved and before is None else ""))
             else:
                 if checked is None:
                     unchecked = "stopped"
@@ -1389,25 +1713,30 @@ class App:
                     k = min(range(len(found)), key=lambda i: (checked["mine"][i]["bytes"], i))
                     mine = checked["mine"][k]
                     other = min(checked["others"], key=lambda r: r["bytes"])     # (the first of equals)
+                    kind = other.get("kind") or ("start" if begun is not None else
+                                                 "auto" if other is checked["others"][0] else "builtin")
                     best.clear()
                     best.update(found[k])        # from here on "the best recipe" is the one that did best as files
                     as_files = {"bytes": mine["bytes"], "seed_bytes": other["bytes"], "sizes": mine["sizes"],
                                 "seed_sizes": other["sizes"], "seed_models": other["models"],
-                                "seed_name": other["name"], "versus": "start", "tested": len(found),
-                                "alternatives": len(checked["others"])}
-                    if seeds is not None:
+                                "seed_name": other["name"], "versus": kind, "tested": len(found),
+                                "alternatives": len(checked["others"]),
+                                "against": [{"name": o["name"], "kind": o.get("kind") or kind}
+                                            for o in checked["others"]]}
+                    if kind == "before":
+                        versus = "%s, the model this search saved before" % other["name"]
+                    elif kind == "start":
                         versus = "%s, %s" % (other["name"], role)
-                    elif other is checked["others"][0]:
-                        as_files["versus"] = "auto"
+                    elif kind == "auto":
                         versus = "Automatic"
                     else:                        # one built-in model for all of them does better than Automatic
-                        as_files.update(versus="builtin", auto_bytes=checked["others"][0]["bytes"])
+                        as_files["auto_bytes"] = checked["others"][0]["bytes"]
                         versus = "the built-in model %s" % other["name"]
                     improved = as_files["bytes"] < as_files["seed_bytes"]
                     for way in checked["mine"] + checked["others"]:
                         job.say("  as files: %12s bytes with %s" % ("{:,}".format(way["bytes"]), way["name"]))
         saved = None
-        if improved:
+        if improved and (as_files is not None or before is None):
             intro = "Evolved on %d sample%s (%s)." % (len(samples), "" if len(samples) == 1 else "s",
                                                       _human(report["input_bytes"]))
             counted = "The %d bytes that this model adds to every file it compresses are counted in that." \
@@ -1424,13 +1753,34 @@ class App:
                         "By the search's own measure it needs %s instead of %s, %.2f %% less than %s."
                         % (_exactly(best["total"]), _exactly(ref["total"]),
                            100.0 * (1 - best["total"] / float(ref["total"])), than), counted]
+            if report.get("generation") is not None:
+                said.append("The search behind it has tried %s recipes in %d generations."
+                            % ("{:,}".format(report["evaluations"]), report["generation"]))
             rec["description"] = _sentences(said, _recipe.MAX_DESCRIPTION)
-            saved = self.save_model(p["name"], rec)
+            if before is not None:               # the same search's model: the better one takes its place
+                saved = self.save_model(before["name"], rec, replace=True)
+            else:
+                saved = self.save_model(p["name"], rec)
+            web["model"] = {"name": saved, "digest": _digest(rec)}
             job.share(recipe_text=_recipe.describe(best["recipe"]))
+        elif improved and before is not None:
+            job.say("The model %s that this search saved before is kept: the new result was not checked by "
+                    "compressing the samples as files." % before["name"])
+        state = report.get("state")
+        if state is not None:
+            # kept once more, now that it is known which model the search has saved
+            try:
+                self.keep_search(p["name"], state)
+            except OSError as exc:
+                job.say("The state of the search could not be kept (%s): it cannot be continued." % exc)
+            else:
+                job.share(kept={"name": p["name"], "generation": report["generation"],
+                                "evaluations": report["evaluations"]})
         job.share(bytes=best["total"], extra=best["extra"], carried=best["carried"], seed_bytes=ref["total"],
                   seed_extra=ref["extra"], seed_name=ref["name"], data_bytes=report["bytes"],
                   evaluations=report["evaluations"], seconds=report["seconds"],
                   stopped_early=bool(report["interrupted"]), improved=improved, saved=saved,
+                  replaced=bool(saved) and before is not None,
                   model=("saved:" + saved) if saved else None, sizes=list(best["sizes"]), as_files=as_files,
                   unchecked=unchecked, found=len(found),
                   cost=evolve.complexity(best["recipe"]) / max(1.0, evolve.complexity(ref["recipe"])),
@@ -1454,7 +1804,7 @@ class App:
         order; ``others`` one for each of the other models, in their order, except those that do not fit
         into the memory there is for a model here (at least one must).  An entry holds ``name``, ``bytes``,
         ``sizes`` (one for each sample) and, in ``others``, ``models`` (what each sample was compressed
-        with).  Returns ``None`` if the work was stopped: PuffinZip is being closed, or a job that had
+        with) and the ``kind`` of the model as ``others`` gave it.  Returns ``None`` if the work was stopped: PuffinZip is being closed, or a job that had
         already been asked to stop was stopped once more.
         """
         with self._lock:
@@ -1509,12 +1859,17 @@ class App:
             for task in tasks:
                 task.cancel()
             pool.shutdown(wait=True)
-        rest = [{"name": o["name"], "bytes": sum(sizes[w]), "sizes": sizes[w], "models": models[w]}
-                for w, o in enumerate(others, len(mine)) if min(sizes[w]) >= 0]
+        rest = [{"name": o["name"], "kind": o.get("kind", "start"), "bytes": sum(sizes[w]), "sizes": sizes[w],
+                 "models": models[w]} for w, o in enumerate(others, len(mine)) if min(sizes[w]) >= 0]
         if not rest:
             raise codec.MemoryLimitError("none of the models to compare with fits into the memory for a model")
         return {"mine": [{"name": "recipe %d of the search" % (w + 1), "bytes": sum(sizes[w]), "sizes": sizes[w]}
                          for w in range(len(mine))], "others": rest}
+
+
+def _digest(rec: Dict[str, Any]) -> str:
+    """A fingerprint of what a recipe does (its name and description are not part of it)."""
+    return hashlib.blake2b(_recipe.to_bytes(rec), digest_size=16).hexdigest()
 
 
 def _remove(path: str) -> None:
@@ -1822,6 +2177,15 @@ class Handler(BaseHTTPRequestHandler):
             body = details["json"].encode("utf-8")
             self._send(200, body, "application/json; charset=utf-8",
                        {"Content-Disposition": _disposition(name + ".json")})
+        else:
+            raise WebError(405, "Not allowed.")
+
+    def _api_searches(self, app: App, method: str, rest: List[str], query: Dict[str, str]) -> None:
+        if not rest and method == "GET":
+            self._json(200, {"searches": app.kept_searches()})
+        elif len(rest) == 1 and method == "DELETE":
+            app.delete_search(rest[0])
+            self._json(200, {"ok": True})
         else:
             raise WebError(405, "Not allowed.")
 

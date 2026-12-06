@@ -48,9 +48,9 @@ as the engine is ready.
 |-----|-------------------|
 | **Compress** | Drop one file. You get a `.pz` file to download, the size before and after, and a chart of what gzip, bzip2 and xz (and zstd and brotli, if their Python packages are installed) make of the same file. With *Check the result* ticked - the default - the file is only offered after it has been unpacked again and compared with the original. |
 | **Unpack** | Drop a `.pz` file and download the original. The page shows what is inside the file before you start. |
-| **Compare** | Drop several files. Every compressor runs on every file at its strongest setting; you get a table with all sizes in bytes and a chart of the totals. Each PuffinZip result is unpacked and compared with the original before it counts. |
-| **Evolve** | Drop a handful of files of the kind you want to compress, say how many minutes the search may take, and start it. A chart shows the size of your samples with the best recipe found so far. At the end the best recipes are put to the test: your samples are compressed as files, with each of them and with what you would use otherwise (*Automatic* and the built-in models). Only a recipe that beats all of those is saved under the name you gave; then it can be chosen under *Compress → Options → Model*. |
-| **Models** | The built-in models and your own: what each is for, how fast it is on your computer, and what is inside it. Models can be saved as a file, deleted, and added from a file (for example `best.json` written by `puffinzip evolve`). |
+| **Compare** | Drop several files. Every compressor runs on every file at its strongest setting; you get a table with all sizes in bytes and a chart of the totals. Each PuffinZip result is unpacked and compared with the original before it counts. Under *Model* you can choose another model than *Automatic* - one of your own, for example; then *Automatic* is measured beside it (unless you untick that), so you see at once whether your model pays off. |
+| **Evolve** | Drop a handful of files of the kind you want to compress, say how many minutes the search may take, and start it. Under *What to do* you start a new search or continue one that is kept from before; *Population* is how many recipes the search keeps and breeds from (8 unless you change it). One chart shows the size of your samples with the best recipe found so far, a second one the population generation by generation: its best recipe, its average, and the range from its best to its worst. Below them are the population itself and the way from a starting model to the best recipe, change by change. At the end the best recipes are put to the test: your samples are compressed as files, with each of them and with what you would use otherwise (*Automatic* and the built-in models). Only a recipe that beats all of those is saved under the name you gave; then it can be chosen under *Compress → Options → Model*. The search itself is kept too: *Continue this search* goes on with it, see *Continuing a search* below. |
+| **Models** | The built-in models and your own: what each is for, how fast it is on your computer, and what is inside it. Models can be saved as a file, deleted, and added from a file (for example `best.json` written by `puffinzip evolve`). *Benchmark* measures a model on files of your choice, with *Automatic* beside it; *Train further* lets the search go on from a model of your own. Below the models are the searches that can be continued, to continue or to delete. |
 | **Files** | Everything the page currently keeps - what you gave it and what it made - to download or remove. |
 | **Help** | The short version of this document. |
 
@@ -89,7 +89,9 @@ value.
   "primer"), and a file that no model makes smaller is stored as it is. Only a
   recipe that beats every alternative on the files is saved - and it is the
   one that does best on the files, which is not always the one the search
-  rated best.
+  rated best. The chart of the generations, the population and the way to the
+  best recipe show what the search itself goes by: the content of your samples
+  alone, without what a model of your own adds to every file.
 - **Both are measured on your samples**, the same data the search learned
   from. On files it has not seen the gain is usually smaller. To find out what
   a new model is worth, compare it on other files of the same kind:
@@ -111,11 +113,14 @@ value.
   <img src="assets/puffinzip-web-evolve.png" alt="The Evolve tab after a search of three minutes on the source folders of this project, packed with tar: the tiles show what the samples take as compressed files with the new model and with Automatic, and a step chart shows the best size found so far over time" width="820">
 </p>
 
-The search changes the built-in recipes a little at random, measures every
-change on your samples, and keeps what makes them smaller. At the end it
-compresses your samples as files - with its best three recipes, with
-*Automatic*, and with each built-in model it started from - and saves the
-best recipe only if it beats all of the others.
+The search keeps a *population* of recipes - at first the built-in ones. Again
+and again it picks the better of two of them at random, changes it a little
+(now and then it gives it models of a second one instead), and measures the
+new recipe on your samples. If the new recipe beats the worst member of the
+population, it takes that one's place. Every *population* new recipes make a
+*generation*. At the end the search compresses your samples as files - with
+its best three recipes, with *Automatic*, and with each built-in model it
+started from - and saves the best recipe only if it beats all of the others.
 
 Do not expect much from a short search on ordinary files. The built-in models
 are themselves the result of long searches on text, source code and binary
@@ -154,11 +159,51 @@ of PuffinZip - the model does not have to be sent along.
 
 Your models are kept in `~/.local/share/puffinzip/models` (on Windows in
 `%LOCALAPPDATA%\puffinzip\models`, on macOS in
-`~/Library/Application Support/puffinzip/models`). `--data-dir FOLDER` or the
-environment variable `PUFFINZIP_HOME` choose another place: the models are
-then in `FOLDER/models`. They are ordinary text files and also work on the
-command line:
-`puffinzip compress --recipe ~/.local/share/puffinzip/models/NAME.json FILE`.
+`~/Library/Application Support/puffinzip/models`), the searches that can be
+continued next to them, in `searches`. `--data-dir FOLDER` or the environment
+variable `PUFFINZIP_HOME` choose another place: the models are then in
+`FOLDER/models`. They are ordinary text files and also work on the command
+line: `puffinzip compress --recipe ~/.local/share/puffinzip/models/NAME.json FILE`.
+
+## Continuing a search, and training a model further
+
+Every search is kept when it ends: its population, its family tree and where
+it stopped - never the content of your files. So a search of ten minutes
+today can become a search of hours over the week.
+
+- **With the same files it goes on exactly where it stopped**, as if it had
+  never been stopped (with the same version of PuffinZip). Choose the search
+  under *Evolve → What to do* - or press *Continue this search* when it ends,
+  or *Continue* on the Models tab -, drop the same files and press *Continue
+  the search*. The charts go on, and so does the count of generations.
+- **With other files it learns those.** It first measures its recipes on the
+  new samples - sizes on the old ones say nothing about the new ones - and
+  goes on from there. The charts begin anew.
+- **What stays as it was:** the models it started from (it still has to beat
+  them), *May become slower by*, the random seed, and how the samples are cut
+  from your files. The minutes and the population can be changed every time.
+- **The model it saved.** A search that is continued also has to beat the
+  model it saved before. If it does, the better model takes its place under
+  the same name; if not, the old one stays. A model that you have changed or
+  deleted since is left alone: a better result is then saved under a new name.
+- **A new search under the name of a kept one** asks first, and then replaces
+  the kept search (not the model that search saved). To keep both, give the
+  new search another name.
+- **Train further** (Models tab, for a model of your own) continues the search
+  that made the model, if it is kept. Otherwise it prepares a new search that
+  starts from the model, so that the result has to beat it.
+- **Benchmark** (Models tab) opens the Compare tab with that model chosen and
+  *Automatic* beside it: drop your files there to see what the model does for
+  them.
+
+Kept searches can be deleted on the Models tab; that does not touch the
+models. A long search keeps a few megabytes: it remembers the recipes it has
+tried (the last 250,000), so that it does not try one twice.
+
+On the command line it is the same: `puffinzip evolve FOLDER` keeps its search
+in `evolved/search.json` (next to `best.json`), `--continue` goes on with it,
+`--new` starts a new one in its place, and `--population N` sets the
+population.
 
 ## Is it safe?
 
@@ -214,7 +259,7 @@ puffinzip web [--port 8765] [--no-browser] [--data-dir FOLDER] [--max-upload-mb 
 |--------|---------|
 | `--port N` | The port to listen on. If it is taken, the next free one is used; `0` means any free port. |
 | `--no-browser` | Only print the link; do not open a browser. |
-| `--data-dir FOLDER` | Where PuffinZip keeps what it stores between runs: your own models, in `FOLDER/models`. |
+| `--data-dir FOLDER` | Where PuffinZip keeps what it stores between runs: your own models, in `FOLDER/models`, and the searches that can be continued, in `FOLDER/searches`. |
 | `--max-upload-mb MB` | The largest file the page accepts (2048 MiB unless you say otherwise). |
 | `--host ADDRESS` | The address to listen on, see above. |
 | `--verbose` | Print every request in the terminal. |
@@ -228,6 +273,8 @@ puffinzip web [--port 8765] [--no-browser] [--data-dir FOLDER] [--max-upload-mb 
 | "slow mode: Numba is missing" at the top | `pip install numba` inside the private environment, then start it again. Without Numba everything works, about a thousand times slower, and the search is switched off. |
 | A `.pz` file is refused with "more than 65536 frames" or "more than 64 different models" | No file that PuffinZip writes has that many parts, or more than one model of its own, so the file is damaged or was made to waste your computer's time and memory. If it really was joined from very many compressed files, the command line can read it: `puffinzip decompress --max-frames 0 FILE`. |
 | "Nothing better was found" after a search | That is the usual outcome for small files and short searches: the built-in models are themselves the result of long searches, and a model of your own has to earn the bytes it adds to every file. See *What a search can and cannot do*. |
+| "A search called NAME is kept from before" | You started a new search under the name of a kept one. Continue the kept search (*What to do*), let the new search take its place, or give the new one another name. |
+| "The search NAME cannot be continued: ..." | Its file is damaged, or was written by a newer version of PuffinZip. Delete it on the Models tab (your models are not affected) and start a new search. |
 | A folder cannot be dropped | PuffinZip compresses single files. Make one file of the folder first: `tar -cf folder.tar folder`. |
 | `puffinzip: command not found` | The private environment is not active in this terminal: `source .venv/bin/activate`. |
 
@@ -237,7 +284,7 @@ The server is [`puffinzip/webui.py`](../puffinzip/webui.py) (Python's standard
 library only) and the page is the three files in
 [`puffinzip/web/`](../puffinzip/web) (plain HTML, CSS and JavaScript, no build
 step). The page talks to the server with a small JSON interface (`/api/state`,
-`/api/files`, `/api/jobs`, `/api/models`), described at the top of
+`/api/files`, `/api/jobs`, `/api/models`, `/api/searches`), described at the top of
 `webui.py` together with the rules for who may use it. Every request to
 `/api/` carries the secret in the header `X-PuffinZip-Token`:
 

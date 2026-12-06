@@ -157,6 +157,12 @@
 
   const active = (job) => !!job && (job.state === 'queued' || job.state === 'running');
 
+  /** "a, b and c" - or "a, b and 3 more" when there are more than `most`. */
+  function listOf(names, most) {
+    if (most && names.length > most) return names.slice(0, most).join(', ') + ' and ' + (names.length - most) + ' more';
+    return names.length > 1 ? names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] : names.join('');
+  }
+
   // ---------------------------------------------------------------- talking to PuffinZip
 
   async function api(method, path, body, raw) {
@@ -904,6 +910,179 @@
         h('td', { text: p.note || '' })))));
   }
 
+  /**
+   * The population over the generations: its best recipe (the accent line), its average (a dashed gray line) and
+   * the range from its best to its worst member (a light band).  Made once, then given new rows with
+   * update(rows): [{generation, evaluations, best, mean, worst, tried, joined, improved}] in order.
+   */
+  function generationPlot() {
+    const box = h('div', { class: 'plot', tabindex: '0', role: 'img' });
+    let rows = [];
+    let inside = false;
+    let keys = false;
+    let stale = false;
+    let at = 0;
+    let point = () => {};
+    let mark = () => {};
+
+    const draw = () => {
+      if (rows.length < 2 || !box.isConnected) return;
+      stale = false;
+      const W = Math.max(320, box.clientWidth || 640);
+      const H = 250;
+      const unit = unitFor(Math.max(...rows.map((r) => r.worst)));
+      const first = rows[0].generation;
+      const last = rows[rows.length - 1];
+      const span = Math.max(1, last.generation - first);
+      let lo = Math.min(...rows.map((r) => r.best)) / unit.size;
+      let hi = Math.max(...rows.map((r) => r.worst)) / unit.size;
+      if (hi - lo < 1e-9) {
+        const pad = unit.size === 1 ? Math.max(1, Math.round(hi * 0.005)) : Math.max(0.01, hi * 0.005);
+        hi += pad;
+        lo = Math.max(0, lo - pad);
+      }
+      const step = niceStep(hi - lo, 4, unit.size === 1);
+      lo = Math.floor(lo / step + 1e-9) * step;
+      hi = Math.ceil(hi / step - 1e-9) * step;
+      let digits = 0;
+      while (digits < 4 && Math.abs(step * Math.pow(10, digits) - Math.round(step * Math.pow(10, digits))) > 1e-9) digits += 1;
+      const label = (v) => (digits ? v.toFixed(digits) : num(v));
+      const ticks = [];
+      for (let i = 0; i <= Math.round((hi - lo) / step); i += 1) ticks.push(lo + i * step);
+      const m = { left: 14 + 7.2 * Math.max(...ticks.map((v) => label(v).length)), right: 118, top: 14, bottom: 30 };
+      const pw = W - m.left - m.right;
+      const ph = H - m.top - m.bottom;
+      const X = (gen) => m.left + pw * ((gen - first) / span);
+      const Y = (b) => m.top + ph * (1 - (b / unit.size - lo) / (hi - lo));
+      const g = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, height: H, 'aria-hidden': 'true' });
+      for (const v of ticks) {
+        const y = m.top + ph * (1 - (v - lo) / (hi - lo));
+        g.append(svg('line', { class: v === lo ? 'axis' : 'grid', x1: m.left, x2: m.left + pw, y1: y, y2: y }),
+          svg('text', { class: 'tick', x: m.left - 8, y: y + 4, 'text-anchor': 'end', text: label(v) }));
+      }
+      const gs = niceStep(span, 6, true);
+      for (let gen = Math.ceil(first / gs) * gs; gen <= last.generation + 1e-9; gen += gs) {
+        g.append(svg('text', { class: 'tick', x: X(gen), y: H - 8, 'text-anchor': gen === first ? 'start' : 'middle', text: String(gen) }));
+      }
+      const line = (key) => rows.map((r, i) => (i ? 'L' : 'M') + X(r.generation).toFixed(1) + ' ' + Y(r[key]).toFixed(1)).join('');
+      const band = line('worst') + rows.slice().reverse().map((r) => 'L' + X(r.generation).toFixed(1) + ' ' + Y(r.best).toFixed(1)).join('') + 'Z';
+      // the two labels at the end must not sit on each other
+      let yBest = Y(last.best) + 4;
+      let yMean = Y(last.mean) + 4;
+      if (Math.abs(yMean - yBest) < 15) {
+        const mid = (yBest + yMean) / 2;
+        yBest = mid + 7.5;
+        yMean = mid - 7.5;
+      }
+      const cross = svg('line', { class: 'cross', y1: m.top, y2: m.top + ph, visibility: 'hidden' });
+      const dot = svg('circle', { class: 'dot', r: 5, visibility: 'hidden' });
+      g.append(svg('path', { class: 'band', d: band }), cross,
+        svg('path', { class: 'series quiet', d: line('mean') }),
+        svg('path', { class: 'series', d: line('best') }),
+        svg('circle', { class: 'dot', cx: X(last.generation), cy: Y(last.best), r: 5 }),
+        svg('text', { class: 'end-label', x: X(last.generation) + 10, y: yBest, text: 'best ' + bytes(last.best) }),
+        svg('text', { class: 'end-label quiet', x: X(last.generation) + 10, y: yMean, text: 'average' }),
+        dot);
+      mark = (on) => {
+        cross.setAttribute('visibility', on ? 'visible' : 'hidden');
+        dot.setAttribute('visibility', on ? 'visible' : 'hidden');
+      };
+      point = (i) => {
+        at = Math.max(0, Math.min(rows.length - 1, i));
+        const r = rows[at];
+        cross.setAttribute('x1', X(r.generation));
+        cross.setAttribute('x2', X(r.generation));
+        dot.setAttribute('cx', X(r.generation));
+        dot.setAttribute('cy', Y(r.best));
+        mark(true);
+        const b = box.getBoundingClientRect();
+        showTip(b.left + X(r.generation), b.top + Y(r.best), {
+          value: 'Generation ' + r.generation, name: 'best ' + num(r.best) + ' bytes', accent: true,
+          more: 'average ' + num(r.mean) + ' · worst ' + num(r.worst) + ' · ' + num(r.evaluations) + ' recipes tried in all' +
+            (r.generation > first || at ? ' · of its ' + r.tried + ' new recipes ' + r.joined + ' joined the population' : ''),
+        });
+      };
+      const hit = svg('rect', { class: 'hit', x: m.left, y: m.top, width: pw + m.right, height: ph });
+      hit.addEventListener('pointermove', (e) => {
+        const gen = first + ((e.clientX - box.getBoundingClientRect().left - m.left) / pw) * span;
+        let nearest = 0;
+        for (let i = 1; i < rows.length; i += 1) {
+          if (Math.abs(rows[i].generation - gen) < Math.abs(rows[nearest].generation - gen)) nearest = i;
+        }
+        inside = true;
+        point(nearest);
+      });
+      hit.addEventListener('pointerleave', () => { if (!keys) leave(); });
+      g.append(hit);
+      box.replaceChildren(g);
+      const change = last.best < rows[0].best ? 'down from ' + num(rows[0].best) + ' bytes'
+        : last.best > rows[0].best ? 'up from ' + num(rows[0].best) + ' bytes' : 'as many as';
+      box.setAttribute('aria-label', 'Line chart of the population over ' + rows.length + ' generations. The best recipe needs ' +
+        num(last.best) + ' bytes for the content of the samples in generation ' + last.generation + ', ' + change + ' in generation ' +
+        first + '; the average of the population is ' + num(last.mean) + ' bytes. The arrow keys step through the generations; the same ' +
+        'numbers are in the table view.');
+    };
+
+    const leave = () => {
+      inside = false;
+      keys = false;
+      mark(false);
+      hideTip();
+      if (stale) draw();
+    };
+    box.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { leave(); return; }
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      point(inside ? at + (e.key === 'ArrowRight' ? 1 : -1) : rows.length - 1);
+      inside = true;
+      keys = true;
+    });
+    box.addEventListener('focus', () => {
+      if (rows.length > 1 && box.matches(':focus-visible')) { inside = true; keys = true; point(rows.length - 1); }
+    });
+    box.addEventListener('blur', leave);
+    box.update = (newRows) => {
+      rows = newRows;
+      if (inside) stale = true; else draw();
+    };
+    box._draw = () => { if (!inside) draw(); };
+    return box;
+  }
+
+  function generationLegend() {
+    return h('div', { class: 'legend', 'aria-hidden': 'true' },
+      h('span', { class: 'legend-item' }, h('span', { class: 'key line' }), 'best recipe'),
+      h('span', { class: 'legend-item' }, h('span', { class: 'key line quiet' }), 'average of the population'),
+      h('span', { class: 'legend-item' }, h('span', { class: 'key band' }), 'from its best to its worst recipe'));
+  }
+
+  function generationTable(rows) {
+    return h('table', {},
+      h('thead', {}, h('tr', {}, h('th', { class: 'num', text: 'Generation' }), h('th', { class: 'num', text: 'Recipes tried' }),
+        h('th', { class: 'num', text: 'Best' }), h('th', { class: 'num', text: 'Average' }), h('th', { class: 'num', text: 'Worst' }),
+        h('th', { class: 'num', text: 'New recipes that joined' }), h('th', { text: 'A new best?' }))),
+      h('tbody', {}, rows.map((r, i) => h('tr', {},
+        h('td', { class: 'num', text: String(r.generation) }),
+        h('td', { class: 'num', text: num(r.evaluations) }),
+        h('td', { class: 'num', text: num(r.best) }),
+        h('td', { class: 'num', text: num(r.mean) }),
+        h('td', { class: 'num', text: num(r.worst) }),
+        h('td', { class: 'num', text: i ? r.joined + ' of ' + r.tried : '–' }),
+        h('td', { text: i && r.improved ? 'yes' : '' })))));
+  }
+
+  /** What a recipe of the search is, in words: a starting model, or a change of another recipe. */
+  function changeText(note) {
+    note = note || '';
+    return note.startsWith('seed ') ? 'the starting model “' + note.slice(5) + '”' : note;
+  }
+
+  function madeFrom(m) {
+    if (!m.parents.length) return 'a starting model';
+    return '#' + m.parents[0] + (m.parents.length > 1 ? ', with models of #' + m.parents[1] : '');
+  }
+
   addEventListener('resize', () => { for (const el of document.querySelectorAll('.plot')) if (el._draw) el._draw(); });
 
   // ---------------------------------------------------------------- tab: compress
@@ -1051,14 +1230,26 @@
 
   // ---------------------------------------------------------------- tab: compare
 
+  /** The name of a model as the page shows it, from its id ("saved:name", a built-in name, or "auto"). */
+  function modelName(id) {
+    const model = S.state.models.find((m) => m.id === id);
+    return model ? model.name : String(id || '').replace(/^saved:/, '');
+  }
+
   function renderCompare(force) {
     const files = chosen($('compare-files'), 'compare');
     const job = jobOf('compare');
     modelOptions($('compare-model'), 'auto');
+    const chosenModel = $('compare-model').value || 'auto';
+    const model = S.state.models.find((m) => m.id === chosenModel);
+    $('compare-model-hint').textContent = model ? model.description : '';
+    $('compare-auto-row').hidden = chosenModel === 'auto';
+    const withAuto = chosenModel !== 'auto' && $('compare-auto').checked;
     const busy = active(job) || S.sending.compare.length > 0;
     $('compare-go').disabled = !files.length || busy;
     const effort = Number($('compare-effort').value);
-    const t = busy ? 0 : files.reduce((sum, f) => sum + estimate(f.size, effort, true, true, $('compare-model').value), 0);
+    const t = busy ? 0 : files.reduce((sum, f) => sum + estimate(f.size, effort, true, true, chosenModel) +
+      (withAuto ? estimate(f.size, effort, true, false, 'auto') : 0), 0);
     $('compare-estimate').textContent = t >= 4 ? 'This will take about ' + about(t) + ' on this computer.' : '';
     const res = job && job.result;
     progress($('compare-progress'), job, 'Stop', res && res.rows && res.rows.length
@@ -1068,6 +1259,8 @@
     if (force) el._key = null;
     put(el, [job.id, job.state, res, S.table.compare], () => {
       const tools = res.tools;
+      const auto = !!res.also_auto;                    // a model of one's own, with Automatic beside it
+      const ourName = res.model && res.model !== 'auto' ? 'PuffinZip with “' + modelName(res.model) + '”' : 'PuffinZip';
       const versus = (ours, row) => {
         const best = Math.min(...tools.map((t) => row[t.key].size));
         if (!best) return '–';
@@ -1075,34 +1268,45 @@
         if (diff === 0) return 'equal';
         return (diff > 0 ? '+' : '−') + Math.abs(diff).toFixed(Math.abs(diff) < 0.095 ? 2 : 1) + ' %';
       };
-      const line = (name, size, ours, others, cls) => {
-        const least = Math.min(ours, ...tools.map((t) => others[t.key].size));
+      const line = (name, size, ours, others, cls, autoSize) => {
+        const least = Math.min(ours, ...(auto ? [autoSize] : []), ...tools.map((t) => others[t.key].size));
         return h('tr', { class: cls || '' },
           h('td', { class: 'name', title: name, text: name }),
           h('td', { class: 'num', text: num(size) }),
           h('td', { class: 'num ours' + (ours === least ? ' best' : ''), text: num(ours) }),
           h('td', { class: 'num ours', text: versus(ours, others) }),
+          auto && h('td', { class: 'num' + (autoSize === least ? ' best' : ''), text: num(autoSize) }),
           tools.map((t) => h('td', { class: 'num' + (others[t.key].size === least ? ' best' : ''), text: num(others[t.key].size) })));
       };
       const table = h('div', { class: 'table-wrap' }, h('table', { class: 'marks' },
         h('thead', {}, h('tr', {}, h('th', { text: 'File' }), h('th', { class: 'num', text: 'Original' }),
-          h('th', { class: 'num ours', text: 'PuffinZip' }),
-          h('th', { class: 'num ours', title: 'PuffinZip against the best of the others for this file', text: 'vs. best other' }),
+          h('th', { class: 'num ours', text: ourName }),
+          h('th', { class: 'num ours', title: 'PuffinZip against the best of the other compressors for this file', text: 'vs. best other' }),
+          auto && h('th', { class: 'num', text: 'PuffinZip Automatic' }),
           tools.map((t) => h('th', { class: 'num', text: t.label })))),
         h('tbody', {},
-          res.rows.map((r) => line(r.name, r.size, r.puffinzip.size, r.baselines)),
-          res.totals && res.rows.length > 1 ? line('Total', res.totals.size, res.totals.puffinzip, res.totals.baselines, 'total') : null)));
+          res.rows.map((r) => line(r.name, r.size, r.puffinzip.size, r.baselines, '', r.auto && r.auto.size)),
+          res.totals && res.rows.length > 1
+            ? line('Total', res.totals.size, res.totals.puffinzip, res.totals.baselines, 'total', res.totals.auto && res.totals.auto.size) : null)));
       const parts = [h('div', { class: 'result-head' },
         h('h2', { text: active(job) ? 'Results so far (' + res.rows.length + ' of ' + res.files + ' files)'
           : job.state === 'cancelled' ? 'Results (stopped after ' + res.rows.length + ' of ' + res.files + ' files)' : 'Results' })),
       table,
-      h('p', { class: 'muted', text: 'Sizes in bytes; the smallest in each row is marked ◀. A minus under “vs. best other” means PuffinZip’s file is that much smaller.' })];
+      h('p', { class: 'muted', text: 'Sizes in bytes; the smallest in each row is marked ◀. A minus under “vs. best other” means PuffinZip’s file is that much smaller than with the best of the other compressors.' })];
       if (res.totals) {
         const tot = res.totals;
-        const rows = [{ name: 'PuffinZip', size: tot.puffinzip, seconds: tot.seconds, accent: true }]
+        const rows = [{ name: ourName, size: tot.puffinzip, seconds: tot.seconds, accent: true }]
+          .concat(auto && tot.auto ? [{ name: 'PuffinZip Automatic', size: tot.auto.size, seconds: tot.auto.seconds }] : [])
           .concat(tools.map((t) => ({ name: t.label, size: tot.baselines[t.key].size, seconds: tot.baselines[t.key].seconds })));
         const n = res.rows.length;
-        const caption = verdict(rows[0], rows.slice(1), n > 1 ? 'files are together' : 'file is') + ' ' +
+        let mine = '';
+        if (auto && tot.auto) {
+          const diff = 100 * (1 - tot.puffinzip / tot.auto.size);
+          mine = 'With “' + modelName(res.model) + '” ' + (n > 1 ? 'the files are together ' : 'the file is ') +
+            (diff > 0 ? pct(diff, 2) + ' smaller than' : diff < 0 ? pct(-diff, 2) + ' larger than' : 'exactly as large as') +
+            ' with Automatic' + (n > 1 ? '; ' + tot.auto.wins + ' of the ' + n + ' files came out smaller, ' + tot.auto.losses + ' larger' : '') + '. ';
+        }
+        const caption = mine + verdict(rows[0], rows.slice(auto && tot.auto ? 2 : 1), n > 1 ? 'files are together' : 'file is') + ' ' +
           (n > 1 ? 'PuffinZip made the smallest file for ' + tot.wins_all + ' of the ' + n + ' files. ' : '') +
           'PuffinZip took ' + secs(tot.seconds) + ' in total; every one of its results was unpacked again and compared with the original.';
         parts.push(figure('compare', n > 1 ? 'All ' + n + ' files together' : 'Size after compression', 'in bytes – shorter bars are better',
@@ -1125,11 +1329,123 @@
           : 'It needs Numba, which is not installed here. Install it with "pip install numba" and start PuffinZip again.');
     }
     modelOptions($('evolve-start'), 'all');
+    searchOptions($('evolve-what'));
+    const going = continuing();
+    $('evolve-name-row').hidden = !!going;
+    $('evolve-start-row').hidden = !!going;
+    $('evolve-options').hidden = !!going;
+    $('evolve-what-hint').textContent = going ? keptText(going)
+      : 'Every search is kept when it ends, so that it can be continued later – also with other files.';
     const busy = active(job) || S.sending.evolve.length > 0;
-    $('evolve-go').disabled = !can || !files.length || busy;
+    $('evolve-go').disabled = !can || !files.length || busy || !!(going && going.busy);
+    $('evolve-go').textContent = going ? 'Continue the search' : 'Start the search';
     $('evolve-estimate').textContent = files.length && !busy ? 'The search uses all processor cores for as long as you said.' : '';
     progress($('evolve-progress'), job, 'Stop and keep the best so far', 'Stopped before the search began.');
     evolveResult($('evolve-result'), job, force);
+  }
+
+  // ---------------------------------------------------------------- searches that can be continued
+
+  const keptSearch = (name) => ((S.state && S.state.searches) || []).find((k) => k.name === name && !k.broken) || null;
+
+  /** The choice "a new search, or continue one of the kept searches". */
+  function searchOptions(select) {
+    const usable = (S.state.searches || []).filter((k) => !k.broken);
+    const key = JSON.stringify(usable.map((k) => [k.name, k.generation, k.evaluations, k.busy]));
+    if (select._key === key) return;
+    select._key = key;
+    const keep = select.value;
+    const out = [h('option', { value: '', text: 'Start a new search' })];
+    if (usable.length) {
+      out.push(h('optgroup', { label: 'Continue a kept search' }, usable.map((k) => h('option', {
+        value: 'continue:' + k.name, disabled: k.busy,
+        text: 'Continue “' + k.name + '” – generation ' + num(k.generation) + ', ' + num(k.evaluations) + ' recipes tried' +
+          (k.busy ? ' (running)' : ''),
+      }))));
+    }
+    select.replaceChildren(...out);
+    select.value = [...select.options].some((o) => o.value === keep && !o.disabled) ? keep : '';
+  }
+
+  /** The kept search that "What to do" says to continue, or null for a new search. */
+  function continuing() {
+    const value = $('evolve-what').value || '';
+    return value.startsWith('continue:') ? keptSearch(value.slice(9)) : null;
+  }
+
+  function keptText(k) {
+    const from = k.start && k.start.length ? listOf(k.start.map(modelName)) : 'the built-in models';
+    return 'Generation ' + num(k.generation) + ', ' + num(k.evaluations) + ' recipes tried in ' + secs(k.seconds) + ' so far' +
+      (k.files && k.files.length ? ', on ' + listOf(k.files, 4) : '') + '; it started from ' + from + '. With the same files it ' +
+      'goes on exactly where it stopped; with other files it first measures its recipes on those.' +
+      (k.model ? ' A better model takes the place of “' + k.model + '”, the one it saved.' : '');
+  }
+
+  /** "What to do" was changed: a search that is continued keeps its population unless it is changed here. */
+  function chooseWhat() {
+    const going = continuing();
+    if (going) $('evolve-population').value = String(going.population);
+    render();
+  }
+
+  function continueSearch(name) {
+    show('evolve');
+    const what = $('evolve-what');
+    searchOptions(what);
+    if ([...what.options].some((o) => o.value === 'continue:' + name && !o.disabled)) {
+      what.value = 'continue:' + name;
+      chooseWhat();
+      if (!S.sel.evolve.length) say('Choose the sample files – the same ones to go on exactly where the search stopped – and continue the search.', 'info');
+    }
+    what.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  /** A name that no model and no kept search has yet. */
+  function freeName(base) {
+    base = base.slice(0, 40);
+    const taken = (n) => S.state.models.some((m) => m.name === n) || (S.state.searches || []).some((k) => k.name === n);
+    if (!taken(base)) return base;
+    for (let i = 2; i < 1000; i += 1) {
+      const name = base.slice(0, 35) + '-' + i;
+      if (!taken(name)) return name;
+    }
+    return base;
+  }
+
+  /** Go on with a model of one's own: continue the search that made it, if it is kept; else a new search from it. */
+  function trainFurther(m) {
+    const kept = (S.state.searches || []).find((k) => !k.broken && !k.busy && k.model === m.name);
+    if (kept) { continueSearch(kept.name); return; }
+    show('evolve');
+    const what = $('evolve-what');
+    searchOptions(what);
+    what.value = '';
+    const start = $('evolve-start');
+    modelOptions(start, 'all');
+    start.value = m.id;
+    $('evolve-name').value = freeName(m.name + '-more');
+    render();
+    say('The search will start from your model “' + m.name + '” and train it further on the sample files you choose here.', 'info');
+    start.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  /** Measure a model on files of one's own: the Compare tab, with that model - and Automatic beside it. */
+  function benchmark(m) {
+    show('compare');
+    const select = $('compare-model');
+    modelOptions(select, 'auto');
+    if ([...select.options].some((o) => o.value === m.id)) select.value = m.id;
+    $('compare-auto').checked = true;
+    render();
+    if (!S.sel.compare.length) say('Choose the files to test “' + m.name + '” on, then start the comparison.', 'info');
+  }
+
+  async function deleteSearch(k, event) {
+    await keyReleased(event);
+    if (!confirm('Delete the kept search "' + k.name + '"? It cannot be continued afterwards.' +
+      (k.model ? ' Its model "' + k.model + '" stays.' : ''))) return;
+    await attempt(() => api('DELETE', '/api/searches/' + encodeURIComponent(k.name)));
+    refresh();
   }
 
   /** What the gain of a search is measured against, in the words the page uses for it. */
@@ -1150,6 +1466,10 @@
   function rival(real) {
     const name = real.seed_name || 'the starting model';
     if (real.versus === 'auto') return { than: 'Automatic', label: 'With Automatic', column: 'With Automatic', sub: '' };
+    if (real.versus === 'before') {
+      return { than: '“' + name + '”, the model this search saved before', label: 'With the model it saved before',
+        column: 'With “' + name + '”', sub: name };
+    }
     if (real.versus === 'builtin') {
       return { than: 'the built-in model “' + name + '”', label: 'With the best built-in model', column: 'With “' + name + '”', sub: name };
     }
@@ -1168,13 +1488,16 @@
     }
     if (el._job !== job.id) {
       el._job = job.id;
-      const P = { head: h('div', {}), tiles: h('div', {}), fig: h('div', {}), samples: h('div', {}), recipe: h('div', {}),
-        log: h('pre', { class: 'log' }), plot: historyPlot() };
+      const P = { head: h('div', {}), tiles: h('div', {}), fig: h('div', {}), gens: h('div', { class: 'fig-gap' }), samples: h('div', {}),
+        team: h('div', {}), way: h('div', {}), recipe: h('div', {}), log: h('pre', { class: 'log' }), plot: historyPlot(),
+        genPlot: generationPlot() };
       P.samplesBox = h('details', { class: 'options' }, h('summary', {}), P.samples);
+      P.teamBox = h('details', { class: 'options', hidden: true }, h('summary', {}), P.team);
+      P.wayBox = h('details', { class: 'options', hidden: true }, h('summary', { text: 'How the best recipe came about' }), P.way);
       P.recipeBox = h('details', { class: 'options', hidden: true }, h('summary', { text: 'What is in the new model' }), P.recipe);
       P.logBox = h('details', { class: 'options', hidden: true }, h('summary', { text: 'Log of the search' }), P.log);
       el._parts = P;
-      el.replaceChildren(h('div', { class: 'card' }, P.head, P.tiles, P.fig, P.samplesBox, P.recipeBox, P.logBox));
+      el.replaceChildren(h('div', { class: 'card' }, P.head, P.tiles, P.fig, P.gens, P.samplesBox, P.teamBox, P.wayBox, P.recipeBox, P.logBox));
     }
     const P = el._parts;
     const points = res.history;
@@ -1191,17 +1514,24 @@
     const whyNot = res.unchecked === 'failed' ? 'that last step failed (see the log of the search)'
       : 'the search was stopped before that last step had finished';
 
-    put(P.head, [!!res.finished, res.saved, res.model, res.stopped_early, res.cost, best, seed, res.carried, res.found, Y, real, res.unchecked], () => {
-      if (!res.finished) return h('div', { class: 'result-head' }, h('h2', { text: 'The search so far' }));
+    const kept = res.finished && res.kept && !active(job) ? res.kept : null;
+    put(P.head, [!!res.finished, res.saved, res.replaced, res.model, res.stopped_early, res.cost, best, seed, res.carried, res.found, Y, real,
+      res.unchecked, kept], () => {
+      if (!res.finished) {
+        return h('div', { class: 'result-head' }, h('h2', { text: res.resumed ? 'The search so far (continued)' : 'The search so far' }));
+      }
       const head = h('div', { class: 'result-head' },
-        h('h2', { text: res.saved ? 'Your model “' + res.saved + '” is ready' : 'Nothing better was found' }),
-        res.saved && h('button', { class: 'btn primary', type: 'button', text: 'Compress a file with it', onclick: () => {
-          show('compress');
-          const select = $('compress-model');
-          if ([...select.options].some((o) => o.value === res.model)) select.value = res.model;
-          document.querySelector('#panel-compress details').open = true;
-          render();
-        } }));
+        h('h2', { text: res.saved ? 'Your model “' + res.saved + '” ' + (res.replaced ? 'got better' : 'is ready') : 'Nothing better was found' }),
+        h('div', { class: 'head-actions' },
+          kept && h('button', { class: 'btn', type: 'button', 'data-k': 'go-on', text: 'Continue this search',
+            title: 'Generation ' + kept.generation + ', ' + num(kept.evaluations) + ' recipes tried', onclick: () => continueSearch(kept.name) }),
+          res.saved && h('button', { class: 'btn primary', type: 'button', text: 'Compress a file with it', onclick: () => {
+            show('compress');
+            const select = $('compress-model');
+            if ([...select.options].some((o) => o.value === res.model)) select.value = res.model;
+            document.querySelector('#panel-compress details').open = true;
+            render();
+          } })));
       const early = res.stopped_early ? ' The search was stopped early; a longer one may find more.' : '';
       const more = ' A longer search, or more or larger sample files of the same kind, may help.';
       if (!res.saved && real) {
@@ -1272,12 +1602,77 @@
     if (force) P.fig._key = null;
     put(P.fig, [asTable, unit.name, asTable ? points : null], () => figure('evolve',
       'The search’s own measure: the samples with the best recipe so far',
-      'in ' + unit.name + ' – lower is better; along the bottom the time since the start (minutes:seconds)',
+      'in ' + unit.name + ', counting what a model of your own adds to every file – lower is better; along the bottom the time ' +
+      'since the start (minutes:seconds)',
       () => P.plot, () => historyTable(points),
       'The line steps down each time a changed recipe makes the content of the samples smaller – counting the bytes that a model ' +
       'of your own adds to every file it compresses. Most changes do not help and leave no trace here. This is the search’s own ' +
       'measure; at the end its best recipes are put to the test by compressing your samples as files, and only that decides.'));
     if (!asTable) P.plot.update(points, now, Y.short);
+
+    // the population, generation by generation
+    const gens = res.generations || [];
+    if (gens.length > 1) {
+      const gUnit = unitFor(Math.max(...gens.map((r) => r.worst)));
+      const gTable = !!S.table.generations;
+      if (force) P.gens._key = null;
+      put(P.gens, [gTable, gUnit.name, gTable ? gens : null, job.params.population], () => figure('generations',
+        'The population, generation by generation',
+        'the content of your samples, in ' + gUnit.name + ' – lower is better; along the bottom the generation',
+        () => [generationLegend(), P.genPlot], () => generationTable(gens),
+        'A generation is ' + (job.params.population || '') + ' new recipes, each made from one of the population by a small change. ' +
+        'A new recipe joins the population when it beats its worst member, which then leaves. The line of the best recipe ' +
+        'steps down whenever a generation brings a new best; the band shows how far apart the population is. These are the ' +
+        'sizes the search goes by: the content of your samples, without what a model of your own adds to every file it compresses ' +
+        '(a few hundred bytes; the chart above and the result count that).'));
+      if (!gTable) P.genPlot.update(gens);
+    } else {
+      put(P.gens, null, () => null);
+    }
+
+    // who is in the population now, and the way to the best recipe
+    const team = res.population || [];
+    P.teamBox.hidden = !team.length;
+    P.teamBox.firstChild.textContent = 'The population ' + (res.finished ? 'at the end' : 'now') + ' (' + team.length + ' recipes)';
+    put(P.team, team, () => team.length && h('div', {},
+      h('div', { class: 'table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', { class: 'num', text: 'Recipe' }), h('th', { class: 'num', text: 'Bytes' }),
+          h('th', { class: 'num', text: 'vs. the best' }), h('th', { class: 'num', text: 'Made in generation' }),
+          h('th', { text: 'Made from' }), h('th', { text: 'What was changed' }))),
+        h('tbody', {}, team.map((m, i) => h('tr', {},
+          h('td', { class: 'num', text: '#' + m.id }),
+          h('td', { class: 'num', text: num(m.bytes) }),
+          h('td', { class: 'num', text: i ? '+' + pct(100 * (m.bytes / team[0].bytes - 1), 2) : 'the best' }),
+          h('td', { class: 'num', text: String(m.born) }),
+          h('td', { text: madeFrom(m) }),
+          h('td', { class: 'note', text: changeText(m.note) })))))),
+      h('p', { class: 'muted', text: 'The recipes the search keeps and makes new ones from, best first. A new recipe is made from one ' +
+        'of them – the better of two picked at random – by a small change, or now and then by giving it models of a second one. ' +
+        'Bytes: the content of your samples, which the search goes by. As a model of your own, a recipe also adds a few hundred ' +
+        'bytes to every file it compresses; the result counts that.' })));
+
+    const way = res.lineage || [];
+    P.wayBox.hidden = way.length < 2;
+    put(P.way, [way, res.lineage_steps], () => way.length > 1 && h('div', {},
+      res.lineage_steps > way.length && h('p', { class: 'muted', text: 'The last ' + way.length + ' of ' + num(res.lineage_steps) + ' steps:' }),
+      h('div', { class: 'table-wrap' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', { class: 'num', text: 'Generation' }), h('th', { class: 'num', text: 'Recipe' }),
+          h('th', { text: 'What was changed' }), h('th', { class: 'num', text: 'Effect' }))),
+        h('tbody', {}, way.map((step, i) => {
+          const before = i ? way[i - 1] : null;
+          let effect = '–';
+          if (before && before.bytes && step.bytes !== null && step.bytes !== undefined) {
+            const diff = 100 * (step.bytes / before.bytes - 1);
+            effect = diff === 0 ? 'none' : (diff < 0 ? '−' : '+') + Math.abs(diff).toFixed(Math.abs(diff) < 0.0095 ? 3 : 2) + ' %';
+          }
+          return h('tr', {},
+            h('td', { class: 'num', text: String(step.born) }),
+            h('td', { class: 'num', text: '#' + step.id }),
+            h('td', { class: 'note', text: changeText(step.note) + (step.parents.length > 1 ? ' (with models of #' + step.parents[1] + ')' : '') }),
+            h('td', { class: 'num', text: effect }));
+        })))),
+      h('p', { class: 'muted', text: 'From a starting model to the best recipe, one change after the other. “Effect” is how much the ' +
+        'content of your samples grew (+) or shrank (−) with that change; – where a step was measured on other samples.' })));
 
     const samples = res.samples || [];
     P.samplesBox.firstChild.textContent = 'The samples (' + samples.length + ')';
@@ -1296,9 +1691,12 @@
     real ? h('p', { class: 'muted', text: 'Each sample compressed as a file, the way the Compress tab does it; sizes in bytes, the smaller ' +
       'one in each row is marked ◀.' + (real.tested > 1 ? ' The ' + real.tested + ' recipes that did best by the search’s own measure were ' +
         'compressed this way; the table shows the one that did best as files.' : '') +
-      (real.alternatives > 1 ? ' It is compared with the best of ' + (real.versus === 'start' ? 'the ' + real.alternatives +
-        ' models the search started from' : 'Automatic and the ' + (real.alternatives - 1) + ' built-in models the search started from') +
-        ', each used for all samples.' : '') +
+      (real.against && real.against.length > 1 ? ' It is compared with the best of ' + listOf(real.against.map((a) => (a.kind === 'before'
+        ? '“' + a.name + '” (the model this search saved before)' : a.kind === 'auto' ? 'Automatic' : '“' + a.name + '”'))) +
+        ', each used for all samples.'
+        : real.alternatives > 1 ? ' It is compared with the best of ' + (real.versus === 'start' ? 'the ' + real.alternatives +
+          ' models the search started from' : 'Automatic and the ' + (real.alternatives - 1) + ' built-in models the search started from') +
+          ', each used for all samples.' : '') +
       (res.carried ? ' A file compressed with a model of your own carries that model (' + num(res.carried) +
       ' bytes here); a sample that is a piece of a larger file is charged its share of them.' : '') })
       : res.sizes && res.carried ? h('p', { class: 'muted', text: 'The last column is the content alone. Compressed as a file of its own, each ' +
@@ -1329,6 +1727,10 @@
         h('td', { text: m.description }),
         h('td', { class: 'num', text: m.kind === 'auto' ? 'depends on the file' : m.speed ? (m.kind === 'saved' ? 'about ' : '') + bytes(m.speed) + '/s' : '–' }),
         h('td', { class: 'actions-cell' }, m.kind === 'auto' ? null : [
+          m.kind === 'saved' && S.state.engine.jit && h('button', { class: 'btn small', type: 'button', 'data-k': 'train:' + m.id, text: 'Train further',
+            title: 'Search on from this model, on sample files of your choice', onclick: () => trainFurther(m) }),
+          h('button', { class: 'btn small', type: 'button', 'data-k': 'bench:' + m.id, text: 'Benchmark',
+            title: 'Compress files of your choice with this model and compare', onclick: () => benchmark(m) }),
           h('button', { class: 'btn small', type: 'button', 'data-k': 'details:' + m.id, text: 'Details', onclick: () => showModel(m.id) }),
           h('a', { class: 'btn small', 'data-k': 'save:' + m.id, href: m.download, download: m.name + '.json', text: 'Save as file' }),
           m.kind === 'saved' && h('button', { class: 'btn small danger', type: 'button', 'data-k': 'delete:' + m.id, text: 'Delete',
@@ -1346,6 +1748,28 @@
       h('p', { class: 'muted', text: 'Each "model" line is one predictor and names what it looks at (for example byte(1) byte(2): the two ' +
         'bytes before; word: the letters of the current word). The mixers weigh the predictions against each other; the "apm" ' +
         'stages correct the result once more. docs/HOW_IT_WORKS.md explains this in plain words.' })));
+    renderSearches();
+  }
+
+  function renderSearches() {
+    const kept = S.state.searches || [];
+    put($('searches-list'), kept, () => (kept.length ? h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', { text: 'Search' }), h('th', { class: 'num', text: 'Generation' }),
+        h('th', { class: 'num', text: 'Recipes tried' }), h('th', { class: 'num', text: 'Time spent' }), h('th', { text: 'Trained on' }), h('th', {}))),
+      h('tbody', {}, kept.map((k) => h('tr', {},
+        h('td', {}, h('strong', { class: 'model-name', text: k.name }),
+          h('div', { class: 'muted', text: k.broken ? 'cannot be continued: ' + k.broken : k.busy ? 'running now'
+            : k.model ? 'its model: ' + k.model : 'no model saved yet' })),
+        h('td', { class: 'num', text: k.broken ? '–' : num(k.generation) }),
+        h('td', { class: 'num', text: k.broken ? '–' : num(k.evaluations) }),
+        h('td', { class: 'num', text: k.broken ? '–' : secs(k.seconds) }),
+        h('td', { class: 'name', title: k.broken ? '' : (k.files || []).join(', '), text: k.broken ? '' : listOf(k.files || [], 3) }),
+        h('td', { class: 'actions-cell' },
+          !k.broken && S.state.engine.jit && h('button', { class: 'btn small', type: 'button', 'data-k': 'continue:' + k.name, text: 'Continue',
+            disabled: k.busy, title: k.busy ? 'It is running' : '', onclick: () => continueSearch(k.name) }),
+          h('button', { class: 'btn small danger', type: 'button', 'data-k': 'forget:' + k.name, text: 'Delete', disabled: k.busy,
+            title: k.busy ? 'It is running' : '', onclick: (e) => deleteSearch(k, e) })))))))
+      : h('div', { class: 'empty', text: 'None yet. Every search started on the Evolve tab is kept here when it ends.' })));
   }
 
   async function showModel(id) {
@@ -1460,7 +1884,8 @@
       ]);
     }
     $('help-speed').textContent = engine.speed ? ' (this computer: about ' + bytes(engine.speed) + ' per second)' : '';
-    $('help-folders').textContent = 'Temporary folder: ' + S.state.folders.work + ' · your own models are kept in: ' + S.state.folders.models;
+    $('help-folders').textContent = 'Temporary folder: ' + S.state.folders.work + ' · your own models are kept in: ' + S.state.folders.models +
+      ' · searches that can be continued: ' + S.state.folders.searches;
   }
 
   function render(force) {
@@ -1505,9 +1930,11 @@
   addEventListener('dragover', (e) => e.preventDefault());
   addEventListener('drop', (e) => e.preventDefault());
   for (const el of document.querySelectorAll('.drop')) setupDrop(el);
-  for (const id of ['compress-model', 'compress-effort', 'compress-verify', 'compress-compare', 'compare-effort', 'unpack-weak']) {
+  for (const id of ['compress-model', 'compress-effort', 'compress-verify', 'compress-compare', 'compare-model', 'compare-auto',
+    'compare-effort', 'evolve-start', 'unpack-weak']) {
     $(id).addEventListener('change', () => render());
   }
+  $('evolve-what').addEventListener('change', chooseWhat);
 
   $('compress-go').addEventListener('click', () => {
     if (!S.sel.compress) return;
@@ -1526,22 +1953,38 @@
 
   $('compare-go').addEventListener('click', () => {
     if (!S.sel.compare.length) return;
-    startJob('compare', { files: S.sel.compare, model: $('compare-model').value || 'auto', effort: Number($('compare-effort').value) });
+    const model = $('compare-model').value || 'auto';
+    startJob('compare', {
+      files: S.sel.compare, model, effort: Number($('compare-effort').value), also_auto: model !== 'auto' && $('compare-auto').checked,
+    });
   });
 
-  $('evolve-go').addEventListener('click', () => {
+  $('evolve-go').addEventListener('click', async (event) => {
     const minutes = Number($('evolve-minutes').value);
+    const population = Number($('evolve-population').value);
+    if (!(minutes >= 0.1 && minutes <= 1440)) { say('Please give the search between 0.1 and 1440 minutes.'); return; }
+    if (!Number.isInteger(population) || population < 2 || population > 256) { say('The population must be a whole number from 2 to 256.'); return; }
+    if (!S.sel.evolve.length) return;
+    const going = continuing();
+    if (going) {
+      startJob('evolve', { files: S.sel.evolve, name: going.name, minutes, population, continue: true });
+      return;
+    }
     const slowdown = Number($('evolve-slowdown').value);
     const seed = Number($('evolve-seed').value);
     const name = $('evolve-name').value.trim();
-    if (!(minutes >= 0.1 && minutes <= 1440)) { say('Please give the search between 0.1 and 1440 minutes.'); return; }
     if (!(slowdown >= 0 && slowdown <= 200)) { say('"May become slower by" must be between 0 and 200 percent.'); return; }
     if (!Number.isInteger(seed) || seed < 0) { say('The random seed must be a whole number, 0 or larger.'); return; }
-    if (!S.sel.evolve.length) return;
     const start = $('evolve-start').value;
-    startJob('evolve', {
-      files: S.sel.evolve, name, minutes, seed, slowdown: 1 + slowdown / 100, start: start ? [start] : [],
-    });
+    const body = { files: S.sel.evolve, name, minutes, seed, population, slowdown: 1 + slowdown / 100, start: start ? [start] : [] };
+    if (keptSearch(name)) {
+      await keyReleased(event);                    // (a key that is still down would answer the question by itself)
+      if (!confirm('A search called "' + name + '" is kept from before. Start a new search in its place? The kept search is then ' +
+        'replaced (a model it saved stays). Choose Cancel to keep it: you can continue it under "What to do", or give the new ' +
+        'search another name.')) return;
+      body.new = true;
+    }
+    startJob('evolve', body);
   });
 
   $('models-add').addEventListener('click', () => $('models-file').click());

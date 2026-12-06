@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 
 import pytest
@@ -200,3 +201,306 @@ def test_progress_reports_follow_the_search():
     # every new best is announced, and nothing else is
     assert [s["bytes"] for s in search if s["improved"]] == [h["bytes"] for h in report["history"]]
     assert all(a["seconds"] <= b["seconds"] for a, b in zip(seen, seen[1:]))
+
+
+# ---------------------------------------------------------------------------
+# generations, the family tree, and a search that is kept and continued
+# ---------------------------------------------------------------------------
+
+def _search(samples, **more):
+    """A small search that ends by a count, with one worker: what it finds depends on nothing else."""
+    kw = dict(minutes=30.0, population=4, workers=1, seed=7, speed_weight=0.0, log=lambda m: None)
+    kw.update(more)
+    if "resume" in kw:
+        return evolve.evolve(samples, **kw)
+    return evolve.evolve(samples, [presets.get("fast"), presets.get("tiny")], **kw)
+
+
+def _found(report):
+    """What a search has found and how it got there - everything but the clock."""
+    return {"bytes": report["bytes"], "recipe": recipe.to_bytes(report["recipe"]), "sizes": report["sizes"],
+            "evaluations": report["evaluations"], "generation": report["generation"],
+            "history": [(h["evals"], h["bytes"], h["note"], h["generation"], h["id"]) for h in report["history"]],
+            "generations": [{k: v for k, v in g.items() if k != "seconds"} for g in report["generations"]],
+            "population": [(p["id"], p["parents"], p["born"], p["bytes"], p["note"], recipe.to_bytes(p["recipe"]))
+                           for p in report["population"]],
+            "lineage": report["lineage"]}
+
+
+def _samples(seed=0):
+    return [evolve.Sample("t", text(12000, 50 + seed)), evolve.Sample("r", records(8000, 12, 51 + seed))]
+
+
+def test_the_search_counts_generations_and_knows_where_every_recipe_came_from():
+    seen = []
+    report = _search(_samples(), max_evaluations=2 + 5 * 4, progress=seen.append)
+    assert report["generation"] == 5 and report["evaluations"] == 22 and report["measured"] == 22
+    assert not report["resumed"] and report["same_samples"] is None
+    gens = report["generations"]
+    assert [g["generation"] for g in gens] == [0, 1, 2, 3, 4, 5]
+    assert gens[0]["tried"] == 2 and gens[0]["evaluations"] == 2 and gens[0]["bytes"] == report["seed_bytes"]
+    assert [g["tried"] for g in gens[1:]] == [4] * 5 and [g["evaluations"] for g in gens] == [2, 6, 10, 14, 18, 22]
+    for before, after in zip(gens, gens[1:]):
+        assert after["bytes"] <= before["bytes"]                 # the best recipe never gets worse
+        assert after["improved"] == (after["bytes"] < before["bytes"])
+        assert 0 <= after["joined"] <= after["tried"]
+    for g in gens:
+        assert g["bytes"] <= g["mean"] <= g["worst"] and 1 <= g["members"] <= 4
+    assert gens[-1]["bytes"] == report["bytes"] < report["seed_bytes"]
+
+    members = report["population"]
+    assert 1 < len(members) <= 4 and len({m["id"] for m in members}) == len(members)
+    assert members[0]["bytes"] == report["bytes"] == min(m["bytes"] for m in members)
+    for m in members:
+        assert m["bytes"] == sum(m["sizes"]) and 0 <= m["born"] <= 5 and all(p < m["id"] for p in m["parents"])
+        assert (m["born"] == 0) == (not m["parents"])            # a starting recipe has no parents
+        assert evolve.evaluate(m["recipe"], _samples())[1] == m["sizes"]
+
+    # the way to the best recipe: from a starting recipe, one change after the other
+    way = report["lineage"]
+    assert way[0]["parents"] == [] and way[0]["born"] == 0 and way[0]["note"].startswith("seed ")
+    assert way[-1]["id"] == members[0]["id"] and way[-1]["bytes"] == report["bytes"] and len(way) > 1
+    for older, newer in zip(way, way[1:]):
+        assert newer["parents"][0] == older["id"] and newer["born"] >= older["born"]
+    # every new best names the recipe and its generation
+    assert [h["id"] for h in report["history"]][-1] == way[-1]["id"]
+    assert all(0 <= h["generation"] <= 5 for h in report["history"])
+
+    # a program with a display is told at the end of every generation
+    told = [s for s in seen if s["phase"] == "generation"]
+    assert [s["summary"]["generation"] for s in told] == [0, 1, 2, 3, 4, 5]
+    assert [s["summary"] for s in told] == gens
+    assert told[-1]["lineage"] == way and [m["id"] for m in told[-1]["members"]] == [m["id"] for m in members]
+    assert seen.index(told[0]) < min(i for i, s in enumerate(seen) if s["phase"] == "search")
+    assert all("generation" in s for s in seen)
+
+
+def test_a_search_that_is_continued_goes_on_exactly_where_it_stopped(tmp_path):
+    whole = _found(_search(_samples(), max_evaluations=45))
+    out = tmp_path / "kept"
+    first = _search(_samples(), max_evaluations=23, out_dir=str(out))        # (stops in the middle of a generation)
+    assert first["generation"] == 5 and first["state"]["current"]["tried"] == 1
+    state = evolve.load_state(str(out / "search.json"))
+    assert state == evolve.check_state(first["state"])
+    lines = []
+    second = _search(_samples(), resume=state, max_evaluations=22, out_dir=str(out), log=lines.append, population=None)
+    assert second["resumed"] and second["same_samples"] is True and second["measured"] == 22
+    assert _found(second) == whole
+    assert any("continuing a search: generation 5, 23 recipes tried" in line for line in lines)
+    assert "22 recipes (45 in all, generation 10)" in lines[-1] and "best %s bytes" % "{:,}".format(second["bytes"]) in lines[-1]
+    # the time of both runs is added up, and what was written is the search as it is now
+    assert second["seconds"] >= first["seconds"] and evolve.load_state(str(out / "search.json")) == second["state"]
+    saved = recipe.from_json((out / "best.json").read_text())
+    assert recipe.to_bytes(saved) == recipe.to_bytes(recipe.validate(dict(second["recipe"], name="evolved")))
+    # ... and once more, in three parts
+    third = _search(_samples(), resume=evolve.check_state(_search(_samples(), max_evaluations=9)["state"]),
+                    max_evaluations=14, population=None)
+    assert _found(_search(_samples(), resume=third["state"], max_evaluations=22, population=None)) == whole
+    # the recipes of a search that is continued are its own: others cannot be given as well
+    with pytest.raises(ValueError):
+        evolve.evolve(_samples(), [presets.get("tiny")], resume=state, log=lambda m: None)
+
+
+def test_a_search_can_go_on_with_other_samples():
+    first = _search(_samples(), max_evaluations=30)
+    others = _samples(seed=7)
+    seen = []
+    lines = []
+    report = _search(others, resume=first["state"], max_evaluations=20, population=None, progress=seen.append,
+                     log=lines.append)
+    assert report["resumed"] and report["same_samples"] is False
+    assert any("measured again" in line for line in lines)
+    # the two starting recipes and the members that are not one of them were measured again
+    again = len({m["id"] for m in first["population"]} | {1, 2})
+    assert report["measured"] == 20 and report["evaluations"] == 30 + 20
+    resume = [s for s in seen if s["phase"] == "resume"]
+    assert [s["done"] for s in resume] == [0] + list(range(1, again + 1)) + [again]
+    assert all(s["total"] == again and s["same_samples"] is False for s in resume)
+    starts = resume[-1]["starts"]
+    assert [s["recipe"]["name"] for s in starts] == ["fast", "tiny"]
+    for start in starts:
+        assert evolve.evaluate(start["recipe"], others)[1] == start["sizes"] and start["bytes"] == sum(start["sizes"])
+    assert report["seed_bytes"] == min(s["bytes"] for s in starts)
+    # every size is one on the new samples; what was found on the old ones is still there and is better than the start
+    for m in report["population"]:
+        assert evolve.evaluate(m["recipe"], others)[1] == m["sizes"]
+    assert report["bytes"] < report["seed_bytes"]
+    # sizes on other samples cannot be compared: the history begins anew, the generations go on counting
+    assert report["history"][0]["evals"] == 30 + again and report["generations"][0]["generation"] == first["generation"]
+    assert report["generation"] > first["generation"]
+    assert all(step["bytes"] is None or step["bytes"] > 0 for step in report["lineage"])
+    assert report["lineage"][-1]["bytes"] == report["bytes"]
+    # the same goes for another memory budget: sizes may differ
+    report = _search(_samples(), resume=first["state"], max_evaluations=12, population=None, memory=64 << 20)
+    assert report["same_samples"] is False
+
+
+def test_the_population_can_grow_or_shrink_when_a_search_is_continued():
+    first = _search(_samples(), max_evaluations=30)
+    assert len(first["population"]) == 4
+    small = _search(_samples(), resume=first["state"], max_evaluations=8, population=2)
+    assert len(small["population"]) == 2 and small["state"]["settings"]["population"] == 2
+    assert [m["id"] for m in small["population"]][0] in {m["id"] for m in first["population"]} | \
+        {m["id"] for m in small["population"] if m["born"] > first["generation"]}
+    large = _search(_samples(), resume=first["state"], max_evaluations=40, population=12)
+    assert 4 < len(large["population"]) <= 12
+    assert large["bytes"] <= first["bytes"]
+    for bad in (0, 257, 2.5, True):
+        with pytest.raises(ValueError):
+            _search(_samples(), max_evaluations=4, population=bad)
+
+
+def test_the_state_is_handed_out_while_the_search_runs():
+    states = []
+    box = {"note": "first"}
+
+    def keep(state):
+        states.append(evolve.check_state(json.loads(json.dumps(state))))      # (it is plain data)
+        state["population"].clear()                                          # ... and the receiver's own
+        box["note"] = "generation %d" % state["generation"]
+
+    report = _search(_samples(), max_evaluations=2 + 3 * 4, checkpoint=keep, checkpoint_seconds=0.0, extra=box)
+    assert [s["generation"] for s in states] == [1, 2, 3, 3]                 # every generation, and the end
+    assert [s["extra"]["note"] for s in states] == ["first", "generation 1", "generation 2", "generation 3"]
+    assert states[-1] == evolve.check_state(report["state"]) and len(report["population"]) > 1
+    assert _found(_search(_samples(), resume=states[1], max_evaluations=4, population=None)) == _found(report)
+    # what a continued search keeps with its state stays, and new things are put over it
+    again = _search(_samples(), resume=states[-1], max_evaluations=4, population=None, extra={"more": 1})
+    assert again["state"]["extra"] == {"note": "generation 3", "more": 1}
+    # only every so often, if the caller says so
+    states.clear()
+    _search(_samples(), max_evaluations=2 + 3 * 4, checkpoint=keep, checkpoint_seconds=3600.0)
+    assert len(states) == 1
+    # a state that cannot be saved does not end a search
+    lines = []
+
+    def full(state):
+        raise OSError(28, "No space left on device")
+
+    report = _search(_samples(), max_evaluations=2 + 3 * 4, checkpoint=full, checkpoint_seconds=0.0, log=lines.append)
+    assert report["generation"] == 3 and len([line for line in lines if "could not be saved" in line]) == 1
+    assert "best" in lines[-1]
+
+
+def test_a_saved_search_is_checked_before_it_is_used(tmp_path):
+    report = _search(_samples(), max_evaluations=14, out_dir=str(tmp_path))
+    path = tmp_path / "search.json"
+    good = json.loads(path.read_text())
+    assert evolve.load_state(str(path)) == evolve.check_state(good) == evolve.check_state(report["state"])
+    if os.name == "posix":
+        assert (path.stat().st_mode & 0o777) == 0o600                        # it names the sample files
+    assert not (tmp_path / "search.json.tmp").exists()
+    # only names, sizes and fingerprints of the samples are kept - never their content
+    assert good["samples"] == evolve.describe_samples(_samples())
+    assert [s["name"] for s in good["samples"]] == ["t", "r"]
+    kept, words = path.read_bytes(), text(12000, 50)
+    assert all(words[i:i + 32] not in kept for i in range(0, len(words) - 32, 500))
+    assert evolve.describe_samples(_samples(seed=1)) != good["samples"]
+
+    def changed(edit):
+        state = json.loads(path.read_text())
+        edit(state)
+        return state
+
+    def drop(key):
+        return lambda s: s.pop(key)
+
+    def put(key, value):
+        return lambda s: s.__setitem__(key, value)
+
+    bad = [drop(key) for key in good if key not in ("extra", "puffinzip")]
+    bad += [put("format", "something-else"), put("version", 0), put("version", "1"), put("extra", []),
+            put("weights", [1.0]), put("weights", [float("nan"), 1.0]), put("seen", ["xyz"]), put("seen", [1]),
+            put("next_id", 1), put("evaluations", -1), put("seconds", float("inf")), put("generation", 1.5),
+            put("rng", [3, [0] * 624, None]), put("rng", [2, [0] * 625, None]), put("rng", [3, [2 ** 32] * 625, None]),
+            put("rng", [3, [0] * 624 + [625], None]), put("samples", []), put("starts", []), put("population", []),
+            put("tree", []), put("history", [{}]), put("generations", [{"generation": 1}]),
+            lambda s: s["settings"].__setitem__("population", 0),
+            lambda s: s["settings"].__setitem__("max_complexity", 0),
+            lambda s: s["settings"].__setitem__("balance", 1),
+            lambda s: s["samples"][0].__setitem__("digest", "0" * 31),
+            lambda s: s["population"][0].__setitem__("sizes", [1]),
+            lambda s: s["population"][0].__setitem__("bytes", float("nan")),
+            lambda s: s["population"][0].__setitem__("recipe", {"models": []}),
+            lambda s: s["population"][0].__setitem__("recipe", "text-code"),
+            lambda s: s["population"][0]["recipe"]["models"][0].__setitem__("bits", 99),
+            lambda s: s["population"][1].__setitem__("id", s["population"][0]["id"]),
+            lambda s: s["population"][-1].__setitem__("parents", [s["population"][-1]["id"]]),
+            lambda s: s["population"][0].__setitem__("parents", [1, 2, 3]),
+            lambda s: s["population"].extend([s["population"][0]] * 400),
+            lambda s: s["starts"][0].__setitem__("recipe", None),
+            lambda s: s["starts"][0].__setitem__("sizes", [-1, 5]),
+            lambda s: s["tree"].__setitem__("x", {"parents": [], "born": 0, "note": "", "bytes": 1}),
+            lambda s: s["tree"].__setitem__("3", {"parents": [3], "born": 0, "note": "", "bytes": 1}),
+            lambda s: s["tree"].__setitem__("3", {"parents": [], "born": 0, "note": 5, "bytes": 1}),
+            lambda s: s["current"].__setitem__("tried", None),
+            lambda s: s["history"][0].__setitem__("bytes", "many")]
+    for number, edit in enumerate(bad):
+        with pytest.raises(evolve.StateError):
+            evolve.check_state(changed(edit))
+        # ... and a search does not start from it
+        with pytest.raises(evolve.StateError):
+            _search(_samples(), resume=changed(edit), max_evaluations=2)
+    for junk in (None, [], "search", 7, {}, {"format": evolve.STATE_FORMAT}):
+        with pytest.raises(evolve.StateError):
+            evolve.check_state(junk)
+    with pytest.raises(evolve.StateError, match="newer version"):
+        evolve.check_state(changed(put("version", evolve.STATE_VERSION + 1)))
+
+    # files that are not a saved search
+    for name, content in (("empty", b""), ("cut", path.read_bytes()[:500]), ("text", b"hello"), ("bytes", b"\xff\xfe\x00"),
+                          ("deep", b"[" * 100000), ("list", b"[1, 2]"), ("number", b"1" * 5000)):
+        (tmp_path / name).write_bytes(content)
+        with pytest.raises(evolve.StateError):
+            evolve.load_state(str(tmp_path / name))
+    with pytest.raises(evolve.StateError):
+        evolve.load_state(str(tmp_path / "not-there"))
+    (tmp_path / "huge").write_bytes(b" " * (evolve.MAX_STATE_BYTES + 1))
+    with pytest.raises(evolve.StateError, match="too large"):
+        evolve.load_state(str(tmp_path / "huge"))
+    # what is checked is returned as a copy: the search does not change what it was given
+    state = evolve.check_state(good)
+    before = json.dumps(state, sort_keys=True)
+    _search(_samples(), resume=state, max_evaluations=6, population=None)
+    assert json.dumps(state, sort_keys=True) == before
+
+
+def test_recipes_that_were_being_measured_when_a_search_was_stopped_can_be_made_again(monkeypatch):
+    samples = _samples()
+    real = evolve.evaluate
+    calls = []
+
+    def stopping(rec, smp, **kw):
+        calls.append(rec)
+        if len(calls) == 9:                                                  # the search is stopped during a measurement
+            raise KeyboardInterrupt()
+        return real(rec, smp, **kw)
+
+    monkeypatch.setattr(evolve, "evaluate", stopping)
+    report = _search(samples, max_evaluations=40)
+    monkeypatch.setattr(evolve, "evaluate", real)
+    assert report["interrupted"] and report["evaluations"] == 8
+    state = evolve.check_state(report["state"])
+    assert evolve._key(calls[-1]) not in state["seen"]                       # ... it does not count as tried
+    assert all(evolve._key(rec) in state["seen"] for rec in calls[:8])
+    # and the search can be continued from there
+    assert _search(samples, resume=state, max_evaluations=10, population=None)["evaluations"] == 18
+
+
+def test_a_long_search_forgets_the_oldest_recipes_it_has_tried(monkeypatch):
+    monkeypatch.setattr(evolve, "SEEN_LIMIT", 6)
+    report = _search(_samples(), max_evaluations=30)
+    state = evolve.check_state(report["state"])
+    assert report["evaluations"] == 30 and len(state["seen"]) == 6
+    # the family tree holds the members, the starting recipes and their ancestors - nothing else
+    ids = {m["id"] for m in state["population"]} | {s["id"] for s in state["starts"]}
+    wanted, stack = set(ids), list(ids)
+    while stack:
+        for parent in state["tree"].get(str(stack.pop()), {"parents": []})["parents"]:
+            if parent not in wanted:
+                wanted.add(parent)
+                stack.append(parent)
+    assert {int(k) for k in state["tree"]} == wanted
+    # it can be continued, and remembers no more than that afterwards either
+    again = _search(_samples(), resume=state, max_evaluations=10, population=None)
+    assert again["evaluations"] == 40 and len(again["state"]["seen"]) == 6

@@ -37,6 +37,7 @@ puffinzip compress myfile        # writes myfile.pz
 puffinzip decompress myfile.pz   # restores myfile
 puffinzip bench some_folder      # compare with gzip, bzip2 and xz on your own files
 puffinzip evolve some_folder     # evolve a model for your own kind of data
+puffinzip evolve some_folder --continue   # later: go on with that search where it stopped
 puffinzip show text-code         # look inside a built-in model
 puffinzip web                    # all of this in your browser, with buttons and charts
 ```
@@ -57,9 +58,9 @@ It needs Python 3.8 or newer. It was tested with 3.8, 3.9, 3.10, 3.12, 3.13 and 
 |-----|--------------|
 | **Compress** | drop a file, download the `.pz` file, and see what gzip, bzip2 and xz make of the same file |
 | **Unpack** | drop a `.pz` file, download the original |
-| **Compare** | several files at once: every compressor on every file, as a table and a chart |
-| **Evolve** | let the search look for a model that fits your own kind of files, and watch it improve; it is kept only if it really beats the built-in models on your files |
-| **Models** | the built-in models and your own, how fast each is on your computer, and what is inside |
+| **Compare** | several files at once: every compressor on every file, as a table and a chart; with a model of your own, *Automatic* beside it |
+| **Evolve** | let the search look for a model that fits your own kind of files, and watch its population improve generation by generation; the model is kept only if it really beats the built-in models on your files, and the search itself is kept too, so it can be continued later |
+| **Models** | the built-in models and your own, how fast each is on your computer, and what is inside; *Train further* and *Benchmark* for a model, and the searches you can continue |
 
 It is a program on your own computer, not a website: nothing is sent anywhere, it listens on this computer only and answers only to the link it prints in the terminal. Keep the terminal open while you use the page, and stop it with the page's Quit button or Ctrl-C. **[docs/PUFFINZIP_WEB.md](docs/PUFFINZIP_WEB.md)** has the details. (The files in the picture are from this repository; the picture of the Evolve tab is in that document.)
 

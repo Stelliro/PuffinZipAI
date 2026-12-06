@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import shutil
 import sys
@@ -365,29 +366,79 @@ def cmd_evolve(a: argparse.Namespace) -> int:
 
     if not _jit.HAVE_NUMBA:
         raise SystemExit("puffinzip: the evolution search needs Numba (pip install numba)")
+    if a.population is not None and not 2 <= a.population <= evolve.MAX_POPULATION:
+        raise SystemExit("puffinzip: --population must be a number from 2 to %d" % evolve.MAX_POPULATION)
+    kept = os.path.join(a.out, "search.json")
+    state = None
+    if a.resume:
+        for given, flag in ((a.start, "--start"), (a.balance, "--balance"), (a.max_slowdown is not None, "--max-slowdown")):
+            if given:
+                raise SystemExit(f"puffinzip: {flag} cannot be used with --continue: a search that is continued "
+                                 "keeps its recipes and its rules")
+        if not os.path.exists(kept):
+            raise SystemExit(f"puffinzip: there is no search to continue in {a.out} (no search.json there)")
+        state = evolve.load_state(kept)
+    elif os.path.exists(kept) and not a.new:
+        raise SystemExit(f"puffinzip: {a.out} holds a search already. Go on with it (--continue), start a new one "
+                         "in its place (--new), or choose another folder (-o).")
+    # The same files, cut in the same way, give the same samples - and then a search continues exactly.
+    cut: dict = {"sample_kb": 256, "total_mb": 3.0, "seed": 1}
+    before = state["extra"].get("samples") if state is not None else None
+    if isinstance(before, dict):                                 # (what is kept there is checked like the rest)
+        for key, fits in (("sample_kb", lambda v: isinstance(v, int) and v > 0),
+                          ("total_mb", lambda v: isinstance(v, (int, float)) and math.isfinite(v) and v > 0),
+                          ("seed", lambda v: isinstance(v, int))):
+            value = before.get(key)
+            if not isinstance(value, bool) and fits(value):
+                cut[key] = value
+    for key in cut:
+        if getattr(a, key) is not None:
+            cut[key] = getattr(a, key)
+    if not (isinstance(cut["sample_kb"], int) and cut["sample_kb"] > 0 and isinstance(cut["total_mb"], (int, float))
+            and cut["total_mb"] > 0 and isinstance(cut["seed"], int)):
+        raise SystemExit("puffinzip: --sample-kb and --total-mb must be larger than 0")
+    said = lambda m: print(m, flush=True)                       # noqa: E731
     print("loading samples ...", flush=True)
-    samples = evolve.load_samples(a.paths, sample_bytes=a.sample_kb << 10, max_total=int(a.total_mb * (1 << 20)),
-                                  seed=a.seed, log=lambda m: print(m, flush=True))
-    seeds = None
-    if a.start:
-        seeds = []
-        for item in a.start:
-            seeds.append(presets.get(item) if item in presets.ALL_NAMES else _load_recipe(item))
-    limit = None
-    if seeds is None:
-        base = max(evolve.complexity(presets.get(n)) for n in evolve.DEFAULT_SEEDS)
+    samples = evolve.load_samples(a.paths, sample_bytes=cut["sample_kb"] << 10,
+                                  max_total=int(cut["total_mb"] * (1 << 20)), seed=cut["seed"], log=said)
+
+    extra = {"samples": cut}                                    # (kept with the search, for --continue)
+    if state is not None:
+        report = evolve.evolve(samples, minutes=a.minutes, workers=a.workers, population=a.population,
+                               out_dir=a.out, log=said, resume=state, extra=extra)
     else:
-        base = max(evolve.complexity(_recipe.validate(s)) for s in seeds)
-    limit = base * a.max_slowdown
-    report = evolve.evolve(samples, seeds, minutes=a.minutes, workers=a.workers, max_complexity=limit,
-                           seed=a.seed, balance=a.balance, out_dir=a.out, log=lambda m: print(m, flush=True))
+        seeds = None
+        if a.start:
+            seeds = []
+            for item in a.start:
+                seeds.append(presets.get(item) if item in presets.ALL_NAMES else _load_recipe(item))
+        if seeds is None:
+            base = max(evolve.complexity(presets.get(n)) for n in evolve.DEFAULT_SEEDS)
+        else:
+            base = max(evolve.complexity(_recipe.validate(s)) for s in seeds)
+        limit = base * (1.15 if a.max_slowdown is None else a.max_slowdown)
+        report = evolve.evolve(samples, seeds, minutes=a.minutes, workers=a.workers, max_complexity=limit,
+                               population=a.population, seed=cut["seed"], balance=a.balance, out_dir=a.out,
+                               log=said, extra=extra)
     print()
     print(_recipe.describe(report["recipe"]))
     print()
+    steps = report["lineage"]
+    if len(steps) > 1:
+        print("How the best recipe came about (generation, what was changed, bytes for the samples):")
+        if len(steps) > 30:
+            print(f"  ... {len(steps) - 30} earlier steps ...")
+        for step in steps[-30:]:
+            size = "(not measured on these samples)" if step["bytes"] is None else f"{step['bytes']:>12,}"
+            print(f"  {step['born']:5d}  {step['note'][:70]:70s} {size}")
+        print()
     best = os.path.join(a.out, "best.json")
     print(f"The best recipe is in {best}.  Use it with:")
     print(f"    python -m puffinzip compress --recipe {best} FILE")
     print("(the recipe is stored inside each compressed file, so nothing extra is needed to decompress)")
+    print(f"The search itself is kept in {kept}: generation {report['generation']}, "
+          f"{report['evaluations']:,} recipes tried. To go on with it, give the same command again with --continue")
+    print("(with the same files it continues exactly where it stopped; with other files it trains on those).")
     return 0
 
 
@@ -555,18 +606,31 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("paths", nargs="+", metavar="PATH", help="files or folders with typical data")
     sp.add_argument("-o", "--out", default="evolved", help="output folder (default: %(default)s)")
     sp.add_argument("-m", "--minutes", type=float, default=10.0, help="how long to search (default: %(default)s)")
-    sp.add_argument("--sample-kb", type=int, default=256, help="bytes taken from each file, in KiB")
-    sp.add_argument("--total-mb", type=float, default=3.0, help="total size of the training sample in MiB")
+    sp.add_argument("--population", type=int, default=None, metavar="N",
+                    help="how many recipes the search keeps and breeds from (default: 8). A larger population "
+                         "follows more side paths at once and needs a longer search to pay off")
+    sp.add_argument("--continue", dest="resume", action="store_true",
+                    help="go on with the search that is kept in the output folder (search.json), for --minutes "
+                         "more. With the same files it continues exactly where it stopped; with other files "
+                         "its recipes are measured on those first, and it trains on them")
+    sp.add_argument("--new", action="store_true",
+                    help="start a new search although the output folder holds one (which is replaced)")
+    sp.add_argument("--sample-kb", dest="sample_kb", type=int, default=None,
+                    help="bytes taken from each file, in KiB (default: 256, or as in the search that is continued)")
+    sp.add_argument("--total-mb", dest="total_mb", type=float, default=None,
+                    help="total size of the training sample in MiB (default: 3, or as in the search that is "
+                         "continued)")
     sp.add_argument("--workers", type=int, default=None, help="parallel evaluations (default: all cores)")
     sp.add_argument("--start", action="append", metavar="PRESET_OR_FILE",
-                    help="start from this preset or recipe file (can be given more than once)")
-    sp.add_argument("--max-slowdown", type=float, default=1.15,
-                    help="how much slower than the starting point a recipe may become (default: %(default)s)")
+                    help="start from this preset or recipe file - for example a model you saved earlier - "
+                         "instead of the built-in models (can be given more than once)")
+    sp.add_argument("--max-slowdown", type=float, default=None,
+                    help="how much slower than the starting point a recipe may become (default: 1.15)")
     sp.add_argument("--balance", action="store_true",
                     help="give every sample file the same influence instead of counting total bytes")
-    sp.add_argument("--seed", type=int, default=1,
-                    help="number that steers the random choices; another number makes the search try other "
-                         "things (two runs are never exactly alike: the search works against the clock)")
+    sp.add_argument("--seed", type=int, default=None,
+                    help="number that steers the random choices (default: 1); another number makes the search "
+                         "try other things (two runs are never exactly alike: the search works against the clock)")
     sp.set_defaults(func=cmd_evolve)
 
     sp = sub.add_parser("show", help="print a preset or recipe in readable form")

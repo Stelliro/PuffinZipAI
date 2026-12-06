@@ -306,14 +306,18 @@ Because a recipe is data, a program can change it and see what happens. This
 is the part of the original PuffinZipAI idea that works well, once the score
 is honest:
 
-1. start from the current best recipes;
-2. make a changed copy: add a context model, remove one, change which bytes
-   a model looks at, change a mixer, a table size, a learning rate, or
-   combine parts of two good recipes;
+1. start from the current best recipes: they are the first *population*
+   (8 recipes, unless you choose another number);
+2. pick the better of two of them at random and make a changed copy: add a
+   context model, remove one, change which bytes a model looks at, change a
+   mixer, a table size, a learning rate, or combine parts of two good
+   recipes;
 3. compress a set of sample files with it and count the **real output
    bytes**;
-4. keep the change if the total got smaller, otherwise drop it;
-5. repeat for as long as you like.
+4. if the total is smaller than that of the worst member of the population,
+   the new recipe takes that one's place; otherwise it is dropped;
+5. repeat for as long as you like. Every *population* new recipes make one
+   *generation*.
 
 Details that keep the search honest and useful (`evolve.py`):
 
@@ -330,6 +334,14 @@ Details that keep the search honest and useful (`evolve.py`):
   whatever its size and however well it compresses. Without it the largest
   and least compressible files decide everything. The sizes the search
   prints are real bytes in both cases.
+* The search remembers where each member of the population came from, so it
+  can show the way from a starting recipe to the best one, change by change.
+* It keeps its whole state in a small file, `search.json`: the population,
+  that family tree, the state of its random numbers and which recipes it has
+  tried - never the content of your files. `--continue` goes on from there:
+  with the same sample files exactly as if it had never been stopped, with
+  other files after it has measured its recipes on those. So a search can
+  grow from minutes to days, a piece at a time.
 
 ### What the search found
 
@@ -376,7 +388,11 @@ those were set back to full size.
 You can run it on your own data:
 
     python -m puffinzip evolve folder_with_typical_files --minutes 30
+    python -m puffinzip evolve folder_with_typical_files --minutes 30 --continue
     python -m puffinzip compress --recipe evolved/best.json somefile
+
+(the second line gives the same search 30 minutes more; `--population 16`
+lets it follow more paths at once, and needs a longer search to pay off).
 
 If your files are all of one kind (logs of one program, one sensor format,
 one game's save files), a recipe evolved for them will usually beat the
@@ -385,8 +401,9 @@ general presets.
 The same search runs behind the *Evolve* tab of the page that `puffinzip web`
 opens in your browser ([PUFFINZIP_WEB.md](PUFFINZIP_WEB.md)): drop a few
 typical files, say how many minutes it may take, and watch a chart of the
-best size found so far. The model it finds is kept and can be chosen whenever
-you compress a file.
+best size found so far and one of the population, generation by generation.
+The model it finds is kept and can be chosen whenever you compress a file;
+the search is kept as well, so it can be continued later.
 
 ---
 

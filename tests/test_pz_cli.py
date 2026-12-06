@@ -407,3 +407,76 @@ def test_no_command_prints_help(capsys):
     assert run() == 2
     assert "compress" in capsys.readouterr().out
     assert run("compress", "a", "b", "-o", "c") == 2        # --output with two inputs
+
+
+def _refused(*argv):
+    """Run the CLI where it should refuse: its exit status and the sentence it gave."""
+    try:
+        return cli.main([str(a) for a in argv]), ""
+    except SystemExit as exc:
+        return (exc.code, "") if isinstance(exc.code, int) else (1, str(exc.code))
+
+
+@pytest.mark.skipif(not puffinzip.HAVE_NUMBA, reason="the search needs the compiled kernel")
+def test_a_search_is_kept_and_can_be_continued(tmp_path, capsys):
+    from puffinzip import evolve
+
+    files = tmp_path / "files"
+    files.mkdir()
+    (files / "a.txt").write_bytes(text(9000, 5))
+    (files / "b.bin").write_bytes(records(7000, 12, 6))
+    out = tmp_path / "evolved"
+    kept = out / "search.json"
+    small = ("--start", "tiny", "--start", "fast", "--workers", "1", "--population", "3", "--sample-kb", "8",
+             "--minutes", "0.03")
+    assert run("evolve", files, "-o", out, *small) == 0
+    said = capsys.readouterr().out
+    state = evolve.load_state(str(kept))
+    assert state["settings"]["population"] == 3 and (out / "best.json").exists()
+    assert state["extra"]["samples"] == {"sample_kb": 8, "total_mb": 3.0, "seed": 1}
+    assert str(kept) in said and "--continue" in said and "How the best recipe came about" in said
+
+    # a folder that holds a search is not silently given a new one
+    code, why = _refused("evolve", files, "-o", out, *small)
+    assert code == 1 and "--continue" in why and "--new" in why
+    assert evolve.load_state(str(kept)) == state
+
+    # going on with it: the same files are cut in the same way, so it goes on where it stopped
+    assert run("evolve", files, "-o", out, "--continue", "--minutes", "0.03", "--workers", "1") == 0
+    said = capsys.readouterr().out
+    again = evolve.load_state(str(kept))
+    assert "continuing a search" in said and "other samples" not in said and "measured again" not in said
+    assert again["evaluations"] > state["evaluations"] and again["generation"] >= state["generation"]
+    assert again["samples"] == state["samples"] and again["settings"] == state["settings"]
+
+    # ... and with other files, it trains on those; the population can change
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "c.txt").write_bytes(text(9000, 8))
+    assert run("evolve", other, "-o", out, "--continue", "--minutes", "0.03", "--workers", "1",
+               "--population", "4") == 0
+    said = capsys.readouterr().out
+    moved = evolve.load_state(str(kept))
+    assert "measured again" in said and [s["name"] for s in moved["samples"]] == ["c.txt"]
+    assert moved["settings"]["population"] == 4 and moved["extra"]["samples"]["sample_kb"] == 8
+
+    # what a search that is continued keeps as it is
+    for more in (("--start", "tiny"), ("--balance",), ("--max-slowdown", "1.5")):
+        code, why = _refused("evolve", files, "-o", out, "--continue", *more)
+        assert code == 1 and more[0] in why
+    code, why = _refused("evolve", files, "-o", tmp_path / "nothing", "--continue")
+    assert code == 1 and "no search to continue" in why
+    code, why = _refused("evolve", files, "-o", out, "--new", "--population", "1")
+    assert code == 1 and "--population" in why
+    assert evolve.load_state(str(kept)) == moved
+
+    # a new search in its place, when asked for
+    assert run("evolve", files, "-o", out, "--new", *small) == 0
+    fresh = evolve.load_state(str(kept))
+    assert fresh["samples"] == state["samples"] and fresh["settings"]["population"] == 3
+    capsys.readouterr()
+
+    # a damaged state is refused with a sentence
+    kept.write_text(kept.read_text()[:-40])
+    assert run("evolve", files, "-o", out, "--continue", "--minutes", "0.03") == 1
+    assert "damaged" in capsys.readouterr().err

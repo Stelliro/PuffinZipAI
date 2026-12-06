@@ -694,14 +694,20 @@ def test_evolve_finds_and_saves_a_model_that_can_then_be_used(site):
     assert packed["result"]["models"] == ["custom recipe"]
     assert puffinzip.decompress(site.download(packed["result"]["output"]["id"])[1]) == data   # the recipe travels along
 
-    # a second search under the same name does not overwrite the first
-    again = site.wait(site.start(kind="evolve", files=ids, name="notes", start=["tiny"], minutes=5,
-                                 max_evaluations=40, workers=1, seed=3, sample_kb=16, total_mb=0.05)["id"], 600)
+    # the search is kept: a second one under the same name has to say that it replaces it ...
+    assert [k["name"] for k in site.state()["searches"]] == ["notes"]
+    second = dict(kind="evolve", files=ids, name="notes", start=["tiny"], minutes=5, max_evaluations=40, workers=1,
+                  seed=3, sample_kb=16, total_mb=0.05)
+    status, out = site.json("POST", "/api/jobs", second)
+    assert status == 409 and "kept from before" in out["error"]
+    # ... and does not overwrite the model of the first
+    again = site.wait(site.start(new=True, **second)["id"], 600)
     assert again["result"]["saved"] == "notes-2"
     for name in ("notes", "notes-2"):
         assert site.json("DELETE", "/api/models/" + name)[0] == 200
     assert site.json("DELETE", "/api/models/notes")[0] == 404
     assert not [m for m in site.state()["models"] if m["kind"] == "saved"]
+    _forget_searches(site)
 
 
 @pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
@@ -732,9 +738,17 @@ def test_stopping_a_search_keeps_the_best_so_far(site):
     real = done["result"]["as_files"]
     assert real["versus"] == "start" and real["bytes"] < real["seed_bytes"]
     site.json("DELETE", "/api/models/stopped", expect=200)
+    _forget_searches(site)
     # the engine is free again
     small = site.upload("after-search.txt", text(SMALL, 99))
     assert site.wait(site.start(kind="compress", file=small["id"], compare=False)["id"])["state"] == "done"
+
+
+def _forget_searches(site):
+    """Delete the searches that the page keeps (every search keeps its state, to be continued)."""
+    for kept in site.state()["searches"]:
+        site.json("DELETE", "/api/searches/" + kept["name"], expect=200)
+    assert site.state()["searches"] == []
 
 
 def _carried(rec):
@@ -922,7 +936,7 @@ def test_a_search_result_must_win_on_real_files_to_be_kept(site, monkeypatch):
     for step, why, words in ((lambda *args: None, "stopped", "the search was stopped before that last step had finished"),
                              (broken, "failed", "that last step failed")):
         monkeypatch.setattr(site.app, "_as_files", step)
-        done = site.wait(site.start(name="unchecked", **search)["id"], 600)
+        done = site.wait(site.start(name="unchecked", new=True, **search)["id"], 600)
         res = done["result"]
         assert done["state"] == "done" and res["improved"] and res["saved"] == "unchecked" and res["as_files"] is None
         assert res["unchecked"] == why and ("no luck" in "".join(done["log"])) == (why == "failed")
@@ -958,6 +972,7 @@ def test_a_search_result_must_win_on_real_files_to_be_kept(site, monkeypatch):
         if res["saved"]:
             assert ("with Automatic" if real["versus"] == "auto" else "with the built-in model") in _described(site, "general")
             site.json("DELETE", "/api/models/" + res["saved"], expect=200)
+    _forget_searches(site)
 
 
 @pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
@@ -1120,6 +1135,7 @@ def test_a_model_of_its_own_must_earn_the_bytes_it_adds_to_every_file(site):
     else:
         assert real is None and res["bytes"] == res["seed_bytes"] and res["extra"] == 0
     assert not [m for m in site.state()["models"] if m["kind"] == "saved"]
+    _forget_searches(site)
 
 
 def test_the_stages_of_a_job_can_share_one_clock():
@@ -1143,6 +1159,203 @@ def test_the_stages_of_a_job_can_share_one_clock():
     assert now["stopping"]
     with pytest.raises(webui.Cancelled):
         job.advance(0.6)
+
+
+# ---------------------------------------------------------------------------
+# searches that are kept, to be continued
+# ---------------------------------------------------------------------------
+
+def _verdict(tested, mine_wins):
+    """In the place of the last step of a search (``_as_files``): the recipes the search found come out smaller
+    as files than every alternative (``mine_wins``) or larger - and then the model the search saved before is
+    the best.  ``tested`` gets what each search was compared with."""
+    size = {"before": 950, "start": 1000, "auto": 1000, "builtin": 1000}
+
+    def as_files(job, pairs, mine, others):
+        tested.append([(o["name"], o["kind"]) for o in others])
+        own = 900 if mine_wins else 1100
+        return {"mine": [{"name": "recipe %d" % i, "bytes": own + i, "sizes": [own + i - 500, 500]} for i in range(len(mine))],
+                "others": [{"name": o["name"], "kind": o["kind"], "bytes": size[o["kind"]],
+                            "sizes": [size[o["kind"]] - 500, 500], "models": ["tiny", "tiny"]} for o in others]}
+    return as_files
+
+
+def _kept(site, name):
+    return [k for k in site.state()["searches"] if k["name"] == name][0]
+
+
+@pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
+def test_a_search_is_kept_and_goes_on_where_it_stopped(site, monkeypatch):
+    from puffinzip import evolve
+    ids = [site.upload("on-%d.txt" % i, text(30000, 80 + i))["id"] for i in range(2)]
+    plain = dict(kind="evolve", files=ids, name="goes-on", minutes=5, workers=1)
+    tested = []
+    monkeypatch.setattr(site.app, "_as_files", _verdict(tested, True))
+    first = site.wait(site.start(start=["tiny"], max_evaluations=30, population=4, seed=3, sample_kb=16, total_mb=0.05,
+                                 **plain)["id"], 600)
+    res = first["result"]
+    assert first["state"] == "done" and res["finished"] and res["evaluations"] == 30 and not res["resumed"]
+    assert res["found"] >= 1 and res["saved"] == "goes-on" and not res["replaced"] and tested == [[("tiny", "start")]]
+    # generation 0 is the model the search started from; after it, every 4 new recipes are a generation.  Their sizes
+    # are the search's own measure, the content alone: by it the best of the population never gets worse.
+    gens = res["generations"]
+    assert [g["generation"] for g in gens] == list(range(1 + 29 // 4))
+    assert gens[0]["tried"] == gens[0]["members"] == 1 and gens[0]["best"] == gens[0]["worst"] == res["seed_bytes"]
+    for one, two in zip(gens, gens[1:]):
+        assert two["tried"] == 4 and 0 <= two["joined"] <= 4 and two["evaluations"] == one["evaluations"] + 4
+        assert two["best"] <= two["mean"] <= two["worst"] and 1 <= two["members"] <= 4 and two["best"] <= one["best"]
+    assert gens[-1]["best"] < gens[0]["best"] and gens[-1]["best"] >= res["data_bytes"]
+    # the population at the end, best first, and the way from the starting model to the best recipe
+    team = res["population"]
+    assert 1 <= len(team) <= 4 and len({m["id"] for m in team}) == len(team)
+    assert [m["bytes"] for m in team] == sorted(m["bytes"] for m in team) and team[0]["bytes"] == res["data_bytes"]
+    assert all(m["born"] <= res["generation"] + 1 for m in team)
+    way = res["lineage"]
+    assert res["lineage_steps"] == len(way) >= 2 and way[0]["parents"] == [] and way[0]["note"] == "seed tiny"
+    for one, two in zip(way, way[1:]):
+        assert two["parents"][0] == one["id"] and two["born"] >= one["born"]
+    # ... and the search is kept, to be continued
+    assert res["kept"] == {"name": "goes-on", "generation": gens[-1]["generation"], "evaluations": 30}
+    kept = _kept(site, "goes-on")
+    assert (kept["generation"], kept["evaluations"], kept["population"], kept["samples"]) == (gens[-1]["generation"], 30, 4, 2)
+    assert kept["files"] == ["on-0.txt", "on-1.txt"] and kept["start"] == ["tiny"] and kept["model"] == "goes-on"
+    assert not kept["busy"] and not kept["broken"]
+
+    # a search that is continued keeps its starting models and its settings
+    go_on = dict(plain, **{"continue": True})
+    for key, value in (("start", ["fast"]), ("slowdown", 2.0), ("seed", 9), ("sample_kb", 8), ("total_mb", 1.0), ("new", True)):
+        status, out = site.json("POST", "/api/jobs", dict(go_on, **{key: value}))
+        assert status == 400 and "'%s' cannot be given" % key in out["error"]
+    for change, answer in ((dict(name="never-kept"), 404), (dict(population=1), 400), (dict(population=257), 400)):
+        assert site.json("POST", "/api/jobs", dict(go_on, **change))[0] == answer
+
+    # with the same files it goes on exactly where it stopped: the yardstick, the chart and the generations go on
+    more = site.wait(site.start(max_evaluations=12, **go_on)["id"], 600)
+    res2 = more["result"]
+    assert more["state"] == "done" and res2["resumed"] and res2["same_samples"] is True and more["params"]["population"] == 4
+    assert res2["evaluations"] == 42 and (res2["seed_name"], res2["seed_bytes"]) == ("tiny", res["seed_bytes"])
+    assert res2["history"][:len(res["history"])] == res["history"]
+    assert all(two["bytes"] <= one["bytes"] for one, two in zip(res2["history"], res2["history"][1:]))  # (never up)
+    gens2 = res2["generations"]
+    assert gens2[:len(gens)] == gens and [g["generation"] for g in gens2] == list(range(1 + 41 // 4))
+    # what it found has to beat the model it saved before, too - and then takes its place
+    assert tested[-1] == [("tiny", "start"), ("goes-on", "before")]
+    assert res2["as_files"]["against"] == [{"name": "tiny", "kind": "start"}, {"name": "goes-on", "kind": "before"}]
+    assert res2["saved"] == "goes-on" and res2["replaced"] and res2["model"] == "saved:goes-on"
+    assert res2["kept"] == {"name": "goes-on", "generation": gens2[-1]["generation"], "evaluations": 42}
+    said = _described(site, "goes-on")
+    assert "with goes-on, the model this search saved before" in said
+    assert "The search behind it has tried 42 recipes in %d generations." % gens2[-1]["generation"] in said
+    details = site.json("GET", "/api/models/" + quote("saved:goes-on", safe=""), expect=200)[1]
+    state = evolve.load_state(os.path.join(site.app.searches_dir, "goes-on.json"))
+    assert state["extra"]["web"]["model"] == {"name": "goes-on", "digest": webui._digest(recipe.from_json(details["json"]))}
+    assert [m["name"] for m in site.state()["models"] if m["kind"] == "saved"] == ["goes-on"]
+
+    # when the model it saved before does better, that one stays as it is
+    monkeypatch.setattr(site.app, "_as_files", _verdict(tested, False))
+    third = site.wait(site.start(max_evaluations=4, **go_on)["id"], 600)
+    res3 = third["result"]
+    assert res3["as_files"]["versus"] == "before" and res3["as_files"]["seed_name"] == "goes-on"
+    assert res3["saved"] is None and not res3["replaced"] and _described(site, "goes-on") == said
+    assert _kept(site, "goes-on")["model"] == "goes-on"
+
+    # a model that is no longer the one the search saved - here another recipe under its name - is never replaced
+    site.json("DELETE", "/api/models/goes-on", expect=200)
+    other, _per_file = _custom(7)
+    _add_model(site, "goes-on", other)
+    monkeypatch.setattr(site.app, "_as_files", _verdict(tested, True))
+    fourth = site.wait(site.start(max_evaluations=4, **go_on)["id"], 600)
+    assert tested[-1] == [("tiny", "start")]
+    assert fourth["result"]["saved"] == "goes-on-2" and not fourth["result"]["replaced"]
+    assert _saved_recipe(site, "goes-on") == recipe.to_bytes(other) and _kept(site, "goes-on")["model"] == "goes-on-2"
+    at = fourth["result"]["kept"]
+
+    # with other files its recipes are measured on those first; the yardstick, chart and generations begin anew
+    others = [site.upload("else-%d.txt" % i, text(20000, 140 + i))["id"] for i in range(2)]
+    fifth = site.wait(site.start(max_evaluations=10, **dict(go_on, files=others))["id"], 600)
+    res5 = fifth["result"]
+    assert fifth["state"] == "done" and res5["resumed"] and res5["same_samples"] is False
+    assert [s["name"] for s in res5["samples"]] == ["else-0.txt", "else-1.txt"] and res5["evaluations"] == at["evaluations"] + 10
+    assert res5["history"][0]["note"] == "the best starting model, on these samples" and res5["seed_name"] == "tiny"
+    assert all(two["bytes"] <= one["bytes"] for one, two in zip(res5["history"], res5["history"][1:]))
+    gens5 = res5["generations"]
+    assert gens5[0]["generation"] == at["generation"] and gens5[0]["tried"] == gens5[0]["members"]
+    assert [g["generation"] for g in gens5] == list(range(at["generation"], gens5[-1]["generation"] + 1))
+    assert _kept(site, "goes-on")["files"] == ["else-0.txt", "else-1.txt"]
+
+    # while it runs it cannot be started, continued or deleted a second time
+    monkeypatch.setattr(site.app, "_as_files", lambda *args: None)
+    job = site.start(**dict(go_on, minutes=30))
+    deadline = time.time() + 120
+    while not site.job(job["id"])["stage"].startswith("Searching"):        # (stopped before that, it is not run)
+        assert time.time() < deadline
+        time.sleep(0.02)
+    assert _kept(site, "goes-on")["busy"]
+    for body in (go_on, dict(plain, start=["tiny"], new=True)):
+        status, out = site.json("POST", "/api/jobs", body)
+        assert status == 409 and "running or waiting to run" in out["error"]
+    status, out = site.json("DELETE", "/api/searches/goes-on")
+    assert status == 409 and "stop it first" in out["error"]
+    site.json("POST", "/api/jobs/%s/cancel" % job["id"], expect=200)
+    done = site.wait(job["id"], 120)
+    assert done["state"] == "done" and done["result"]["stopped_early"] and done["result"]["saved"] is None
+    assert not _kept(site, "goes-on")["busy"]
+    for name in ("goes-on", "goes-on-2"):
+        site.json("DELETE", "/api/models/" + name, expect=200)
+    _forget_searches(site)
+
+
+def test_the_kept_searches_can_be_listed_and_deleted(site):
+    folder = site.app.searches_dir
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "damaged.json"), "w") as fh:
+        fh.write('{"format": "puffinzip-search", "version": 1}')
+    with open(os.path.join(folder, "notes.txt"), "w") as fh:             # (not a search: not listed, not touched)
+        fh.write("a note")
+    listed = site.json("GET", "/api/searches", expect=200)[1]["searches"]
+    assert [k["name"] for k in listed] == ["damaged"] and listed[0]["broken"] and not listed[0]["busy"]
+    assert site.state()["searches"] == listed and site.state()["folders"]["searches"] == folder
+    if FAST:
+        entry = site.upload("some.txt", text(3000, 5))
+        status, out = site.json("POST", "/api/jobs", dict(kind="evolve", files=[entry["id"]], name="damaged",
+                                                          **{"continue": True}))
+        assert status == 400 and "The search damaged cannot be continued" in out["error"]
+    for bad in ("..", "../models/x", "a b", "-x", "x" * 41, "con"):
+        assert site.request("DELETE", "/api/searches/" + quote(bad, safe=""))[0] in (400, 404)
+    assert site.request("POST", "/api/searches/damaged")[0] == 405 and site.request("GET", "/api/searches/damaged")[0] == 405
+    site.json("DELETE", "/api/searches/damaged", expect=200)
+    site.json("DELETE", "/api/searches/damaged", expect=404)
+    assert site.state()["searches"] == [] and os.listdir(folder) == ["notes.txt"]
+    os.remove(os.path.join(folder, "notes.txt"))
+
+
+def test_a_model_is_compared_with_automatic_beside_it(site):
+    datas = {"x.txt": text(SMALL, 31), "y.bin": records(SMALL, 12, 32)}
+    ids = [site.upload(name, data)["id"] for name, data in datas.items()]
+    job = site.wait(site.start(kind="compare", files=ids, model="tiny", also_auto=True)["id"])
+    assert job["state"] == "done", job
+    res = job["result"]
+    assert res["model"] == "tiny" and res["also_auto"] is True
+    for row in res["rows"]:
+        data = datas[row["name"]]
+        assert row["puffinzip"]["size"] == len(puffinzip.compress(data, preset="tiny"))
+        assert row["auto"]["size"] == len(puffinzip.compress(data)) and row["auto"]["models"]
+    tot = res["totals"]["auto"]
+    assert tot["size"] == sum(r["auto"]["size"] for r in res["rows"])
+    assert tot["wins"] == sum(r["puffinzip"]["size"] < r["auto"]["size"] for r in res["rows"])
+    assert tot["losses"] == sum(r["puffinzip"]["size"] > r["auto"]["size"] for r in res["rows"])
+    # a model of one's own is measured the same way
+    rec, _per_file = _custom(3)
+    _add_model(site, "mine", rec)
+    mine = site.wait(site.start(kind="compare", files=ids[:1], model="saved:mine", also_auto=True)["id"])
+    assert mine["state"] == "done" and mine["result"]["model"] == "saved:mine"
+    assert mine["result"]["rows"][0]["puffinzip"]["size"] == len(puffinzip.compress(datas["x.txt"], recipe=rec))
+    assert mine["result"]["rows"][0]["auto"]["size"] == res["rows"][0]["auto"]["size"]
+    site.json("DELETE", "/api/models/mine", expect=200)
+    # with Automatic as the model there is nothing to put beside it
+    again = site.wait(site.start(kind="compare", files=ids[:1], also_auto=True)["id"])
+    assert again["result"]["also_auto"] is False and "auto" not in again["result"]["rows"][0]
+    assert "auto" not in again["result"]["totals"]
 
 
 @pytest.mark.skipif(FAST, reason="only without the compiled kernel")
@@ -1261,6 +1474,10 @@ def test_closing_during_a_search_keeps_the_model_it_has_found(tmp_path):
         rec = recipe.from_json(fh.read())
     assert "the search was stopped before that last step had finished" in rec["description"]
     assert not os.path.exists(client.app.work_dir)
+    # ... and the search itself, to be continued at the next start - knowing which model it saved
+    from puffinzip import evolve
+    state = evolve.load_state(os.path.join(client.app.searches_dir, "overnight.json"))
+    assert state["extra"]["web"]["model"]["name"] == "overnight" and state["evaluations"] >= 2
 
 
 # ---------------------------------------------------------------------------
@@ -1520,6 +1737,35 @@ def _browser():
     except (OSError, subprocess.TimeoutExpired):
         return None
     return node if found.returncode == 0 else None
+
+
+@pytest.mark.skipif(not POSIX or not FAST, reason="starts the program the way the other tests of this part do, and searches")
+def test_the_evolve_tab_in_a_browser(tmp_path):
+    """A search with its generations, the search continued, and a model of one's own trained further and benchmarked -
+    the way a person does it on the page."""
+    node = _browser()
+    if node is None:
+        pytest.skip("needs Node.js with Playwright and its browser")
+    proc, _temp, folder, said = _program(tmp_path, fast=True)
+    try:
+        link = re.search(r"http://127\.0\.0\.1:\d+/\?token=\S+", said).group(0)
+        files = [os.path.join(ROOT, name) for name in ("README.md", os.path.join("docs", "HOW_IT_WORKS.md"),
+                                                       os.path.join("docs", "PUFFINZIP_WEB.md"))]
+        run = subprocess.run([node, os.path.join(ROOT, "tests", "pz_page_evolve.js"), link] + files,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
+        out = run.stdout.decode("utf-8", "replace")
+        assert run.returncode == 0 and "all checks passed" in out and "FAIL" not in out, out
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            assert proc.wait(60) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+    assert not os.path.exists(folder)
 
 
 @pytest.mark.skipif(not POSIX, reason="starts the program the way the other tests of this part do")

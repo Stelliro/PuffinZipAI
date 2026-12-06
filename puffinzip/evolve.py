@@ -20,10 +20,21 @@ decoder, the winner is immediately usable::
 
 A small penalty per model keeps the search from buying tiny gains with a lot
 of extra run time; ``max_complexity`` puts a hard ceiling on it.
+
+The search keeps a *population* of its best recipes and counts its work in
+*generations*; every recipe knows which recipe it was made from.  All of that
+- the state of the search - can be written to a file, and a search can go on
+from such a file later, with the same samples or with others::
+
+    python -m puffinzip evolve my_data/ --out evolved --continue --minutes 60
 """
 from __future__ import annotations
 
+import collections
+import copy
+import hashlib
 import json
+import math
 import os
 import random
 import time
@@ -609,19 +620,38 @@ def crossover(a: Dict[str, Any], b: Dict[str, Any], rng: random.Random,
 
 
 # ---------------------------------------------------------------------------
-# the search loop
+# a search that can be kept and continued
 # ---------------------------------------------------------------------------
 
-class Individual:
-    __slots__ = ("recipe", "bytes", "sizes", "score", "note", "born")
+DEFAULT_POPULATION = 8
+MAX_POPULATION = 256
+CHECKPOINT_SECONDS = 30.0            # a running search hands out its state at most this often
+STATE_FORMAT = "puffinzip-search"
+STATE_VERSION = 1
+MAX_STATE_BYTES = 32 << 20           # a larger file is not a saved search
+MAX_KEPT_GENERATIONS = 2000          # of a very long search, every other old generation is forgotten
+SEEN_LIMIT = 250000                  # recipes a search remembers having tried; it forgets the oldest
+_HEX16 = frozenset("0123456789abcdef")
 
-    def __init__(self, rec, nbytes, sizes, score, note, born):
+
+class StateError(ValueError):
+    """A saved search that cannot be used: damaged, made by a newer version, or not one at all."""
+
+
+class Individual:
+    """One recipe of the population, and where it came from."""
+
+    __slots__ = ("id", "parents", "recipe", "bytes", "sizes", "score", "note", "born")
+
+    def __init__(self, ident, parents, rec, nbytes, sizes, score, note, born):
+        self.id = ident                      # its number: the starting recipes first, then every recipe in the order made
+        self.parents = parents               # the numbers of the recipes it was made from (none: a starting recipe)
         self.recipe = rec
         self.bytes = nbytes                  # what the search minimises: the total, or the balanced total
         self.sizes = sizes
         self.score = score
-        self.note = note
-        self.born = born
+        self.note = note                     # what was changed to make it
+        self.born = born                     # the generation it was made in (0: a starting recipe)
 
     @property
     def real(self) -> int:
@@ -629,14 +659,234 @@ class Individual:
         return int(sum(self.sizes))
 
 
+def _key(rec: Dict[str, Any]) -> str:
+    """What the search remembers of a recipe it has tried: a fingerprint of :func:`_canon`."""
+    return hashlib.blake2b(_canon(rec).encode("utf-8"), digest_size=8).hexdigest()
+
+
+def describe_samples(samples: Sequence[Sample]) -> List[Dict[str, Any]]:
+    """Name, size and fingerprint of every sample, as a saved search keeps them - never the content.
+
+    The fingerprint is taken of the sample as the search sees it (after the
+    preparation in :class:`Sample`), so two searches measure the same thing
+    exactly when their fingerprints are the same.
+    """
+    out = []
+    for s in samples:
+        h = hashlib.blake2b(digest_size=16)
+        h.update(("%d:%d:%d:" % (s.n, s.reclen, 1 if s.x86 else 0)).encode("ascii"))
+        h.update(s.arr.tobytes())
+        out.append({"name": str(s.name), "bytes": int(s.n), "digest": h.hexdigest()})
+    return out
+
+
+def save_state(state: Dict[str, Any], path: str) -> None:
+    """Write the state of a search (``report["state"]`` of :func:`evolve`) to ``path``.
+
+    The file is written beside ``path`` and then moved into its place, so a
+    crash or a power cut leaves either the old state or the new one, never
+    half of one.  Only its owner may read it: it names the sample files.
+    """
+    data = json.dumps(state, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_state(path: str) -> Dict[str, Any]:
+    """Read a state that :func:`save_state` wrote.  Raises :class:`StateError` if it cannot be used."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_STATE_BYTES + 1)
+    except OSError as exc:
+        raise StateError("the saved search cannot be read: %s" % exc)
+    if len(raw) > MAX_STATE_BYTES:
+        raise StateError("this file is too large to be a saved search")
+    try:
+        state = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise StateError("the saved search is damaged (%s)" % exc)
+    return check_state(state)
+
+
+def check_state(state: Any) -> Dict[str, Any]:
+    """Check everything in a saved search and return a clean copy of it.
+
+    A state is data that was written to a file and may come back damaged, cut
+    short or edited, so nothing in it is trusted: every recipe is validated
+    like one from a file, every number is checked for its kind and range.
+    Raises :class:`StateError` with a sentence for the user.
+    """
+    def bad(what: str) -> None:
+        raise StateError("the saved search is damaged: " + what)
+
+    def whole(v: Any, lo: int = 0, hi: Optional[int] = None) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool) and v >= lo and (hi is None or v <= hi)
+
+    def number(v: Any, lo: float = 0.0) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= lo
+
+    def text(v: Any, most: int = 4000) -> bool:
+        return isinstance(v, str) and len(v) <= most
+
+    if not isinstance(state, dict) or state.get("format") != STATE_FORMAT:
+        raise StateError("this is not a saved PuffinZip search")
+    if not whole(state.get("version"), 1):
+        bad("it does not say which version wrote it")
+    if state["version"] > STATE_VERSION:
+        raise StateError("this search was saved by a newer version of PuffinZip (format %d; this version reads "
+                         "format %d)" % (state["version"], STATE_VERSION))
+    cfg = state.get("settings")
+    if not (isinstance(cfg, dict) and whole(cfg.get("population"), 1, MAX_POPULATION)
+            and number(cfg.get("speed_weight")) and number(cfg.get("max_complexity")) and cfg["max_complexity"] > 0
+            and isinstance(cfg.get("balance"), bool) and whole(cfg.get("seed"), -(2 ** 63), 2 ** 63)
+            and whole(cfg.get("memory"), 1)):
+        bad("its settings")
+    samples = state.get("samples")
+    if not (isinstance(samples, list) and 1 <= len(samples) <= 100000 and all(
+            isinstance(s, dict) and text(s.get("name"), 1000) and whole(s.get("bytes"))
+            and isinstance(s.get("digest"), str) and len(s["digest"]) == 32 and set(s["digest"]) <= _HEX16
+            for s in samples)):
+        bad("its list of samples")
+    n = len(samples)
+
+    def sizes(v: Any) -> bool:
+        return isinstance(v, list) and len(v) == n and all(whole(z) for z in v)
+
+    def recipe(v: Any) -> Dict[str, Any]:
+        try:
+            if not isinstance(v, dict):
+                raise R.RecipeError("not a recipe")
+            return R.validate(v)
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError) as exc:
+            raise StateError("the saved search is damaged: one of its recipes is not valid (%s)" % exc)
+
+    def parents(v: Any, own: int) -> bool:
+        return isinstance(v, list) and len(v) <= 2 and all(whole(p, 1, own - 1) for p in v)
+
+    starts_in = state.get("starts")
+    if not (isinstance(starts_in, list) and 1 <= len(starts_in) <= 64 and all(
+            isinstance(e, dict) and whole(e.get("id"), 1) and sizes(e.get("sizes")) for e in starts_in)):
+        bad("its starting recipes")
+    starts = [{"id": e["id"], "sizes": list(e["sizes"]), "recipe": recipe(e.get("recipe"))} for e in starts_in]
+    weights = state.get("weights")
+    if "weights" not in state or weights is not None and not (isinstance(weights, list) and len(weights) == n
+                                                               and all(number(w) and w > 0 for w in weights)):
+        bad("the weights of its samples")
+    if not (whole(state.get("seed_bytes")) and number(state.get("seed_score"))
+            and number(state.get("seed_complexity")) and state["seed_complexity"] > 0
+            and whole(state.get("evaluations")) and number(state.get("seconds")) and whole(state.get("generation"))
+            and whole(state.get("next_id"), 1) and whole(state.get("input_bytes"))):
+        bad("its counters")
+    cur = state.get("current")
+    if not (isinstance(cur, dict) and whole(cur.get("tried")) and whole(cur.get("joined"))
+            and isinstance(cur.get("improved"), bool) and text(cur.get("note"))):
+        bad("the generation it was in")
+    rng = state.get("rng")
+    if not (isinstance(rng, list) and len(rng) == 3 and rng[0] == 3 and isinstance(rng[1], list)
+            and len(rng[1]) == 625 and all(whole(v, 0, 0xFFFFFFFF) for v in rng[1]) and rng[1][624] <= 624
+            and (rng[2] is None or (isinstance(rng[2], float) and math.isfinite(rng[2])))):
+        bad("its random numbers")
+    seen = state.get("seen")
+    if not (isinstance(seen, list) and len(seen) <= 20000000
+            and all(isinstance(k, str) and len(k) == 16 and set(k) <= _HEX16 for k in seen)):
+        bad("its list of the recipes that were tried")
+    pop_in = state.get("population")
+    if not (isinstance(pop_in, list) and 1 <= len(pop_in) <= MAX_POPULATION + 64 and all(
+            isinstance(m, dict) and whole(m.get("id"), 1) and parents(m.get("parents"), m["id"])
+            and whole(m.get("born")) and text(m.get("note")) and number(m.get("bytes")) and sizes(m.get("sizes"))
+            for m in pop_in)):
+        bad("its population")
+    if len({m["id"] for m in pop_in}) != len(pop_in):
+        bad("two recipes of its population have the same number")
+    population = [{"id": m["id"], "parents": list(m["parents"]), "born": m["born"], "note": m["note"],
+                   "bytes": float(m["bytes"]), "sizes": list(m["sizes"]), "recipe": recipe(m.get("recipe"))}
+                  for m in pop_in]
+    tree_in = state.get("tree")
+    if not (isinstance(tree_in, dict) and len(tree_in) <= 2000000):
+        bad("its family tree")
+    tree: Dict[str, Dict[str, Any]] = {}
+    for k, v in tree_in.items():
+        if not (isinstance(k, str) and k.isdigit() and len(k) <= 18 and int(k) >= 1 and isinstance(v, dict)
+                and parents(v.get("parents"), int(k)) and whole(v.get("born")) and text(v.get("note"))
+                and (v.get("bytes") is None or whole(v.get("bytes")))):
+            bad("its family tree")
+        tree[str(int(k))] = {"parents": list(v["parents"]), "born": v["born"], "note": v["note"], "bytes": v["bytes"]}
+    top = max([m["id"] for m in population] + [e["id"] for e in starts] + [int(k) for k in tree])
+    if state["next_id"] <= top:
+        bad("the numbering of its recipes")
+
+    def rows(name: str, wholes: Tuple[str, ...], numbers: Tuple[str, ...] = (), flags: Tuple[str, ...] = (),
+             optional: Tuple[str, ...] = ()) -> List[Dict[str, Any]]:
+        got = state.get(name)
+        if not (isinstance(got, list) and len(got) <= 1000000):
+            bad("its " + name)
+        out = []
+        for row in got:
+            if not (isinstance(row, dict) and all(whole(row.get(k)) for k in wholes)
+                    and all(number(row.get(k)) for k in numbers) and all(isinstance(row.get(k), bool) for k in flags)
+                    and text(row.get("note"))):
+                bad("its " + name)
+            item = {k: row[k] for k in wholes + numbers + flags + ("note",)}
+            for k in optional:
+                if k in row:
+                    if not (number(row[k]) or isinstance(row[k], bool)):
+                        bad("its " + name)
+                    item[k] = row[k]
+            out.append(item)
+        return out
+
+    history = rows("history", ("evals", "bytes"), ("seconds",), optional=("balanced_bytes", "generation", "id"))
+    generations = rows("generations", ("generation", "evaluations", "bytes", "worst", "members", "tried", "joined"),
+                       ("seconds", "mean"), ("improved",))
+    extra = state.get("extra", {})
+    if not isinstance(extra, dict):
+        bad("what was kept with it")
+    return {
+        "format": STATE_FORMAT, "version": STATE_VERSION, "puffinzip": str(state.get("puffinzip", ""))[:40],
+        "settings": {"population": cfg["population"], "speed_weight": float(cfg["speed_weight"]),
+                     "max_complexity": float(cfg["max_complexity"]), "balance": cfg["balance"], "seed": cfg["seed"],
+                     "memory": cfg["memory"]},
+        "samples": [{"name": s["name"], "bytes": s["bytes"], "digest": s["digest"]} for s in samples],
+        "input_bytes": state["input_bytes"], "starts": starts,
+        "weights": None if weights is None else [float(w) for w in weights],
+        "seed_bytes": state["seed_bytes"], "seed_score": float(state["seed_score"]),
+        "seed_complexity": float(state["seed_complexity"]), "evaluations": state["evaluations"],
+        "seconds": float(state["seconds"]), "generation": state["generation"],
+        "current": {"tried": cur["tried"], "joined": cur["joined"], "improved": cur["improved"], "note": cur["note"]},
+        "next_id": state["next_id"], "rng": [3, list(rng[1]), rng[2]], "seen": list(seen),
+        "population": population, "tree": tree, "history": history, "generations": generations, "extra": extra,
+    }
+
+
+# ---------------------------------------------------------------------------
+# the search loop
+# ---------------------------------------------------------------------------
+
 def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] = None, *,
-           minutes: float = 10.0, max_evaluations: Optional[int] = None, population: int = 8,
+           minutes: float = 10.0, max_evaluations: Optional[int] = None, population: Optional[int] = None,
            workers: Optional[int] = None, max_complexity: Optional[float] = None,
            max_slowdown: Optional[float] = None,
            speed_weight: float = 0.0003, memory: int = codec.DEFAULT_MEMORY, seed: int = 1,
            balance: bool = False, out_dir: Optional[str] = None,
            log: Callable[[str], None] = print,
-           progress: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
+           progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+           resume: Optional[Dict[str, Any]] = None,
+           checkpoint: Optional[Callable[[Dict[str, Any]], None]] = None,
+           checkpoint_seconds: float = CHECKPOINT_SECONDS,
+           extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Search for a recipe that makes ``samples`` as small as possible.
 
     ``score = bytes * (1 + speed_weight * complexity)``; lower is better.
@@ -658,9 +908,50 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     The report and the log always give real bytes (``bytes``, ``seed_bytes``);
     the balanced totals are reported next to them (``balanced_bytes``).
 
+    The population and its generations
+    ----------------------------------
+    The search keeps the ``population`` best recipes it has measured (8 if
+    not given).  A new recipe is made from one of them - the better of two
+    picked at random - by changing it, or now and then by giving it models of
+    a second one; it joins the population if it beats the worst member, which
+    then leaves.  Every ``population`` new recipes count as one *generation*
+    (generation 0 is the starting recipes).  Each recipe has a number and
+    knows the numbers of the recipes it was made from, so the way from a
+    starting recipe to the best one can be told (``lineage``).
+
     Two runs give the same result only with the same ``seed``, one worker and
     a ``max_evaluations`` limit that ends the search before the clock does:
     with several workers the order in which results arrive depends on timing.
+
+    Keeping a search and continuing it
+    ----------------------------------
+    The report holds the ``state`` of the search: its population, the family
+    tree, the random numbers, the counters - everything but the samples, of
+    which only names, sizes and fingerprints are kept.  It is plain data for
+    :func:`save_state`.  ``checkpoint``, if given, is called with such a state
+    at the end of a generation, at most every ``checkpoint_seconds``, so that
+    a search of hours survives a crash; with ``out_dir`` the state is also
+    written to ``search.json`` there, at the same moments and at the end.
+    ``extra`` is a dictionary of plain data that is kept in the state as it
+    is (``state["extra"]``), for whatever the program that runs the search
+    wants to find again; it is read every time a state is made, so it may
+    change while the search runs.  A search that is continued keeps what its
+    state holds there, with ``extra`` put over it.
+
+    Give a state back as ``resume`` (see :func:`load_state`) and the search
+    goes on where it stopped, for ``minutes`` and ``max_evaluations`` more.
+    Its population, limits, scoring and random numbers are those of the
+    state: ``seeds`` must not be given, and ``max_complexity``,
+    ``max_slowdown``, ``speed_weight``, ``balance`` and ``seed`` are not used
+    (``population``, if given, makes the population larger or smaller from
+    here on).  With the samples the state was made on - and the same
+    ``memory`` and program version - a search with one worker continues
+    exactly as if it had never stopped.  (A search remembers the last
+    ``SEEN_LIMIT`` recipes it has tried, so that it does not measure one twice;
+    a search of days forgets the oldest rather than fill the memory.)  With other samples every recipe of
+    the population and every starting recipe is measured again first
+    (``same_samples`` in the report is ``False`` then), and the history
+    begins anew, because sizes on different samples cannot be compared.
 
     ``progress``, if given, is called with a dictionary after every recipe that
     has been measured - a program with a display can follow the search that
@@ -672,80 +963,236 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     ``seed_bytes``, ``improved``: whether this recipe is a new best, and
     ``recipe`` and ``sizes``: the best recipe so far and the bytes it needs
     for each sample - both are the search's own objects, so read them only);
-    ``evaluations``, ``seconds`` and ``input_bytes`` are always there.  The
-    first ``"search"`` call describes the best starting recipe.
+    ``evaluations``, ``seconds``, ``input_bytes`` and ``generation`` (the
+    generations completed) are always there.  The first ``"search"`` call
+    describes the best starting recipe.
+
+    A search that is continued reports ``"resume"`` instead of ``"seeds"``:
+    with ``same_samples``, ``done`` and ``total`` (recipes measured again;
+    both 0 with the same samples) and, in the last such call, ``starts``: the
+    starting recipes that can be used here, each with ``recipe``, ``bytes``
+    and ``sizes``.  Its first ``"search"`` call describes the best recipe of
+    the population.
+
+    At the end of every generation - and once before the search begins - a
+    call with ``phase`` ``"generation"`` describes the population:
+    ``summary`` (``generation``, ``evaluations``, ``seconds``, ``bytes`` of
+    the best recipe, ``mean`` and ``worst`` of the population, ``members``,
+    and for the generation that has ended ``tried``, ``joined``,
+    ``improved`` and the ``note`` of its last new best), ``members`` (the
+    population, best first: ``id``, ``parents``, ``born``, ``note``,
+    ``bytes``, ``sizes``, ``recipe`` - again the search's own objects) and
+    ``lineage`` (the way to the best recipe, oldest first: ``id``, ``born``,
+    ``note``, ``bytes``, ``parents``; ``bytes`` is ``None`` for a recipe that
+    was never measured on these samples).
     """
+    from . import __version__
+
+    resumed = resume is not None
+    if resumed:
+        if seeds is not None:
+            raise ValueError("a search that is continued has its recipes already: give seeds or resume, not both")
+        kept = check_state(resume)
+        cfg = kept["settings"]
+        speed_weight, balance, seed = cfg["speed_weight"], cfg["balance"], cfg["seed"]
+        max_complexity, max_slowdown = cfg["max_complexity"], None
+        if population is None:
+            population = cfg["population"]
+    else:
+        if seeds is None:
+            seeds = [presets.get(n) for n in DEFAULT_SEEDS]
+        seeds = [R.validate(s) for s in seeds]
+        if max_slowdown is not None and not max_slowdown >= 1.0:
+            raise ValueError("max_slowdown must be 1.0 or more (1.15 allows a recipe that is 15% slower)")
+        if max_complexity is None:
+            max_complexity = max(complexity(s) for s in seeds) * 1.15
+    if population is None:
+        population = DEFAULT_POPULATION
+    if isinstance(population, bool) or not isinstance(population, int) or not 1 <= population <= MAX_POPULATION:
+        raise ValueError("population must be a whole number from 1 to %d" % MAX_POPULATION)
     rng = random.Random(seed)
-    if seeds is None:
-        seeds = [presets.get(n) for n in DEFAULT_SEEDS]
-    seeds = [R.validate(s) for s in seeds]
-    if max_slowdown is not None and not max_slowdown >= 1.0:
-        raise ValueError("max_slowdown must be 1.0 or more (1.15 allows a recipe that is 15% slower)")
-    if max_complexity is None:
-        max_complexity = max(complexity(s) for s in seeds) * 1.15
     workers = workers or max(1, (os.cpu_count() or 2))
     if not _jit.HAVE_NUMBA:
         workers = 1
     codec.warmup()
     total_in = sum(s.n for s in samples)
+    described = describe_samples(samples)
     log(f"evolve: {len(samples)} samples, {total_in:,} bytes; {workers} worker(s)"
         + ("" if max_slowdown is not None else f"; complexity limit {max_complexity:.0f}"))
 
     def score_of(nbytes: float, rec: Dict[str, Any]) -> float:
         return nbytes * (1.0 + speed_weight * complexity(rec))
 
-    seen = set()
-    pop: List[Individual] = []
+    seen: set = set()                        # fingerprints of the recipes tried, so that none is measured twice ...
+    order: "collections.deque[str]" = collections.deque()   # ... and the same, oldest first: a search of days
+    pop: List[Individual] = []                               #     forgets the oldest instead of filling the memory
+    starts: List[Individual] = []            # the starting recipes that can be used here, in the order given
+    tree: Dict[int, Dict[str, Any]] = {}     # number -> where that recipe came from, for the members and their ancestors
     history: List[Dict[str, Any]] = []
+    generations: List[Dict[str, Any]] = []
+    weights: Optional[List[float]] = None
     t_start = time.time()
-    evals = 0
+    before = kept["seconds"] if resumed else 0.0         # the time this search has worked in earlier runs
+    evals = kept["evaluations"] if resumed else 0        # recipes measured by this search, in all its runs
+    here = 0                                             # ... and in this run
+    generation = kept["generation"] if resumed else 0    # generations completed
+    current = dict(kept["current"]) if resumed else {"tried": 0, "joined": 0, "improved": False, "note": ""}
+    next_id = kept["next_id"] if resumed else len(seeds) + 1
+    same_samples: Optional[bool] = None
+
+    def seconds() -> float:
+        return before + (time.time() - t_start)
 
     def report(phase: str, **more: Any) -> None:
         if progress is not None:
-            state: Dict[str, Any] = {"phase": phase, "evaluations": evals, "seconds": time.time() - t_start,
-                                     "input_bytes": total_in}
+            state: Dict[str, Any] = {"phase": phase, "evaluations": evals, "seconds": seconds(),
+                                     "input_bytes": total_in, "generation": generation}
             state.update(more)
             progress(state)
 
-    report("seeds", done=0, total=len(seeds))
-    for i, s in enumerate(seeds):
-        key = _canon(s)
-        if key in seen:
-            continue
+    def weighed(sizes: Sequence[int]) -> float:
+        if weights is None:
+            return float(sum(sizes))
+        return float(sum(w * z for w, z in zip(weights, sizes)))
+
+    def see(key: str) -> None:
         seen.add(key)
-        nbytes, sizes = evaluate(s, samples, memory=memory)
-        evals += 1
-        if nbytes == float("inf"):
-            report("seeds", done=i + 1, total=len(seeds))
-            log(f"  seed {s.get('name', i)} does not fit into the memory budget and is not used")
-            continue
-        report("seeds", done=i + 1, total=len(seeds), recipe=s, bytes=int(nbytes), sizes=sizes)
-        pop.append(Individual(s, nbytes, sizes, score_of(nbytes, s), "seed %s" % s.get("name", i), 0))
-        log(f"  seed {s.get('name', i):10s} {int(nbytes):>10,} bytes ({100.0 * nbytes / total_in:.2f}%)  "
-            f"complexity {complexity(s):.0f}")
-    if not pop:
-        raise ValueError("none of the starting recipes fits into the memory budget (%d MiB)" % (memory >> 20))
-    pop.sort(key=lambda x: x.score)
-    weights: Optional[List[float]] = None
-    if balance and pop:
-        # every sample gets the same influence: sizes are measured relative to the best seed,
-        # scaled so that the best seed's balanced total equals its real total
-        base = pop[0].sizes
+        order.append(key)
+        if len(order) > SEEN_LIMIT:
+            seen.discard(order.popleft())
+
+    def remember(ind: Individual) -> None:
+        tree[ind.id] = {"parents": list(ind.parents), "born": ind.born, "note": ind.note, "bytes": ind.real}
+
+    def balance_on(base: Sequence[int]) -> List[float]:
+        # every sample gets the same influence: sizes are measured relative to the best starting recipe,
+        # scaled so that its balanced total equals its real total
         mean = sum(base) / float(len(base))
-        weights = [mean / max(1, b) for b in base]
-        for ind in pop:
-            ind.bytes = float(sum(w * z for w, z in zip(weights, ind.sizes)))
-            ind.score = score_of(ind.bytes, ind.recipe)
+        return [mean / max(1, b) for b in base]
+
+    if not resumed:
+        report("seeds", done=0, total=len(seeds))
+        for i, s in enumerate(seeds):
+            key = _key(s)
+            if key in seen:
+                continue
+            see(key)
+            nbytes, sizes = evaluate(s, samples, memory=memory)
+            evals += 1
+            here += 1
+            if nbytes == float("inf"):
+                report("seeds", done=i + 1, total=len(seeds))
+                log(f"  seed {s.get('name', i)} does not fit into the memory budget and is not used")
+                continue
+            report("seeds", done=i + 1, total=len(seeds), recipe=s, bytes=int(nbytes), sizes=sizes)
+            ind = Individual(i + 1, [], s, nbytes, sizes, score_of(nbytes, s), "seed %s" % s.get("name", i), 0)
+            pop.append(ind)
+            starts.append(ind)
+            log(f"  seed {s.get('name', i):10s} {int(nbytes):>10,} bytes ({100.0 * nbytes / total_in:.2f}%)  "
+                f"complexity {complexity(s):.0f}")
+        if not pop:
+            raise ValueError("none of the starting recipes fits into the memory budget (%d MiB)" % (memory >> 20))
         pop.sort(key=lambda x: x.score)
-        log("  balanced scoring: every sample counts the same, whatever its size (sizes shown are real bytes)")
+        if balance:
+            weights = balance_on(pop[0].sizes)
+            for ind in pop:
+                ind.bytes = weighed(ind.sizes)
+                ind.score = score_of(ind.bytes, ind.recipe)
+            pop.sort(key=lambda x: x.score)
+            log("  balanced scoring: every sample counts the same, whatever its size (sizes shown are real bytes)")
+        seed_best = pop[0].bytes             # equal to seed_real, also with balanced scoring (see above)
+        seed_real = pop[0].real
+        seed_cost = complexity(pop[0].recipe)
+        if max_slowdown is not None:
+            max_complexity = seed_cost * max_slowdown        # (the search below reads it when it makes a recipe)
+            log(f"  complexity limit {max_complexity:.0f}: {max_slowdown:.2f} times the best starting recipe")
+        for ind in pop:
+            remember(ind)
+    else:
+        for key in kept["seen"][-SEEN_LIMIT:]:
+            if key not in seen:
+                see(key)
+        weights = kept["weights"]
+        rng.setstate((3, tuple(kept["rng"][1]), kept["rng"][2]))
+        starts = [Individual(e["id"], [], e["recipe"], 0.0, e["sizes"], 0.0,
+                             "seed %s" % e["recipe"].get("name", e["id"] - 1), 0) for e in kept["starts"]]
+        pop = [Individual(m["id"], m["parents"], m["recipe"], m["bytes"], m["sizes"],
+                          score_of(m["bytes"], m["recipe"]), m["note"], m["born"]) for m in kept["population"]]
+        tree = {int(k): v for k, v in kept["tree"].items()}
+        history = kept["history"]
+        generations = kept["generations"]
+        seed_best, seed_real, seed_cost = kept["seed_score"], kept["seed_bytes"], kept["seed_complexity"]
+        same_samples = ([(d["bytes"], d["digest"]) for d in described]
+                        == [(d["bytes"], d["digest"]) for d in kept["samples"]]
+                        and cfg["memory"] == memory and kept["puffinzip"] == __version__)
+        log(f"  continuing a search: generation {generation}, {evals} recipes tried, "
+            f"population of {len(pop)}" + ("" if same_samples else "; it worked on other samples before"))
+        again = 0 if same_samples else len({ind.id for ind in starts + pop})
+        report("resume", same_samples=same_samples, done=0, total=again)
+        if not same_samples:
+            # Sizes on other samples (or with another memory budget, or from another version of the program)
+            # say nothing here: every recipe is measured again, the starting recipes first - they are the
+            # yardstick - and the history begins anew.
+            log("  its recipes are measured again on these samples first")
+            todo = starts + [ind for ind in pop if ind.id not in {s.id for s in starts}]
+            measured: List[Tuple[float, List[int]]] = []
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for nbytes, sizes in pool.map(lambda ind: evaluate(ind.recipe, samples, memory=memory), todo):
+                    measured.append((nbytes, sizes))
+                    evals += 1
+                    here += 1
+                    report("resume", same_samples=False, done=len(measured), total=len(todo))
+            got = {ind.id: result for ind, result in zip(todo, measured)}
+            for ind in starts + pop:
+                ind.bytes, ind.sizes = got[ind.id][0], list(got[ind.id][1])
+            starts = [ind for ind in starts if ind.bytes != float("inf")]
+            pop = [ind for ind in pop if ind.bytes != float("inf")]
+            if not starts and not pop:
+                raise ValueError("none of the recipes of this search fits into the memory budget (%d MiB)"
+                                 % (memory >> 20))
+            if not starts:                   # (the yardstick is then the best of what is left)
+                starts = [min(pop, key=lambda x: x.bytes)]
+            if not pop:
+                pop = list(starts)
+            weights = None
+            for ind in starts:
+                ind.score = score_of(ind.bytes, ind.recipe)
+            first = min(starts, key=lambda x: x.score)
+            if balance:
+                weights = balance_on(first.sizes)
+                for ind in starts:
+                    ind.bytes = weighed(ind.sizes)
+                    ind.score = score_of(ind.bytes, ind.recipe)
+                first = min(starts, key=lambda x: x.score)
+            seed_best, seed_real, seed_cost = first.bytes, first.real, complexity(first.recipe)
+            for ind in pop:
+                ind.bytes = weighed(ind.sizes)
+                ind.score = score_of(ind.bytes, ind.recipe)
+            pop.sort(key=lambda x: x.score)
+            members = {ind.id for ind in pop} | {ind.id for ind in starts}
+            for ident, node in tree.items():
+                if ident not in members:
+                    node["bytes"] = None     # (never measured on these samples)
+            for ind in pop + starts:
+                remember(ind)
+            seen.clear()
+            order.clear()
+            for ind in pop + starts:
+                if _key(ind.recipe) not in seen:
+                    see(_key(ind.recipe))
+            history.clear()
+            generations.clear()
+            current = {"tried": 0, "joined": 0, "improved": False, "note": ""}
+        else:
+            for ind in starts:
+                ind.bytes = weighed(ind.sizes)
+                ind.score = score_of(ind.bytes, ind.recipe)
+        if len(pop) > population:
+            del pop[population:]
+        report("resume", same_samples=same_samples, done=again, total=again,
+               starts=[{"recipe": ind.recipe, "bytes": ind.real, "sizes": ind.sizes} for ind in starts])
     log("  each line below is a new best score: the size, with a small penalty for slower recipes" if speed_weight > 0
         else "  each line below is a new best: a smaller size than any recipe before it")
-    seed_best = pop[0].bytes                 # equal to seed_real, also with balanced scoring (see above)
-    seed_real = pop[0].real
-    seed_cost = complexity(pop[0].recipe)
-    if max_slowdown is not None:
-        max_complexity = seed_cost * max_slowdown        # (the search below reads it when it makes a recipe)
-        log(f"  complexity limit {max_complexity:.0f}: {max_slowdown:.2f} times the best starting recipe")
     best = pop[0]
 
     def versus_start(ind: Individual) -> str:
@@ -754,16 +1201,113 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
             text += ", %+.2f%% with every sample counted the same" % (100.0 * (ind.bytes / seed_best - 1))
         return text
 
-    def entry(ind: Individual, seconds: float) -> Dict[str, Any]:
-        item = {"evals": evals, "seconds": seconds, "bytes": ind.real, "note": ind.note}
+    def entry(ind: Individual, at: float) -> Dict[str, Any]:
+        item = {"evals": evals, "seconds": at, "bytes": ind.real, "note": ind.note, "generation": ind.born,
+                "id": ind.id}
         if weights is not None:
             item["balanced_bytes"] = ind.bytes
         return item
 
-    history.append(entry(best, 0.0))
+    def lineage(ind: Individual) -> List[Dict[str, Any]]:
+        """The way from a starting recipe to ``ind``, oldest first (a recipe's first parent is the one it was
+        changed from; the second, if there is one, only gave models)."""
+        steps: List[Dict[str, Any]] = []
+        ident = ind.id
+        while ident in tree:
+            node = tree[ident]
+            steps.append({"id": ident, "born": node["born"], "note": node["note"], "bytes": node["bytes"],
+                          "parents": list(node["parents"])})
+            if not node["parents"]:
+                break
+            ident = node["parents"][0]       # (always a smaller number, so this ends)
+        steps.reverse()
+        return steps
+
+    def summary(tried: int, joined: int, improved: bool, note: str) -> Dict[str, Any]:
+        reals = [p.real for p in pop]
+        return {"generation": generation, "evaluations": evals, "seconds": round(seconds(), 1), "bytes": best.real,
+                "mean": sum(reals) / float(len(reals)), "worst": max(reals), "members": len(pop),
+                "tried": tried, "joined": joined, "improved": improved, "note": note}
+
+    def describe_generation(item: Optional[Dict[str, Any]]) -> None:
+        report("generation", bytes=best.real, seed_bytes=seed_real, summary=item, lineage=lineage(best),
+               members=[{"id": p.id, "parents": p.parents, "born": p.born, "note": p.note, "bytes": p.real,
+                         "sizes": p.sizes, "recipe": p.recipe} for p in pop])
+
+    if not history:
+        history.append(entry(best, round(seconds(), 1) if resumed else 0.0))
+    if not generations:
+        generations.append(summary(len(pop), len(pop), False, ""))
     deadline = t_start + minutes * 60.0
+    describe_generation(generations[-1] if generations[-1]["generation"] == generation else None)
     report("search", bytes=best.real, seed_bytes=seed_real, improved=True, note=best.note,
            recipe=best.recipe, sizes=best.sizes)
+
+    flying: Dict[Any, Tuple[List[int], str, int]] = {}     # a recipe being measured -> its parents, key and number
+
+    def prune() -> None:
+        """Keep the members, the starting recipes and their ancestors in the family tree; forget the rest."""
+        # (the parents of recipes still being measured stay too: such a recipe may join the population later)
+        wanted = ({p.id for p in pop} | {s.id for s in starts}
+                  | {ident for parents, _key_of_it, _ident in flying.values() for ident in parents})
+        stack = list(wanted)
+        while stack:
+            for parent in tree.get(stack.pop(), {"parents": []})["parents"]:
+                if parent not in wanted:
+                    wanted.add(parent)
+                    stack.append(parent)
+        for ident in [i for i in tree if i not in wanted]:
+            del tree[ident]
+
+    def snapshot() -> Dict[str, Any]:
+        """The state of the search as plain data that owns everything it holds."""
+        prune()
+        unfinished = {key for _parents, key, _ident in flying.values()}
+        return {
+            "format": STATE_FORMAT, "version": STATE_VERSION, "puffinzip": __version__,
+            "settings": {"population": population, "speed_weight": float(speed_weight),
+                         "max_complexity": float(max_complexity), "balance": bool(balance), "seed": seed,
+                         "memory": int(memory)},
+            "samples": [dict(d) for d in described], "input_bytes": total_in,
+            "starts": [{"id": s.id, "recipe": R.clone(s.recipe), "sizes": list(s.sizes)} for s in starts],
+            "weights": None if weights is None else list(weights),
+            "seed_bytes": seed_real, "seed_score": float(seed_best), "seed_complexity": float(seed_cost),
+            "evaluations": evals, "seconds": round(seconds(), 3), "generation": generation,
+            "current": dict(current), "next_id": next_id,
+            "rng": [3, list(rng.getstate()[1]), rng.getstate()[2]],
+            "seen": [key for key in order if key not in unfinished],
+            "population": [{"id": p.id, "parents": list(p.parents), "born": p.born, "note": p.note,
+                            "bytes": float(p.bytes), "sizes": list(p.sizes), "recipe": R.clone(p.recipe)}
+                           for p in pop],
+            "tree": {str(i): dict(node, parents=list(node["parents"])) for i, node in sorted(tree.items())},
+            "history": [dict(h) for h in history], "generations": [dict(g) for g in generations],
+            "extra": dict(kept["extra"] if resumed else {}, **(extra or {})),
+        }
+
+    last_kept = time.time()
+    keeping_failed = False
+
+    def keep(state: Optional[Dict[str, Any]] = None) -> None:
+        """Hand the state of the search to whoever keeps it.  A search of hours is not lost because the disk
+        is full: the problem is said once, and the search goes on."""
+        nonlocal last_kept, keeping_failed
+        last_kept = time.time()
+        if checkpoint is None and not out_dir:
+            return
+        try:
+            fresh = state is None
+            if fresh:
+                state = snapshot()
+            if out_dir:
+                save_state(state, os.path.join(out_dir, "search.json"))
+            if checkpoint is not None:
+                # (a state that was handed in is also the report's: the receiver gets its own copy)
+                checkpoint(state if fresh else copy.deepcopy(state))
+            keeping_failed = False
+        except (OSError, ValueError, TypeError) as exc:        # (a full disk; something in extra that is not data)
+            if not keeping_failed:
+                log(f"  the state of the search could not be saved ({exc}); the search goes on")
+            keeping_failed = True
 
     def save() -> None:
         if not out_dir:
@@ -781,21 +1325,23 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
             json.dump({"total_input_bytes": total_in, "seed_bytes": seed_real, "history": history,
                        "samples": [{"name": s.name, "bytes": s.n} for s in samples]}, fh, indent=1)
 
-    def make_child() -> Optional[Tuple[Dict[str, Any], str]]:
+    def make_child() -> Optional[Tuple[Dict[str, Any], str, List[int], str]]:
         for _ in range(30):
             a = min(rng.sample(pop, min(2, len(pop))), key=lambda x: x.score)
+            parents = [a.id]
             if len(pop) > 1 and rng.random() < 0.15:
                 b = rng.choice(pop)
                 res = crossover(a.recipe, b.recipe, rng, max_complexity) if b is not a else None
+                parents.append(b.id)
             else:
                 res = mutate(a.recipe, rng, max_complexity)
             if res is None:
                 continue
-            key = _canon(res[0])
+            key = _key(res[0])
             if key in seen:
                 continue
-            seen.add(key)
-            return res
+            see(key)
+            return res[0], res[1], parents, key
         return None
 
     def run_one(job):
@@ -804,68 +1350,99 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
         return rec, note, nbytes, sizes
 
     interrupted = False
+    tree_limit = 2 * len(tree) + 1000        # the family tree is pruned whenever it has grown past this
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            pending = set()
             last_log = time.time()
             while True:
                 now = time.time()
                 stop = now >= deadline
-                while not stop and len(pending) < workers and (max_evaluations is None
-                                                               or evals + len(pending) < max_evaluations):
+                while not stop and len(flying) < workers and (max_evaluations is None
+                                                              or here + len(flying) < max_evaluations):
                     child = make_child()
                     if child is None:
                         break
-                    pending.add(pool.submit(run_one, (child[0], child[1], list(best.sizes))))
-                if not pending:
+                    flying[pool.submit(run_one, (child[0], child[1], list(best.sizes)))] = (child[2], child[3], next_id)
+                    next_id += 1
+                if not flying:
                     break
-                done = [f for f in pending if f.done()]
+                done = [f for f in flying if f.done()]
                 if not done:
                     time.sleep(0.02)
                     continue
                 for fut in done:
-                    pending.discard(fut)
-                    rec, note, nbytes, sizes = fut.result()
+                    rec, note, nbytes, sizes = fut.result()      # (raises if the search is being stopped)
+                    parents, _key_of_it, ident = flying.pop(fut)
                     evals += 1
+                    here += 1
+                    current["tried"] += 1
                     if nbytes == float("inf"):
                         report("search", bytes=best.real, seed_bytes=seed_real, improved=False, note=note,
                                recipe=best.recipe, sizes=best.sizes)
-                        continue
-                    ind = Individual(rec, nbytes, sizes, score_of(nbytes, rec), note, evals)
-                    if ind.score < pop[-1].score or len(pop) < population:
-                        pop.append(ind)
-                        pop.sort(key=lambda x: x.score)
-                        del pop[population:]
-                    improved = ind.score < best.score
-                    if improved:
-                        best = ind
-                        elapsed = time.time() - t_start
-                        history.append(entry(ind, round(elapsed, 1)))
-                        log(f"  [{elapsed / 60.0:6.1f} min, {evals:5d} tried] {ind.real:>10,} bytes "
-                            f"({versus_start(ind)})  {note}")
-                        save()
-                    report("search", bytes=best.real, seed_bytes=seed_real, improved=improved, note=note,
-                           recipe=best.recipe, sizes=best.sizes)
+                    else:
+                        ind = Individual(ident, parents, rec, nbytes, sizes, score_of(nbytes, rec), note,
+                                         generation + 1)
+                        if ind.score < pop[-1].score or len(pop) < population:
+                            pop.append(ind)
+                            pop.sort(key=lambda x: x.score)
+                            del pop[population:]
+                            if any(p is ind for p in pop):
+                                remember(ind)
+                                current["joined"] += 1
+                        improved = ind.score < best.score
+                        if improved:
+                            best = ind
+                            current["improved"] = True
+                            current["note"] = note
+                            elapsed = seconds()
+                            history.append(entry(ind, round(elapsed, 1)))
+                            log(f"  [{elapsed / 60.0:6.1f} min, generation {generation + 1:3d}, {evals:5d} tried] "
+                                f"{ind.real:>10,} bytes ({versus_start(ind)})  {note}")
+                            save()
+                        report("search", bytes=best.real, seed_bytes=seed_real, improved=improved, note=note,
+                               recipe=best.recipe, sizes=best.sizes)
+                    if current["tried"] >= population:           # a generation is complete
+                        generation += 1
+                        generations.append(summary(current["tried"], current["joined"], current["improved"],
+                                                   current["note"]))
+                        if len(generations) > MAX_KEPT_GENERATIONS:
+                            del generations[1:len(generations) // 2:2]
+                        current = {"tried": 0, "joined": 0, "improved": False, "note": ""}
+                        if len(tree) > tree_limit:
+                            prune()
+                            tree_limit = 2 * len(tree) + 1000
+                        describe_generation(generations[-1])
+                        if time.time() - last_kept >= checkpoint_seconds:
+                            keep()
                 if time.time() - last_log > 120:
                     last_log = time.time()
-                    log(f"  ... {evals} recipes tried, best {best.real:,} bytes")
+                    log(f"  ... generation {generation + 1}, {evals} recipes tried, best {best.real:,} bytes")
     except KeyboardInterrupt:
         # Ctrl-C (see codec.interrupt): stop searching, keep what has been found
         interrupted = True
         log("evolve: interrupted - keeping the best recipe found so far")
+    # (recipes that were still being measured count as never tried: they may be made again)
+    final = snapshot()
+    flying.clear()
     save()
+    keep(final)
     elapsed = time.time() - t_start
-    log(f"evolve: finished after {elapsed / 60.0:.1f} min and {evals} recipes; best {best.real:,} bytes "
+    log(f"evolve: finished after {elapsed / 60.0:.1f} min and {here if resumed else evals} recipes"
+        + (f" ({evals} in all, generation {generation})" if resumed else "")
+        + f"; best {best.real:,} bytes "
         f"({100.0 * best.real / total_in:.2f}% of the sample; {versus_start(best)})")
     out = R.clone(best.recipe)
     out["name"] = "evolved"
-    report = {"recipe": out, "bytes": best.real, "seed_bytes": seed_real, "input_bytes": total_in,
-              "evaluations": evals, "seconds": elapsed, "history": history, "balanced": bool(balance),
+    result = {"recipe": out, "bytes": best.real, "seed_bytes": seed_real, "input_bytes": total_in,
+              "evaluations": evals, "seconds": seconds(), "history": history, "balanced": bool(balance),
               "interrupted": interrupted,
               "complexity": complexity(best.recipe), "seed_complexity": seed_cost,
               "sizes": list(best.sizes),
-              "population": [{"bytes": p.real, "note": p.note} for p in pop]}
+              "population": [{"id": p.id, "parents": list(p.parents), "born": p.born, "bytes": p.real,
+                              "note": p.note, "sizes": list(p.sizes), "recipe": p.recipe} for p in pop],
+              "generation": generation, "generations": generations, "lineage": lineage(best),
+              "resumed": resumed, "same_samples": same_samples, "measured": here, "state": final}
     if weights is not None:
-        report["balanced_bytes"] = best.bytes
-        report["seed_balanced_bytes"] = seed_best
-    return report
+        result["balanced_bytes"] = best.bytes
+        result["seed_balanced_bytes"] = seed_best
+    return result

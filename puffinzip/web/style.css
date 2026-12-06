@@ -384,9 +384,11 @@ select, input[type="text"], input[type="number"] {
 
 .result-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
 .result-head h2 { margin: 0; }
+.head-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
 figure { margin: 22px 0 0; }
 figure:first-child { margin-top: 0; }
+.fig-gap:not(:empty) { margin-top: 30px; }     /* a second chart under the first one */
 .fig-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .fig-title { font-weight: 650; }
 .fig-sub { color: var(--text-2); font-size: 13px; }
@@ -437,6 +439,17 @@ figcaption { color: var(--text-2); font-size: 13px; margin-top: 10px; max-width:
 .plot .end-label { fill: var(--text); font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .plot .cross { stroke: var(--axis); stroke-width: 1; }
 .plot .hit { fill: transparent; cursor: crosshair; }
+.plot .series.quiet { stroke: var(--series-quiet); stroke-dasharray: 5 4; }   /* the average: gray and dashed */
+.plot .band { fill: var(--wash); stroke: none; }                             /* from the best to the worst */
+.plot .end-label.quiet { fill: var(--text-2); font-weight: 500; }
+
+/* the legend above a chart with more than one series; the keys look like the marks */
+.legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-bottom: 8px; font-size: 13px; color: var(--text-2); }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.legend .key { display: inline-block; flex: none; width: 20px; }
+.legend .key.line { height: 0; border-top: 2px solid var(--series-1); }
+.legend .key.line.quiet { border-top: 2px dashed var(--series-quiet); }
+.legend .key.band { height: 10px; border-radius: 2px; background: var(--wash); border: 1px solid var(--axis); }
 .plot:focus-visible { outline-offset: 4px; }
 
 .tip {
@@ -467,6 +480,7 @@ th { color: var(--text-2); font-weight: 550; font-size: 13px; white-space: nowra
 td.num, th.num { text-align: right; white-space: nowrap; }
 td.num { font-variant-numeric: tabular-nums; }
 td.name { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+td.note { min-width: 18ch; max-width: 52ch; font-size: 13px; overflow-wrap: anywhere; }
 tr.total td { font-weight: 650; border-top: 1px solid var(--axis); border-bottom: 0; }
 td.best { font-weight: 650; position: relative; }
 td.best::after {                      /* the mark sits in the padding, so the digits stay in line */

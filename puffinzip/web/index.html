@@ -140,13 +140,21 @@
 
   <div class="card">
     <h2><span class="step">2</span> Run the comparison</h2>
+    <div class="fields two">
+      <label class="field">
+        <span class="label">Model</span>
+        <select id="compare-model"></select>
+        <span class="hint" id="compare-model-hint"></span>
+      </label>
+    </div>
+    <label class="check" id="compare-auto-row" hidden>
+      <input type="checkbox" id="compare-auto" checked>
+      <span>Also compress every file with <em>Automatic</em>, to see whether this model does better
+        <span class="muted">(takes about twice as long)</span></span>
+    </label>
     <details class="options">
       <summary>Options <span class="muted">(the defaults are fine)</span></summary>
       <div class="fields">
-        <label class="field">
-          <span class="label">Model</span>
-          <select id="compare-model"></select>
-        </label>
         <label class="field">
           <span class="label">Effort</span>
           <select id="compare-effort">
@@ -191,8 +199,15 @@
 
   <div class="card">
     <h2><span class="step">2</span> Search</h2>
-    <div class="fields two">
+    <div class="fields">
       <label class="field">
+        <span class="label">What to do</span>
+        <select id="evolve-what"></select>
+        <span class="hint" id="evolve-what-hint"></span>
+      </label>
+    </div>
+    <div class="fields two">
+      <label class="field" id="evolve-name-row">
         <span class="label">Name of the new model</span>
         <input type="text" id="evolve-name" value="my-model" maxlength="40" spellcheck="false" autocomplete="off">
       </label>
@@ -201,16 +216,23 @@
         <input type="number" id="evolve-minutes" value="5" min="0.1" max="1440" step="any">
         <span class="hint">Longer finds more. Ten minutes shows whether it helps; a night finds most of it.</span>
       </label>
+      <label class="field" id="evolve-start-row">
+        <span class="label">Start from</span>
+        <select id="evolve-start"></select>
+        <span class="hint">The search changes this model again and again and keeps what makes your samples
+          smaller. Choose a model of your own to train it further; the result then has to beat that model
+          (otherwise <em>Automatic</em> and the built-in models).</span>
+      </label>
+      <label class="field">
+        <span class="label">Population</span>
+        <input type="number" id="evolve-population" value="8" min="2" max="256" step="1">
+        <span class="hint">How many of its best recipes the search keeps and breeds from; each generation is that
+          many new recipes. A larger population follows more paths at once and needs a longer search.</span>
+      </label>
     </div>
-    <details class="options">
+    <details class="options" id="evolve-options">
       <summary>Options <span class="muted">(the defaults are fine)</span></summary>
       <div class="fields two">
-        <label class="field">
-          <span class="label">Start from</span>
-          <select id="evolve-start"></select>
-          <span class="hint">If you choose a model here, the search starts from it, and the result has to beat
-            that model (instead of <em>Automatic</em> and the built-in models).</span>
-        </label>
         <label class="field">
           <span class="label">May become slower by up to (percent)</span>
           <input type="number" id="evolve-slowdown" value="15" min="0" max="200" step="1">
@@ -250,6 +272,13 @@
     </div>
   </div>
   <div id="models-details"></div>
+  <div class="card">
+    <h2>Searches you can continue</h2>
+    <p class="muted">Every search keeps its population, its family tree and where it stopped – never the content
+      of your files – so that it can go on later: with the same files exactly where it stopped, with other files
+      after it has measured its recipes on those.</p>
+    <div id="searches-list"></div>
+  </div>
 </section>
 
 <!-- ======================================================= files -->
@@ -286,10 +315,12 @@
     <dl>
       <dt>Compress</dt><dd>One file in, one <code>.pz</code> file out, with a comparison against the standard tools.</dd>
       <dt>Unpack</dt><dd>A <code>.pz</code> file in, the original out.</dd>
-      <dt>Compare</dt><dd>Several files, every compressor, a table and a chart of the result.</dd>
+      <dt>Compare</dt><dd>Several files, every compressor, a table and a chart of the result – also for a model of
+        your own, with Automatic beside it.</dd>
       <dt>Evolve</dt><dd>Search for a model that fits your own kind of files; it is kept only if it really
-        makes them smaller.</dd>
-      <dt>Models</dt><dd>The built-in models and your own, with what is inside them.</dd>
+        makes them smaller. A search can be continued later, and a model of your own can be trained further.</dd>
+      <dt>Models</dt><dd>The built-in models and your own, with what is inside them; train a model of your own
+        further, or test it on files. Also the searches that can be continued.</dd>
       <dt>Files</dt><dd>What the page currently keeps, to download or remove.</dd>
     </dl>
     <h2>Good to know</h2>
@@ -308,7 +339,7 @@
     <pre>puffinzip compress report.txt        # writes report.txt.pz
 puffinzip decompress report.txt.pz   # restores report.txt
 puffinzip bench some_folder          # the comparison
-puffinzip evolve some_folder         # the search
+puffinzip evolve some_folder         # the search (again with --continue to go on with it)
 puffinzip web                        # this page</pre>
     <p class="muted" id="help-folders"></p>
   </div>
