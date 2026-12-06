@@ -632,7 +632,8 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
            workers: Optional[int] = None, max_complexity: Optional[float] = None,
            speed_weight: float = 0.0003, memory: int = codec.DEFAULT_MEMORY, seed: int = 1,
            balance: bool = False, out_dir: Optional[str] = None,
-           log: Callable[[str], None] = print) -> Dict[str, Any]:
+           log: Callable[[str], None] = print,
+           progress: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
     """Search for a recipe that makes ``samples`` as small as possible.
 
     ``score = bytes * (1 + speed_weight * complexity)``; lower is better.
@@ -648,6 +649,14 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     Two runs give the same result only with the same ``seed``, one worker and
     a ``max_evaluations`` limit that ends the search before the clock does:
     with several workers the order in which results arrive depends on timing.
+
+    ``progress``, if given, is called with a dictionary after every recipe that
+    has been measured - a program with a display can follow the search that
+    way instead of reading the log.  ``phase`` is ``"seeds"`` while the
+    starting recipes are measured (with ``done`` and ``total``) and
+    ``"search"`` afterwards (with ``bytes``, the best real size so far,
+    ``seed_bytes``, and ``improved``: whether this recipe is a new best);
+    ``evaluations``, ``seconds`` and ``input_bytes`` are always there.
     """
     rng = random.Random(seed)
     if seeds is None:
@@ -671,6 +680,15 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     history: List[Dict[str, Any]] = []
     t_start = time.time()
     evals = 0
+
+    def report(phase: str, **more: Any) -> None:
+        if progress is not None:
+            state: Dict[str, Any] = {"phase": phase, "evaluations": evals, "seconds": time.time() - t_start,
+                                     "input_bytes": total_in}
+            state.update(more)
+            progress(state)
+
+    report("seeds", done=0, total=len(seeds))
     for i, s in enumerate(seeds):
         key = _canon(s)
         if key in seen:
@@ -678,6 +696,7 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
         seen.add(key)
         nbytes, sizes = evaluate(s, samples, memory=memory)
         evals += 1
+        report("seeds", done=i + 1, total=len(seeds))
         if nbytes == float("inf"):
             log(f"  seed {s.get('name', i)} does not fit into the memory budget and is not used")
             continue
@@ -718,6 +737,7 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
 
     history.append(entry(best, 0.0))
     deadline = t_start + minutes * 60.0
+    report("search", bytes=best.real, seed_bytes=seed_real, improved=True, note=best.note)
 
     def save() -> None:
         if not out_dir:
@@ -782,19 +802,22 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
                     rec, note, nbytes, sizes = fut.result()
                     evals += 1
                     if nbytes == float("inf"):
+                        report("search", bytes=best.real, seed_bytes=seed_real, improved=False, note=note)
                         continue
                     ind = Individual(rec, nbytes, sizes, score_of(nbytes, rec), note, evals)
                     if ind.score < pop[-1].score or len(pop) < population:
                         pop.append(ind)
                         pop.sort(key=lambda x: x.score)
                         del pop[population:]
-                    if ind.score < best.score:
+                    improved = ind.score < best.score
+                    if improved:
                         best = ind
                         elapsed = time.time() - t_start
                         history.append(entry(ind, round(elapsed, 1)))
                         log(f"  [{elapsed / 60.0:6.1f} min, {evals:5d} tried] {ind.real:>10,} bytes "
                             f"({versus_start(ind)})  {note}")
                         save()
+                    report("search", bytes=best.real, seed_bytes=seed_real, improved=improved, note=note)
                 if time.time() - last_log > 120:
                     last_log = time.time()
                     log(f"  ... {evals} recipes tried, best {best.real:,} bytes")

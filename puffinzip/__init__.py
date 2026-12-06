@@ -26,7 +26,7 @@ See ``docs/HOW_IT_WORKS.md`` for a gentle explanation of what happens inside.
 from __future__ import annotations
 
 from ._jit import HAVE_NUMBA, NUMBA_VERSION
-from .codec import (CorruptDataError, MemoryLimitError, PuffinZipError, compress, compress_file,
+from .codec import (CorruptDataError, MemoryLimitError, Meter, PuffinZipError, compress, compress_file,
                     decompress, decompress_file, info, info_file, interrupt, warmup)
 from .presets import PRESET_IDS, PRESETS
 from .recipe import RecipeError
@@ -35,6 +35,7 @@ __version__ = "1.0.0"
 
 __all__ = [
     "compress", "decompress", "compress_file", "decompress_file", "info", "info_file", "interrupt", "warmup",
+    "Meter",
     "PuffinZipError", "CorruptDataError", "MemoryLimitError", "RecipeError",
     "PRESETS", "PRESET_IDS", "HAVE_NUMBA", "NUMBA_VERSION", "__version__",
 ]

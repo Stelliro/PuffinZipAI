@@ -182,19 +182,128 @@ def interrupt(stop: bool = True) -> None:
     _STOP[0] = 1 if stop else 0
 
 
+class _FrameMeter:
+    """Progress of the kernel runs that together produce (or read) one frame."""
+
+    __slots__ = ("weight", "planned", "finished", "live", "closed", "_lock")
+
+    def __init__(self, weight: int, lock: "threading.Lock") -> None:
+        self.weight = weight                 # bytes of original data in the frame
+        self.planned = 0                     # bytes the kernel is expected to code for it, trial runs included
+        self.finished = 0                    # ... of which belong to runs that are over
+        self.live: Dict[int, Tuple[np.ndarray, int, int]] = {}    # runs in progress: (P, primer bytes, data bytes)
+        self.closed = False
+        self._lock = lock
+
+    def plan(self, amount: int) -> None:
+        with self._lock:
+            self.planned += amount
+
+    def tick(self, amount: int) -> None:
+        """A planned run over ``amount`` bytes has ended, or turned out not to be needed."""
+        with self._lock:
+            self.finished += amount
+
+    def watch(self, P: np.ndarray, skip: int, n: int) -> None:
+        with self._lock:
+            self.live[id(P)] = (P, skip, n)
+
+    def unwatch(self, P: np.ndarray) -> None:
+        with self._lock:
+            self.live.pop(id(P), None)
+
+    def close(self) -> None:
+        """The frame is complete."""
+        with self._lock:
+            self.closed = True
+            self.live.clear()
+
+    def share(self) -> float:
+        """Share of this frame's work that is done (the caller holds the lock)."""
+        if self.closed:
+            return 1.0
+        if self.planned <= 0:
+            return 0.0
+        done = self.finished
+        for P, skip, n in self.live.values():
+            done += max(0, min(int(P[kernel.P_POS]) - skip, n))
+        return min(0.999, done / float(self.planned))
+
+
+class Meter:
+    """Lets another thread see how far a ``compress_file`` or ``decompress_file`` call has got.
+
+    The ``progress`` callback of those functions fires when a whole frame is
+    finished, and a frame holds up to 64 MiB - a minute of work or more.  A
+    meter looks *into* the frames that are being worked on (the kernel notes
+    its position every 2048 bytes), so it can be asked at any moment::
+
+        meter = puffinzip.Meter()
+        job = threading.Thread(target=puffinzip.compress_file, args=(src, dst), kwargs={"meter": meter})
+        job.start()
+        while job.is_alive():
+            print("%3.0f %%" % (100 * meter.fraction()))
+            time.sleep(0.5)
+
+    ``fraction()`` counts the work of the kernel, trial runs included, so it
+    moves steadily and never backwards.  It reaches 1.0 only when everything
+    has been coded; writing the last bytes to the file may follow.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._frames: List[_FrameMeter] = []
+        self._total = 0
+        self._high = 0.0
+
+    @property
+    def total(self) -> int:
+        """Bytes of original data the call is about (0 until that is known)."""
+        return self._total
+
+    def _begin(self, total: int) -> None:
+        with self._lock:
+            self._frames = []
+            self._total = total
+            self._high = 0.0
+
+    def _frame(self, weight: int) -> _FrameMeter:
+        fm = _FrameMeter(weight, self._lock)
+        with self._lock:
+            self._frames.append(fm)
+        return fm
+
+    def fraction(self) -> float:
+        """Share of the work that is done, between 0.0 and 1.0."""
+        with self._lock:
+            if self._total > 0:
+                done = sum(fm.weight * fm.share() for fm in self._frames)
+                self._high = max(self._high, min(1.0, done / float(self._total)))
+            elif self._frames and all(fm.closed for fm in self._frames):
+                self._high = 1.0                    # an empty file: nothing to code, and that is done
+            return self._high
+
+
 def _run(mode: int, src: np.ndarray, n: int, dst: np.ndarray, comp: _recipe.Compiled,
-         clen: int, dcap: int) -> int:
+         clen: int, dcap: int, fm: Optional[_FrameMeter] = None, skip: int = 0) -> int:
     P = comp.P
     P[kernel.P_CLEN] = clen
     P[kernel.P_DCAP] = dcap
-    if _jit.HAVE_NUMBA:
-        result = int(kernel.cm_run(mode, src, n, dst, P, *comp.args, _STOP))
-    else:
-        # Pure-Python reference path: memoryviews hand out plain Python integers,
-        # so the arithmetic is exact and identical to the compiled kernel.
-        args = tuple(memoryview(a) for a in comp.args)
-        result = int(kernel.cm_run(mode, memoryview(src), n, memoryview(dst), memoryview(P), *args,
-                                   memoryview(_STOP)))
+    P[kernel.P_POS] = P[kernel.P_START]
+    if fm is not None:
+        fm.watch(P, skip, n - skip)
+    try:
+        if _jit.HAVE_NUMBA:
+            result = int(kernel.cm_run(mode, src, n, dst, P, *comp.args, _STOP))
+        else:
+            # Pure-Python reference path: memoryviews hand out plain Python integers,
+            # so the arithmetic is exact and identical to the compiled kernel.
+            args = tuple(memoryview(a) for a in comp.args)
+            result = int(kernel.cm_run(mode, memoryview(src), n, memoryview(dst), memoryview(P), *args,
+                                       memoryview(_STOP)))
+    finally:
+        if fm is not None:
+            fm.unwatch(P)
     if result == -2:
         raise KeyboardInterrupt("puffinzip: stopped on request")
     return result
@@ -263,14 +372,14 @@ def _instantiate(key: Any, rec: Dict[str, Any], n: int, shrink: int, primer_id: 
 
 
 def _model_encode(arr: np.ndarray, n: int, key: Any, rec: Dict[str, Any], shrink: int, dcap: int,
-                  primer_id: int = 0, reclen: int = 0) -> Optional[bytes]:
+                  primer_id: int = 0, reclen: int = 0, fm: Optional[_FrameMeter] = None) -> Optional[bytes]:
     """Run the kernel; ``None`` if the result would not fit into ``dcap`` bytes."""
     if dcap <= 0:
         return None
     comp, prim, skip = _instantiate(key, rec, n, shrink, primer_id, reclen)
     src = arr if skip == 0 else np.concatenate((prim, arr[:n]))
     dst = np.zeros(dcap, np.uint8)
-    used = _run(0, src, n + skip, dst, comp, 0, dcap)
+    used = _run(0, src, n + skip, dst, comp, 0, dcap, fm, skip)
     if used < 0:
         return None
     return dst[:used].tobytes()
@@ -403,7 +512,7 @@ class _FrameEncoder:
     """Finds a good configuration for one block of data and codes it."""
 
     def __init__(self, arr: np.ndarray, n: int, crc: int, check: int, opts: _Options, with_len: bool,
-                 stored_total: int):
+                 stored_total: int, fm: Optional[_FrameMeter] = None):
         self.arr = arr
         self.n = n
         self.crc = crc
@@ -411,6 +520,7 @@ class _FrameEncoder:
         self.opts = opts
         self.with_len = with_len
         self.stored_total = stored_total
+        self.fm = fm                               # progress is reported here, if anyone is watching
         self.best: Optional[bytes] = None          # smallest complete frame found so far
         self._filtered: Optional[np.ndarray] = None
 
@@ -429,22 +539,30 @@ class _FrameEncoder:
                              preset_id=pid, recipe_bytes=self.opts.recipe_bytes if pid is None else None,
                              payload_len=payload_len if self.with_len else None)
 
+    def _tick(self, amount: int) -> None:
+        if self.fm is not None:
+            self.fm.tick(amount)
+
     def full(self, cfg: _Config) -> bool:
         """Code everything with ``cfg``; keep the frame if it is the smallest so far."""
-        pid, rec, x86, prim, reclen = cfg
-        shrink = _pick_shrink(rec, self.n + primer.length(prim), self.opts.memory)
-        if shrink is None:
-            return False
-        limit = (len(self.best) if self.best is not None else self.stored_total) - 1
-        dcap = min(self.n, limit - len(self.header(cfg, shrink, self.n)))
-        payload = _model_encode(self.source(x86), self.n, self.opts.key(pid), rec, shrink, dcap, prim, reclen)
-        if payload is None:
-            return False
-        frame = self.header(cfg, shrink, len(payload)) + payload
-        if len(frame) > limit:
-            return False
-        self.best = frame
-        return True
+        try:
+            pid, rec, x86, prim, reclen = cfg
+            shrink = _pick_shrink(rec, self.n + primer.length(prim), self.opts.memory)
+            if shrink is None:
+                return False
+            limit = (len(self.best) if self.best is not None else self.stored_total) - 1
+            dcap = min(self.n, limit - len(self.header(cfg, shrink, self.n)))
+            payload = _model_encode(self.source(x86), self.n, self.opts.key(pid), rec, shrink, dcap, prim, reclen,
+                                    self.fm)
+            if payload is None:
+                return False
+            frame = self.header(cfg, shrink, len(payload)) + payload
+            if len(frame) > limit:
+                return False
+            self.best = frame
+            return True
+        finally:
+            self._tick(self.n)
 
     def sampled(self, cfg: _Config, samp: np.ndarray, cap: int, prim: int = 0) -> Optional[int]:
         """Payload size of ``cfg`` on a sample, or ``None`` if above ``cap``.
@@ -454,12 +572,15 @@ class _FrameEncoder:
         """
         pid, rec, _x86_, _prim, reclen = cfg
         sn = int(samp.size)
-        shrink = _pick_shrink(rec, sn + primer.length(prim), self.opts.memory)
-        if shrink is None:
-            return None
-        payload = _model_encode(samp, sn, self.opts.key(pid) if prim else None, rec, shrink, min(sn, cap),
-                                prim, reclen)
-        return len(payload) if payload is not None else None
+        try:
+            shrink = _pick_shrink(rec, sn + primer.length(prim), self.opts.memory)
+            if shrink is None:
+                return None
+            payload = _model_encode(samp, sn, self.opts.key(pid) if prim else None, rec, shrink, min(sn, cap),
+                                    prim, reclen, self.fm)
+            return len(payload) if payload is not None else None
+        finally:
+            self._tick(sn)
 
     def candidates(self, text: bool, total: int) -> List[Tuple[Optional[int], Dict[str, Any]]]:
         """The models to try, all of which fit into the memory budget."""
@@ -522,8 +643,12 @@ class _FrameEncoder:
             return [(pid, rec, cur[2], cur[3], r) for pid, rec in cands]
 
         small = o.effort >= 2 or n <= FULL_TRIAL_LIMIT
+        retry_plain = o.primer == "auto" and prim != 0 and o.effort >= 1    # is the primer worth it?  (see below)
         if small or (len(cands) == 1 and not toggle_x86 and not rec_cands):
             # ---- every candidate codes everything; the best complete frame wins
+            if self.fm is not None:
+                self.fm.plan(n * (len(cands) + (1 if toggle_x86 else 0) + len(rec_cands) * len(cands)
+                                  + (1 if small and retry_plain else 0)))
             cur: Optional[_Config] = None
             for pid, rec in cands:
                 cfg = (pid, rec, want_x86, prim, reclen)
@@ -537,7 +662,7 @@ class _FrameEncoder:
                 for cfg in with_records(cur, r):
                     if self.full(cfg):
                         cur = cfg
-            if small and o.primer == "auto" and prim and o.effort >= 1:
+            if small and retry_plain:
                 cfg = (cur[0], cur[1], cur[2], 0, cur[4])
                 if self.full(cfg):
                     cur = cfg
@@ -555,6 +680,9 @@ class _FrameEncoder:
 
         best_cfg: _Config = (cands[0][0], cands[0][1], want_x86, prim, reclen)
         best_score = int(samp(want_x86).size) + 1
+        if self.fm is not None:
+            trials = len(cands) + (1 if toggle_x86 else 0) + (len(cands) if rec_cands else 0)
+            self.fm.plan(trials * (best_score - 1) + (2 * min(n, PRIMER_TRIAL) if retry_plain else 0) + n)
         for pid, rec in cands:
             cfg = (pid, rec, want_x86, prim, reclen)
             sc = self.sampled(cfg, samp(want_x86), best_score - 1)
@@ -570,18 +698,27 @@ class _FrameEncoder:
                 sc = self.sampled(cfg, samp(cfg[2]), int(best_score * RECORD_GAIN))
                 if sc is not None:
                     best_cfg, best_score = cfg, sc
-        if o.primer == "auto" and best_cfg[3] and o.effort >= 1:
+        if retry_plain:
             # The primer is text and source code; on other kinds of data it can cost space.  Its effect is
             # concentrated at the start, so the first part of the input shows whether it pays.
             head = self.source(best_cfg[2])[:min(n, PRIMER_TRIAL)]
             plain = self.sampled(best_cfg, head, int(head.size))
-            if plain is not None and self.sampled(best_cfg, head, plain - 1, prim=best_cfg[3]) is None:
+            if plain is None:
+                self._tick(int(head.size))             # the second trial is not needed
+            elif self.sampled(best_cfg, head, plain - 1, prim=best_cfg[3]) is None:
                 best_cfg = (best_cfg[0], best_cfg[1], best_cfg[2], 0, best_cfg[4])
         self.full(best_cfg)
         return self.best
 
 
-def _encode_frame(data, opts: _Options, with_len: bool) -> bytes:
+def _encode_frame(data, opts: _Options, with_len: bool, fm: Optional[_FrameMeter] = None) -> bytes:
+    frame = _frame_for(data, opts, with_len, fm)
+    if fm is not None:
+        fm.close()
+    return frame
+
+
+def _frame_for(data, opts: _Options, with_len: bool, fm: Optional[_FrameMeter]) -> bytes:
     n = len(data)
     if n > MAX_FRAME_SIZE:
         raise ValueError("frame too large")
@@ -597,7 +734,7 @@ def _encode_frame(data, opts: _Options, with_len: bool) -> bytes:
 
     stored_hdr = _frame_header(M_STORED, check, n, crc, payload_len=n if with_len else None)
     arr = np.array(view)                      # private, writable copy for the kernel
-    frame = _FrameEncoder(arr, n, crc, check, opts, with_len, len(stored_hdr) + n).run()
+    frame = _FrameEncoder(arr, n, crc, check, opts, with_len, len(stored_hdr) + n, fm).run()
     return frame if frame is not None else stored_hdr + bytes(data)
 
 
@@ -731,7 +868,14 @@ def _parse_frame(buf, pos: int, end: int) -> FrameInfo:
     return f
 
 
-def _decode_frame(buf, f: FrameInfo, memory_limit: Optional[int]) -> bytes:
+def _decode_frame(buf, f: FrameInfo, memory_limit: Optional[int], fm: Optional[_FrameMeter] = None) -> bytes:
+    out = _data_of(buf, f, memory_limit, fm)
+    if fm is not None:
+        fm.close()
+    return out
+
+
+def _data_of(buf, f: FrameInfo, memory_limit: Optional[int], fm: Optional[_FrameMeter]) -> bytes:
     payload = buf[f.payload_offset:f.end]
     if f.method == M_STORED:
         out = bytes(payload)
@@ -749,7 +893,9 @@ def _decode_frame(buf, f: FrameInfo, memory_limit: Optional[int]) -> bytes:
         dst = np.zeros(f.n + skip, np.uint8)
         if skip:
             dst[:skip] = prim
-        used = _run(1, src, f.n + skip, dst, comp, f.payload_len, 0)
+        if fm is not None:
+            fm.plan(f.n)
+        used = _run(1, src, f.n + skip, dst, comp, f.payload_len, 0, fm, skip)
         if used != f.payload_len:
             raise CorruptDataError("compressed data is damaged (stream length mismatch)")
         body = dst[skip:]
@@ -928,8 +1074,14 @@ def compress_file(src: str, dst: str, preset: Union[str, int, None] = "auto", *,
                   checksum: Union[str, int] = 4, filter: str = "auto",
                   records: Union[str, int] = "auto", primer: Union[str, bool] = "auto",
                   block_size: int = DEFAULT_BLOCK_SIZE, memory: int = DEFAULT_MEMORY, threads: int = 1,
-                  progress: Optional[Callable[[int, int], None]] = None) -> Tuple[int, int]:
-    """Compress file ``src`` into ``dst`` block by block.  Returns (original, compressed) sizes."""
+                  progress: Optional[Callable[[int, int], None]] = None,
+                  meter: Optional[Meter] = None) -> Tuple[int, int]:
+    """Compress file ``src`` into ``dst`` block by block.  Returns (original, compressed) sizes.
+
+    ``progress(done, total)`` is called whenever a block is finished; a
+    :class:`Meter` passed as ``meter`` can be read from another thread at any
+    time and also sees the progress inside a block.
+    """
     if not (4096 <= block_size <= MAX_FRAME_SIZE):
         raise ValueError("block_size must be between 4096 and %d" % MAX_FRAME_SIZE)
     opts = _Options(preset, recipe, effort, checksum, memory, filter, records, primer)
@@ -938,10 +1090,16 @@ def compress_file(src: str, dst: str, preset: Union[str, int, None] = "auto", *,
     done = 0
     written = 0
     workers = max(1, threads if _jit.HAVE_NUMBA else 1)
+    if meter is not None:
+        meter._begin(total)
     with open(src, "rb") as fin, open(dst, "wb") as fout:
         if total <= block_size:
             # one frame: exactly the bytes compress() would return for this content
-            frame = _encode_frame(fin.read(), opts, False)
+            data = fin.read()
+            if meter is None:
+                frame = _encode_frame(data, opts, False)
+            else:
+                frame = _encode_frame(data, opts, False, meter._frame(len(data)))
             fout.write(frame)
             if progress:
                 progress(total, total)
@@ -964,7 +1122,11 @@ def compress_file(src: str, dst: str, preset: Union[str, int, None] = "auto", *,
                 block = fin.read(block_size)
                 if not block:
                     break
-                pending.append((len(block), pool.submit(_encode_frame, block, opts, True)))
+                if meter is None:
+                    job = pool.submit(_encode_frame, block, opts, True)
+                else:
+                    job = pool.submit(_encode_frame, block, opts, True, meter._frame(len(block)))
+                pending.append((len(block), job))
                 drain(workers - 1 if workers > 1 else 0)
             drain(0)
     return total, written
@@ -1031,10 +1193,12 @@ def info_file(src: str) -> List[Dict[str, Any]]:
 def decompress_file(src: str, dst: str, *, max_size: Optional[int] = None,
                     memory_limit: Optional[int] = _recipe.DEFAULT_MEMORY_LIMIT, threads: int = 1,
                     min_check: int = 4,
-                    progress: Optional[Callable[[int, int], None]] = None) -> Tuple[int, int]:
+                    progress: Optional[Callable[[int, int], None]] = None,
+                    meter: Optional[Meter] = None) -> Tuple[int, int]:
     """Decompress file ``src`` into ``dst``.  Returns (compressed, original) sizes.
 
-    See :func:`decompress` for ``max_size``, ``memory_limit`` and ``min_check``.
+    See :func:`decompress` for ``max_size``, ``memory_limit`` and ``min_check``,
+    and :func:`compress_file` for ``progress`` and ``meter``.
     """
     min_check = _min_check(min_check)
     _refuse_same_file(src, dst)
@@ -1045,6 +1209,8 @@ def decompress_file(src: str, dst: str, *, max_size: Optional[int] = None,
         csize = len(buf)
         frames = _walk(buf, max_size, min_check)
         total = sum(f.n for f in frames)
+        if meter is not None:
+            meter._begin(total)
         with open(dst, "wb") as fout, ThreadPoolExecutor(max_workers=workers) as pool:
             pending = []
 
@@ -1058,7 +1224,10 @@ def decompress_file(src: str, dst: str, *, max_size: Optional[int] = None,
                         progress(out_total, total)
 
             for f in frames:
-                pending.append(pool.submit(_decode_frame, buf, f, memory_limit))
+                if meter is None:
+                    pending.append(pool.submit(_decode_frame, buf, f, memory_limit))
+                else:
+                    pending.append(pool.submit(_decode_frame, buf, f, memory_limit, meter._frame(f.n)))
                 drain(workers - 1 if workers > 1 else 0)
             drain(0)
     return csize, out_total

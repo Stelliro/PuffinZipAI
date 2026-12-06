@@ -165,3 +165,21 @@ def test_balanced_scoring_gives_every_sample_the_same_weight(tmp_path):
     assert f"{real} bytes" in saved["description"]
     history = json.loads((tmp_path / "out" / "history.json").read_text())
     assert history["seed_bytes"] == sum(sizes) and history["history"][-1]["bytes"] == real
+
+
+def test_progress_reports_follow_the_search():
+    samples = [evolve.Sample("t", text(9000, 41)), evolve.Sample("r", records(6000, 12, 42))]
+    seen = []
+    report = evolve.evolve(samples, [presets.get("fast"), presets.get("tiny")], minutes=5.0, max_evaluations=20,
+                           population=4, workers=1, seed=9, log=lambda m: None, progress=seen.append)
+    seeds = [s for s in seen if s["phase"] == "seeds"]
+    search = [s for s in seen if s["phase"] == "search"]
+    assert [s["done"] for s in seeds] == [0, 1, 2] and all(s["total"] == 2 for s in seeds)
+    assert seen.index(search[0]) > seen.index(seeds[-1])
+    assert [s["evaluations"] for s in search] == list(range(2, 21))      # one report per measured recipe
+    assert search[0]["bytes"] == search[0]["seed_bytes"] == report["seed_bytes"]
+    assert search[-1]["bytes"] == report["bytes"]
+    assert all(s["input_bytes"] == 15000 for s in seen)
+    # every new best is announced, and nothing else is
+    assert [s["bytes"] for s in search if s["improved"]] == [h["bytes"] for h in report["history"]]
+    assert all(a["seconds"] <= b["seconds"] for a, b in zip(seen, seen[1:]))

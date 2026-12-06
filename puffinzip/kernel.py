@@ -96,6 +96,7 @@ P_NINP = 18      # NIN rounded up to a multiple of 8 (stride of a weight set)
 P_START = 19     # first position to process (the model state must then be the state after P_START bytes)
 P_SKIP = 20      # positions below this are only learned from, not coded (the "primer")
 P_RECLEN = 21    # 0: lines end at a newline; R > 0: the data consists of R-byte records ("lines")
+P_POS = 22       # written, not read: the position the kernel has reached (updated every 2048 bytes)
 P_SIZE = 24
 
 WMAX = (1 << 24) - 1          # mixer weights saturate at +-256.0 (16.16 fixed point)
@@ -142,7 +143,9 @@ def cm_run(mode, src, n, dst, P,
              compares this with the real length to detect damage.
     both   : -2 if ``stop[0]`` became non-zero.  Compiled code cannot be
              interrupted from outside, so the kernel looks at this flag every
-             2048 bytes and gives up when asked to.
+             2048 bytes and gives up when asked to.  At the same moments it
+             notes its position in ``P[P_POS]``, which is how a progress
+             display in another thread can follow a long run.
     """
     ND = P[0]
     NM = P[1]
@@ -194,8 +197,10 @@ def cm_run(mode, src, n, dst, P,
     nz = 0
 
     for pos in range(start, n):
-        if (pos & 2047) == 0 and stop[0] != 0:
-            return -2
+        if (pos & 2047) == 0:
+            if stop[0] != 0:
+                return -2
+            P[22] = pos                # P_POS: lets another thread see how far this run is (codec.Meter)
         if pos == skip:
             # the real data begins: it starts a fresh line
             fs[3] = pos

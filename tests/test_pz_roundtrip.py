@@ -422,3 +422,78 @@ def test_primer_must_prove_itself_on_larger_inputs():
     assert puffinzip.decompress(default) == prose
     forced = puffinzip.compress(table, primer=True)             # an explicit choice is not overruled
     assert puffinzip.info(forced)[0]["primer"] and puffinzip.decompress(forced) == table
+
+
+# ---------------------------------------------------------------------------
+# watching a long call
+# ---------------------------------------------------------------------------
+
+def _watched(fn, *args, **kwargs):
+    """Run ``fn`` in a thread with a meter; returns its result and the fractions that were seen."""
+    import threading
+
+    meter = puffinzip.Meter()
+    box = {}
+    thread = threading.Thread(target=lambda: box.update(result=fn(*args, meter=meter, **kwargs)))
+    seen = [meter.fraction()]
+    thread.start()
+    while thread.is_alive():
+        seen.append(meter.fraction())
+        thread.join(0.005)
+    seen.append(meter.fraction())
+    return box["result"], seen
+
+
+@pytest.mark.parametrize("opts", [{}, {"block_size": 8192, "threads": 2}, {"effort": 2}, {"effort": 0},
+                                  {"preset": "fast", "primer": True}])
+def test_a_meter_follows_the_work_and_changes_nothing(tmp_path, opts):
+    data = text(60000, 31) + records(30000, 20, 32) if puffinzip.HAVE_NUMBA else text(700, 31)
+    src = tmp_path / "in.bin"
+    src.write_bytes(data)
+    plain, watched, back = (str(tmp_path / name) for name in ("plain.pz", "watched.pz", "back.bin"))
+    sizes = puffinzip.compress_file(str(src), plain, **opts)
+    result, seen = _watched(puffinzip.compress_file, str(src), watched, **opts)
+    assert result == sizes
+    with open(plain, "rb") as a, open(watched, "rb") as b:
+        assert a.read() == b.read()                         # watching must not change a single byte
+    assert seen[0] == 0.0 and seen[-1] == 1.0
+    assert all(later >= earlier for earlier, later in zip(seen, seen[1:]))
+
+    result, seen = _watched(puffinzip.decompress_file, watched, back, threads=opts.get("threads", 1))
+    assert result == (sizes[1], sizes[0])
+    with open(back, "rb") as fh:
+        assert fh.read() == data
+    assert seen[0] == 0.0 and seen[-1] == 1.0
+    assert all(later >= earlier for earlier, later in zip(seen, seen[1:]))
+
+
+def test_a_meter_sees_inside_one_block():
+    """One frame, one long kernel run: the position must be visible while it runs."""
+    if not puffinzip.HAVE_NUMBA:
+        pytest.skip("too slow without the compiled kernel")
+    arr = np.frombuffer(text(300000, 33), np.uint8).copy()
+    meter = puffinzip.Meter()
+    meter._begin(arr.size)
+    fm = meter._frame(arr.size)
+    fm.plan(arr.size)
+    comp, prim, skip = codec._instantiate(None, presets.get("fast"), arr.size, 0, 0, 0)
+    comp.P[codec.kernel.P_START] = 0
+    fm.watch(comp.P, 0, arr.size)
+    comp.P[codec.kernel.P_POS] = 150000                     # as if the kernel were half way
+    assert 0.49 < meter.fraction() < 0.51
+    fm.unwatch(comp.P)
+    fm.tick(arr.size)
+    assert 0.99 < meter.fraction() < 1.0                    # coded, but the frame is not complete yet
+    fm.close()
+    assert meter.fraction() == 1.0
+    payload = codec._model_encode(arr, arr.size, None, presets.get("fast"), 0, arr.size)
+    assert payload is not None and comp.P[codec.kernel.P_POS] == 150000   # (another run has its own block)
+
+
+def test_a_meter_for_an_empty_file(tmp_path):
+    src = tmp_path / "empty"
+    src.write_bytes(b"")
+    result, seen = _watched(puffinzip.compress_file, str(src), str(tmp_path / "empty.pz"))
+    assert result[0] == 0 and seen[-1] == 1.0
+    result, seen = _watched(puffinzip.decompress_file, str(tmp_path / "empty.pz"), str(tmp_path / "empty.out"))
+    assert result[1] == 0 and seen[-1] == 1.0
