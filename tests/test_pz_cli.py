@@ -120,6 +120,21 @@ def test_damaged_file_gives_an_error_and_leaves_no_output(sample, tmp_path, caps
     assert not (tmp_path / "empty").exists()
 
 
+def test_a_file_of_too_many_frames(tmp_path, capsys):
+    many = tmp_path / "many.pz"
+    many.write_bytes(bytes.fromhex("d72c000000000000") * 65537)
+    assert run("info", many) == 1
+    assert "more than 65536 frames" in capsys.readouterr().err
+    assert run("decompress", many, "-q") == 1
+    assert "--max-frames" in capsys.readouterr().err and not (tmp_path / "many").exists()
+    assert run("info", "--max-frames", "70000", many) == 0
+    assert "65537 frame(s)" in capsys.readouterr().out
+    assert run("decompress", "--max-frames", "0", many, "-q") == 0
+    assert (tmp_path / "many").read_bytes() == b""
+    assert run("info", "--max-frames", "-1", many) == 2
+    assert "whole number" in capsys.readouterr().err
+
+
 def test_empty_file_round_trip(tmp_path):
     src = tmp_path / "nothing"
     src.write_bytes(b"")

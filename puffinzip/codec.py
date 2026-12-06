@@ -54,6 +54,10 @@ METHOD_NAMES = {M_STORED: "stored", M_FILL: "fill", M_PRESET: "model", M_RECIPE:
 
 MAX_FRAME_SIZE = 1 << 30              # original bytes per frame
 DEFAULT_BLOCK_SIZE = 64 << 20         # inputs larger than this are split into frames
+# Frames a decoder accepts in one stream unless the caller says otherwise.  Every frame costs the reader a
+# little time and memory before anything is decoded, and an empty frame is only a few bytes long: without a
+# limit, a small hostile file could claim millions of them.  The encoder never writes more than this.
+DEFAULT_MAX_FRAMES = 1 << 16
 DEFAULT_MEMORY = 512 << 20            # model memory the encoder may use per frame
 MAX_RECIPE_BYTES = 4096
 MAX_RECORD_LENGTH = analysis.MAX_RECORD_LENGTH
@@ -916,7 +920,25 @@ def _min_check(min_check: int) -> int:
     return int(min_check)
 
 
-def _walk(buf, max_size: Optional[int], min_check: int = 0) -> List[FrameInfo]:
+def _max_frames(max_frames: Optional[int]) -> Optional[int]:
+    if max_frames is None:
+        return None
+    if max_frames is True or max_frames is False or not isinstance(max_frames, int) or max_frames < 1:
+        raise ValueError("max_frames must be a positive whole number, or None for no limit")
+    return max_frames
+
+
+def _too_many_blocks(size: int, block_size: int) -> None:
+    """Refuse to write a stream that a decoder with the default limit would not read."""
+    if -(-size // block_size) > DEFAULT_MAX_FRAMES:
+        raise ValueError("block_size %d would split this input into %d frames, and a stream may have at most %d: "
+                         "use a block size of at least %d"
+                         % (block_size, -(-size // block_size), DEFAULT_MAX_FRAMES,
+                            -(-size // DEFAULT_MAX_FRAMES)))
+
+
+def _walk(buf, max_size: Optional[int], min_check: int = 0,
+          max_frames: Optional[int] = DEFAULT_MAX_FRAMES) -> List[FrameInfo]:
     end = len(buf)
     if end == 0:
         raise CorruptDataError("empty input is not a PuffinZip stream")
@@ -924,6 +946,11 @@ def _walk(buf, max_size: Optional[int], min_check: int = 0) -> List[FrameInfo]:
     pos = 0
     total = 0
     while pos < end:
+        if max_frames is not None and len(frames) >= max_frames:
+            raise MemoryLimitError(
+                "the data consists of more than %d frames. PuffinZip never writes that many into one file, so "
+                "this is damaged or hostile data - unless many compressed files were joined into one: then "
+                "allow more with max_frames (command line: --max-frames)" % max_frames)
         f = _parse_frame(buf, pos, end)
         have = _CHECK_SIZES[f.check_code]
         if have < min_check:
@@ -984,6 +1011,8 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
     block_size : larger inputs are split into independent frames of this size
         (64 MiB by default).  Bigger blocks compress better because the model
         keeps what it has learned; smaller blocks let more threads work at once.
+        An input may be split into at most 65,536 frames (``ValueError``
+        otherwise): that is what a decoder accepts by default.
     memory : model memory (bytes) the encoder may use per frame; the decoder
         needs the same amount.  Tables are made smaller until the model fits.
         Models that cannot fit are skipped (``"auto"`` then falls back to
@@ -1002,6 +1031,7 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
     n = len(mv)
     if n <= block_size:
         return _encode_frame(mv, opts, False)
+    _too_many_blocks(n, block_size)
     blocks = [mv[i:i + block_size] for i in range(0, n, block_size)]
     if threads > 1 and _jit.HAVE_NUMBA:
         with ThreadPoolExecutor(max_workers=min(threads, len(blocks))) as pool:
@@ -1013,12 +1043,15 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
 
 def decompress(data, *, max_size: Optional[int] = None,
                memory_limit: Optional[int] = _recipe.DEFAULT_MEMORY_LIMIT, threads: int = 1,
-               min_check: int = 4) -> bytes:
+               min_check: int = 4, max_frames: Optional[int] = DEFAULT_MAX_FRAMES) -> bytes:
     """Decompress the output of :func:`compress`.
 
     Raises :class:`CorruptDataError` if the data is damaged and
-    :class:`MemoryLimitError` if it would exceed ``max_size`` output bytes or
-    ``memory_limit`` bytes of model memory (both guard against hostile input).
+    :class:`MemoryLimitError` if it would exceed ``max_size`` output bytes,
+    ``memory_limit`` bytes of model memory or ``max_frames`` frames (all three
+    guard against hostile input).  ``max_frames`` is 65,536 by default, which
+    is also the most that :func:`compress` writes; only a stream that was
+    joined from very many compressed pieces needs more (``None``: no limit).
 
     ``min_check`` is the shortest check value that is accepted, in bytes.  The
     default of 4 matches what :func:`compress` writes by default.  Data that
@@ -1026,10 +1059,11 @@ def decompress(data, *, max_size: Optional[int] = None,
     (``min_check=0`` accepts everything, including data without any check).
     """
     min_check = _min_check(min_check)
+    max_frames = _max_frames(max_frames)
     mv = memoryview(data)
     if mv.ndim != 1 or mv.itemsize != 1:
         mv = mv.cast("B")
-    frames = _walk(mv, max_size, min_check)
+    frames = _walk(mv, max_size, min_check, max_frames)
     if threads > 1 and len(frames) > 1 and _jit.HAVE_NUMBA:
         with ThreadPoolExecutor(max_workers=min(threads, len(frames))) as pool:
             parts = list(pool.map(lambda f: _decode_frame(mv, f, memory_limit), frames))
@@ -1038,12 +1072,16 @@ def decompress(data, *, max_size: Optional[int] = None,
     return parts[0] if len(parts) == 1 else b"".join(parts)
 
 
-def info(data) -> List[Dict[str, Any]]:
-    """Describe the frames of a compressed stream without decompressing it."""
+def info(data, *, max_frames: Optional[int] = DEFAULT_MAX_FRAMES) -> List[Dict[str, Any]]:
+    """Describe the frames of a compressed stream without decompressing it.
+
+    ``max_frames``: see :func:`decompress`.
+    """
+    max_frames = _max_frames(max_frames)
     mv = memoryview(data)
     if mv.ndim != 1 or mv.itemsize != 1:
         mv = mv.cast("B")
-    return [f.as_dict() for f in _walk(mv, None)]
+    return [f.as_dict() for f in _walk(mv, None, 0, max_frames)]
 
 
 def warmup() -> None:
@@ -1087,6 +1125,7 @@ def compress_file(src: str, dst: str, preset: Union[str, int, None] = "auto", *,
     opts = _Options(preset, recipe, effort, checksum, memory, filter, records, primer)
     _refuse_same_file(src, dst)
     total = os.path.getsize(src)
+    _too_many_blocks(total, block_size)
     done = 0
     written = 0
     workers = max(1, threads if _jit.HAVE_NUMBA else 1)
@@ -1184,30 +1223,32 @@ def _open_view(fh):
     return memoryview(fh.read())
 
 
-def info_file(src: str) -> List[Dict[str, Any]]:
+def info_file(src: str, *, max_frames: Optional[int] = DEFAULT_MAX_FRAMES) -> List[Dict[str, Any]]:
     """Like :func:`info` for a file; reads only the frame headers, so it is quick for any size."""
+    max_frames = _max_frames(max_frames)
     with open(src, "rb") as fin:
-        return [f.as_dict() for f in _walk(_open_view(fin), None)]
+        return [f.as_dict() for f in _walk(_open_view(fin), None, 0, max_frames)]
 
 
 def decompress_file(src: str, dst: str, *, max_size: Optional[int] = None,
                     memory_limit: Optional[int] = _recipe.DEFAULT_MEMORY_LIMIT, threads: int = 1,
-                    min_check: int = 4,
+                    min_check: int = 4, max_frames: Optional[int] = DEFAULT_MAX_FRAMES,
                     progress: Optional[Callable[[int, int], None]] = None,
                     meter: Optional[Meter] = None) -> Tuple[int, int]:
     """Decompress file ``src`` into ``dst``.  Returns (compressed, original) sizes.
 
-    See :func:`decompress` for ``max_size``, ``memory_limit`` and ``min_check``,
-    and :func:`compress_file` for ``progress`` and ``meter``.
+    See :func:`decompress` for ``max_size``, ``memory_limit``, ``min_check`` and
+    ``max_frames``, and :func:`compress_file` for ``progress`` and ``meter``.
     """
     min_check = _min_check(min_check)
+    max_frames = _max_frames(max_frames)
     _refuse_same_file(src, dst)
     workers = max(1, threads if _jit.HAVE_NUMBA else 1)
     out_total = 0
     with open(src, "rb") as fin:
         buf = _open_view(fin)
         csize = len(buf)
-        frames = _walk(buf, max_size, min_check)
+        frames = _walk(buf, max_size, min_check, max_frames)
         total = sum(f.n for f in frames)
         if meter is not None:
             meter._begin(total)

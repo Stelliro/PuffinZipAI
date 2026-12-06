@@ -149,6 +149,53 @@ def test_size_bombs_are_refused():
         puffinzip.decompress(fill, max_size=(1 << 20) - 1)
 
 
+def test_the_number_of_frames_is_limited(tmp_path):
+    # An empty frame is 8 bytes long, so a small file can claim millions of them, and every frame costs the
+    # reader time and memory before a single byte is decoded.  The decoder stops counting at a limit.
+    frame = bytes.fromhex("d72c000000000000")            # empty, with its length and the full check
+    assert puffinzip.decompress(frame) == b""
+    limit = codec.DEFAULT_MAX_FRAMES
+    assert limit == 65536
+    most = frame * limit
+    assert puffinzip.decompress(most) == b"" and len(puffinzip.info(most)) == limit
+    path = tmp_path / "many.pz"
+    path.write_bytes(most + frame)
+    for call in (lambda: puffinzip.decompress(most + frame), lambda: puffinzip.info(most + frame),
+                 lambda: puffinzip.info_file(str(path)),
+                 lambda: puffinzip.decompress_file(str(path), str(tmp_path / "out")),
+                 lambda: puffinzip.info(bytes.fromhex("d7200000") * 3000000)):      # 12 MB, quickly refused
+        with pytest.raises(MemoryLimitError, match="more than 65536 frames"):
+            call()
+    # the limit is the caller's to set
+    assert puffinzip.decompress(most + frame, max_frames=None) == b""
+    assert len(puffinzip.info_file(str(path), max_frames=limit + 1)) == limit + 1
+    with pytest.raises(MemoryLimitError, match="more than 2 frames"):
+        puffinzip.decompress(frame * 3, max_frames=2)
+    assert puffinzip.decompress(frame * 2, max_frames=2) == b""
+    for bad in (0, -1, True, 2.5, "3"):
+        with pytest.raises(ValueError, match="max_frames"):
+            puffinzip.decompress(frame, max_frames=bad)
+        with pytest.raises(ValueError, match="max_frames"):
+            puffinzip.info(frame, max_frames=bad)
+
+
+def test_the_encoder_never_writes_more_frames_than_a_decoder_accepts(tmp_path):
+    data = b"\x00" * (4096 * 65536)                    # exactly as many blocks as a stream may have frames
+    packed = puffinzip.compress(data, block_size=4096, effort=0, preset="tiny")
+    assert len(puffinzip.info(packed)) == 65536
+    assert puffinzip.decompress(packed) == data
+    src = tmp_path / "big.bin"
+    src.write_bytes(data + b"\x00")
+    with pytest.raises(ValueError, match="at least 4097"):
+        puffinzip.compress(data + b"\x00", block_size=4096)
+    with pytest.raises(ValueError, match="65537 frames"):
+        puffinzip.compress_file(str(src), str(tmp_path / "big.pz"), block_size=4096)
+    assert not (tmp_path / "big.pz").exists()
+    # ... and with the block size that the message suggests it works
+    packed = puffinzip.compress(data + b"\x00", block_size=4097, effort=0, preset="tiny")
+    assert len(puffinzip.info(packed)) <= codec.DEFAULT_MAX_FRAMES and puffinzip.decompress(packed) == data + b"\x00"
+
+
 def test_memory_limit_is_enforced():
     blob = puffinzip.compress(text(200000, 3), "text-prose", primer=False)
     with pytest.raises(MemoryLimitError):

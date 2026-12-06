@@ -210,6 +210,16 @@ def _checksum_arg(value: str):
     raise argparse.ArgumentTypeError("expected 4, 2, 1, 0 or 'auto'")
 
 
+def _max_frames_arg(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = -1
+    if number < 0:
+        raise argparse.ArgumentTypeError("expected a whole number, or 0 for no limit")
+    return number
+
+
 # ---------------------------------------------------------------------------
 
 def cmd_compress(a: argparse.Namespace) -> int:
@@ -277,7 +287,8 @@ def cmd_decompress(a: argparse.Namespace) -> int:
         try:
             dst, tmp = _plan_output(src, dst, a.force)
             c, n = codec.decompress_file(src, tmp or dst, memory_limit=None if a.memory_mb == 0 else memory,
-                                         threads=threads, min_check=a.min_check, progress=prog)
+                                         threads=threads, min_check=a.min_check, max_frames=a.max_frames or None,
+                                         progress=prog)
             _finish_output(src, dst, tmp)
         except (_Refused, OSError) as exc:
             prog.finish()
@@ -304,7 +315,7 @@ def cmd_decompress(a: argparse.Namespace) -> int:
 def cmd_info(a: argparse.Namespace) -> int:
     for src in a.files:
         try:
-            frames = codec.info_file(src)
+            frames = codec.info_file(src, max_frames=a.max_frames or None)
         except codec.PuffinZipError as exc:
             sys.stderr.write(f"puffinzip: {src}: {exc}\n")
             return 1
@@ -512,12 +523,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--min-check", type=int, default=4, choices=[4, 2, 1, 0], metavar="BYTES",
                     help="shortest check value that is accepted (default 4, which is what 'compress' writes); "
                          "files made with 'compress --checksum N' need '--min-check N'")
+    sp.add_argument("--max-frames", type=_max_frames_arg, default=codec.DEFAULT_MAX_FRAMES, metavar="N",
+                    help="most frames (parts) a file may consist of (default %(default)s, more than 'compress' "
+                         "ever writes; 0 = no limit, for a file that was joined from very many compressed files)")
     common(sp, False)
     sp.set_defaults(func=cmd_decompress)
 
     sp = sub.add_parser("info", help="describe a compressed file without decompressing it")
     sp.add_argument("files", nargs="+", metavar="FILE")
     sp.add_argument("--json", action="store_true")
+    sp.add_argument("--max-frames", type=_max_frames_arg, default=codec.DEFAULT_MAX_FRAMES, metavar="N",
+                    help="most frames (parts) a file may consist of (default %(default)s; 0 = no limit)")
     sp.set_defaults(func=cmd_info)
 
     sp = sub.add_parser("bench", help="compare PuffinZip with the standard compressors on your files")

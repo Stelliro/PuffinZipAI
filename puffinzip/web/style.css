@@ -222,6 +222,8 @@ h3 { font-size: 15px; margin: 0 0 2px; font-weight: 650; }
 }
 
 .banner { border-left: 3px solid var(--bad); }
+/* without the secret of this run the page can show nothing: only the message that says so stays */
+body.locked main, body.locked .tabs, body.locked .working, body.locked #quit { display: none; }
 .banner.info { border-left-color: var(--series-1); }
 .banner .grow, .working .grow { flex: 1; min-width: 0; }
 .banner .x { margin: -4px -6px -4px 0; }

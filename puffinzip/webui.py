@@ -9,13 +9,24 @@ be installed, and the page loads nothing from the internet.
 How it is kept private
 ----------------------
 * The server listens on ``127.0.0.1``, which other computers cannot reach.
-* Every request must carry a secret that is made up when the server starts.
-  The link that is printed contains it, and the browser then keeps it in a
-  cookie.  Other users of this computer do not know it, and neither do web
-  pages that happen to be open in the same browser.
-* A request that changes something must repeat the secret in a header, which
-  a foreign web page cannot do, and a request whose ``Host`` is not this
-  computer is refused (that stops "DNS rebinding").
+* The page itself (``/``, its script and its style sheet) holds no secret and
+  is given to anybody who asks.  Everything else - ``/api/...`` - answers
+  only to a request that carries, in the header ``X-PuffinZip-Token``, a
+  secret that is made up when the server starts.  The link that is printed
+  contains it; the page takes it from the address and keeps it in the
+  browser's storage for this address *and port*.
+* No cookie is used.  A browser sends a cookie of ``127.0.0.1`` to every
+  program on this computer, whatever its port; a header is only sent by the
+  page's own script, and a foreign web page cannot make the browser send it.
+* A download is an ordinary link, and a link cannot send a header.  It
+  carries a key instead (``?k=...``) that opens this one file and nothing
+  else (``App.download_key``).
+* The browser is started with a key that can be exchanged for the secret
+  once and within two minutes (``/api/session``), because a command line can
+  be read by the other users of a computer.
+* A request whose ``Host`` is not this computer is refused (that stops
+  "DNS rebinding"), and so is a request that the browser says another site
+  caused.
 * Files are *sent to* the page.  They are copied into a private temporary
   folder that is removed when the server stops; the server never opens a
   path that a request names.
@@ -31,11 +42,15 @@ Answers are JSON unless noted; an error is ``{"error": "a sentence for the
 user"}`` with a fitting status code.  ``ID`` is the id the server gave.
 
 ====== ========================== ==================================================
+POST   /api/session               ``{"key": the key the browser was started with}``;
+                                  answers ``{"token": the secret}``, once.  The
+                                  only request that needs no secret.
 GET    /api/state                 everything the page shows: engine, files, jobs,
-                                  models, the other compressors, limits
+                                  models, the other compressors, limits.  Files
+                                  and models come with their download link.
 POST   /api/files?name=NAME       the body is the file itself; answers 201 and
                                   the file's entry
-GET    /api/files/ID/download     the file (not JSON)
+GET    /api/files/ID/download     the file (not JSON); the secret, or ``?k=KEY``
 DELETE /api/files/ID              remove it
 POST   /api/jobs                  ``{"kind": "compress" | "unpack" | "compare" |
                                   "evolve", ...}``; answers 201 and the job
@@ -44,7 +59,7 @@ POST   /api/jobs/ID/cancel        stop it
 DELETE /api/jobs/ID               forget a job that has ended
 GET    /api/models/ID             what is inside a model
 POST   /api/models?name=NAME      the body is a recipe as JSON: add it
-GET    /api/models/ID/download    the recipe as a JSON file
+GET    /api/models/ID/download    the recipe as a JSON file; the secret, or ``?k=KEY``
 DELETE /api/models/NAME           delete one of your own models
 POST   /api/shutdown              the "Quit" button
 ====== ========================== ==================================================
@@ -90,6 +105,7 @@ MAX_EVOLVE_FILES = 500
 CHUNK = 1 << 18
 LOG_LINES = 400
 HISTORY_POINTS = 2000
+SESSION_KEY_SECONDS = 120.0             # how long the key that the browser is started with can be used
 
 _ID = re.compile(r"^[0-9a-f]{16}$")
 _MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
@@ -103,15 +119,8 @@ _STATIC = {
 _CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
         "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
-_LOCKED_PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>PuffinZip</title></head>
-<body>
-<h1>PuffinZip</h1>
-<p>This page needs the complete link that PuffinZip printed when it was started - the one that ends in
-<code>?token=...</code>. Please copy it from the terminal window into the address bar.</p>
-<p>(The link changes every time PuffinZip is started, so an old bookmark does not work.)</p>
-</body></html>
-"""
+_LOCKED = ("This page is not connected to PuffinZip. Open the complete link that PuffinZip printed in the "
+           "terminal when it was started - it is new at every start.")
 
 
 class WebError(Exception):
@@ -396,8 +405,10 @@ class App:
                  warm: bool = True) -> None:
         from .cli import default_threads
 
-        self.token = secrets.token_urlsafe(32)          # the secret of this run
-        self._once: Optional[str] = secrets.token_urlsafe(32)   # opens the page once (see admit)
+        self.token = secrets.token_urlsafe(32)          # the secret of this run: /api/ answers only to it
+        self._link_secret = secrets.token_bytes(32)     # makes the keys of download links (see download_key)
+        self._once: Optional[Tuple[str, float]] = None  # the key the browser is started with, and its last moment
+        self._once_spent: Optional[str] = None          # that key after it was used (to notice a second use)
         self.data_dir = data_dir or default_data_dir()
         self.models_dir = os.path.join(self.data_dir, "models")
         self.work_dir = tempfile.mkdtemp(prefix="puffinzip-web-")
@@ -407,6 +418,7 @@ class App:
         self.threads = int(threads) if threads else default_threads(self.memory)
         self.started = time.time()
         self.engine: Dict[str, Any] = {"jit": _jit.HAVE_NUMBA, "numba": _jit.NUMBA_VERSION, "ready": False,
+                                       "switched_off": not _jit.HAVE_NUMBA and _jit_switched_off(),
                                        "warmup_seconds": None, "speed": None, "error": None}
         self._speeds: Dict[str, float] = {}              # built-in model -> bytes per second, measured here
         self._lock = threading.RLock()
@@ -424,25 +436,56 @@ class App:
         self._worker.start()
 
     # ---- signing in -------------------------------------------------------------
-    def one_time_key(self) -> Optional[str]:
-        """A key that opens the page exactly once.
+    def one_time_key(self) -> str:
+        """Make the key that the browser is started with (it replaces an earlier one).
 
-        It is what the browser is started with: a command line can be seen by
-        other users of the computer (``ps``), so it must not carry the lasting
-        secret.  By the time anyone could read it, it has been used up.
+        A command line can be seen by other users of the computer (``ps``), so
+        it must not carry the lasting secret.  This key can be exchanged for the
+        secret once, and only for a short time (:meth:`redeem`); the page does
+        that as soon as it is loaded.
         """
-        return self._once
+        key = secrets.token_urlsafe(32)
+        with self._lock:
+            self._once = (key, time.monotonic() + SESSION_KEY_SECONDS)
+        return key
 
-    def admit(self, key: str) -> bool:
-        """Is ``key`` the secret, or the unused one-time key (which is then used up)?"""
-        if hmac.compare_digest(key.encode(), self.token.encode()):
-            return True
+    def redeem(self, key: Any) -> Optional[str]:
+        """The secret of this run in exchange for the unused one-time key; ``None`` for anything else."""
+        if not isinstance(key, str) or not key:
+            return None
+        raw = key.encode("utf-8", "replace")
+        again = False
         with self._lock:
             once = self._once
-            if once is not None and hmac.compare_digest(key.encode(), once.encode()):
+            if once is not None and hmac.compare_digest(raw, once[0].encode()):
                 self._once = None
-                return True
-        return False
+                self._once_spent = once[0]
+                return self.token if time.monotonic() <= once[1] else None
+            if self._once_spent is not None and hmac.compare_digest(raw, self._once_spent.encode()):
+                self._once_spent = None                  # say it once
+                again = True
+        if again:
+            sys.stderr.write(
+                "\npuffinzip: the key that the browser was started with has been presented a second time and was\n"
+                "refused (it works once). If the page in your browser works, ignore this. If the page says that it\n"
+                "is not connected although it opened by itself, another program on this computer may have used\n"
+                "the key first: stop PuffinZip (Ctrl-C) and start it again with --no-browser.\n")
+            sys.stderr.flush()
+        return None
+
+    def download_key(self, what: str, ident: str) -> str:
+        """The key that lets a plain link fetch one file (``what`` "files") or one model ("models").
+
+        A link cannot send the header that carries the secret, and the secret
+        itself must not appear in an address (addresses end up in the browser's
+        list of downloads).  This key is worth exactly one file: it is derived
+        from the id with a second secret that never leaves the program.
+        """
+        mac = hmac.new(self._link_secret, ("%s\0%s" % (what, ident)).encode("utf-8", "replace"), "sha256")
+        return mac.hexdigest()[:32]
+
+    def download_link(self, what: str, ident: str) -> str:
+        return "/api/%s/%s/download?k=%s" % (what, quote(ident, safe=""), self.download_key(what, ident))
 
     # ---- files --------------------------------------------------------------------
     def _free_space(self) -> int:
@@ -638,7 +681,8 @@ class App:
                     "description": "Tries the built-in models that suit the file and keeps the smallest result."}]
         with self._lock:
             busy = {fid for job in self._jobs.values() if job.state in ("queued", "running") for fid in job.files}
-            files = [dict(e.public(), busy=e.id in busy) for e in self._files.values()]
+            files = [dict(e.public(), busy=e.id in busy, download=self.download_link("files", e.id))
+                     for e in self._files.values()]
             jobs = [j.public() for j in self._jobs.values()]
             engine = dict(self.engine)
             speeds = dict(self._speeds)
@@ -649,6 +693,8 @@ class App:
         saved = self.saved_models()
         for m in saved:                      # measured for the built-in models, estimated for the others
             m["speed"] = engine["speed"] / m.pop("cost") if engine["speed"] else None
+        for m in builtin[1:] + saved:
+            m["download"] = self.download_link("models", m["id"])
         return {
             "version": __version__, "engine": engine, "threads": self.threads,
             "limits": {"max_upload": self.max_upload, "max_compare_files": MAX_COMPARE_FILES,
@@ -1132,7 +1178,6 @@ class Server(ThreadingHTTPServer):
         self.app = app
         self.verbose = verbose
         port = self.server_address[1]
-        self.cookie = "pz%d" % port
         #: the Host values that are accepted (``None``: any - when listening on other addresses than this computer's)
         self.hosts: Optional[set] = None if any_host else {
             "%s:%d" % (h, port) for h in ("127.0.0.1", "localhost", "[::1]")}
@@ -1208,21 +1253,15 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             raise WebError(400, "The request is not valid JSON.")
 
-    def _presented(self) -> Optional[str]:
-        """The secret this request carries: in the header, or in the cookie."""
-        header = self.headers.get("X-PuffinZip-Token")
-        if header:
-            return header
-        name = self.server.cookie + "="                  # type: ignore[attr-defined]
-        for part in (self.headers.get("Cookie") or "").split(";"):
-            part = part.strip()
-            if part.startswith(name):
-                return part[len(name):]
-        return None
-
-    def _is(self, value: Optional[str]) -> bool:
-        token = self.server.app.token                    # type: ignore[attr-defined]
-        return bool(value) and hmac.compare_digest(value.encode("utf-8", "replace"), token.encode())
+    def _may(self, app: "App", method: str, parts: List[str], query: Dict[str, str]) -> bool:
+        """Does this request carry the secret - or, if it fetches one file, the key of that file's link?"""
+        token = self.headers.get("X-PuffinZip-Token")
+        if token and hmac.compare_digest(token.encode("utf-8", "replace"), app.token.encode()):
+            return True
+        key = query.get("k")
+        if key and method == "GET" and len(parts) == 3 and parts[0] in ("files", "models") and parts[2] == "download":
+            return hmac.compare_digest(key.encode("utf-8", "replace"), app.download_key(parts[0], parts[1]).encode())
+        return False
 
     # ---- the methods ---------------------------------------------------------------------------------
     def do_GET(self) -> None:
@@ -1263,48 +1302,52 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path = url.path
         query = {k: v[-1] for k, v in parse_qs(url.query, keep_blank_values=True, errors="replace").items()}
-        signed_in = self._is(self._presented())
 
-        if path == "/":
+        # The page itself holds no secret, so anybody may have it.  (The secret in the link that opens it is
+        # read by the page's script; the server takes no notice of it here.)
+        if path == "/" or path in _STATIC:
             if method != "GET":
                 raise WebError(405, "Not allowed.")
-            key = query.get("token") or query.get("key")
-            extra = None
-            if key and app.admit(key):
-                # From now on the browser shows the secret in a cookie (the page takes it out of the address bar).
-                extra = {"Set-Cookie": "%s=%s; Path=/; HttpOnly; SameSite=Strict"
-                                       % (server.cookie, app.token)}        # type: ignore[attr-defined]
-            elif not signed_in:
-                self._send(401, _LOCKED_PAGE.encode("utf-8"), "text/html; charset=utf-8")
-                return
-            with open(os.path.join(_WEB_DIR, "index.html"), "r", encoding="utf-8") as fh:
-                page = fh.read().replace("{{TOKEN}}", app.token).replace("{{VERSION}}", __version__)
-            self._send(200, page.encode("utf-8"), "text/html; charset=utf-8", extra)
-            return
-        if not signed_in:
-            raise WebError(401, "This page is no longer connected to PuffinZip (was it restarted?). "
-                                "Open the new link that it printed in the terminal.")
-        if method != "GET":
-            # Changing something takes the secret in a header: a foreign page cannot send that, cookie or not.
-            if not self._is(self.headers.get("X-PuffinZip-Token")):
-                raise WebError(403, "This request must carry the X-PuffinZip-Token header.")
-            origin = self.headers.get("Origin")
-            if origin and origin != "null" and origin.lower() != "http://" + (self.headers.get("Host") or "").lower():
-                raise WebError(403, "Requests from other pages are not accepted.")
-        if path in _STATIC and method == "GET":
-            fname, ctype = _STATIC[path]
-            with open(os.path.join(_WEB_DIR, fname), "rb") as fh:
-                self._send(200, fh.read(), ctype)
+            if path == "/":
+                with open(os.path.join(_WEB_DIR, "index.html"), "r", encoding="utf-8") as fh:
+                    body = fh.read().replace("{{VERSION}}", __version__).encode("utf-8")
+                ctype = "text/html; charset=utf-8"
+            else:
+                fname, ctype = _STATIC[path]
+                with open(os.path.join(_WEB_DIR, fname), "rb") as fh:
+                    body = fh.read()
+            self._send(200, body, ctype)
             return
         if not path.startswith("/api/"):
             raise WebError(404, "There is no such page.")
+
+        # Everything below is the data.  First: was this request caused by another site?  A browser says so
+        # itself (Sec-Fetch-Site; Origin on requests that change something); other programs send neither.
+        if (self.headers.get("Sec-Fetch-Site") or "same-origin").lower() not in ("same-origin", "none"):
+            raise WebError(403, "Requests from other pages are not accepted.")
+        if method != "GET":
+            origin = self.headers.get("Origin")
+            if origin and origin != "null" and origin.lower() != "http://" + (self.headers.get("Host") or "").lower():
+                raise WebError(403, "Requests from other pages are not accepted.")
         parts = [unquote(part, errors="replace") for part in path[5:].split("/")]
+        if parts != ["session"] and not self._may(app, method, parts, query):
+            raise WebError(401, _LOCKED)
         handler = getattr(self, "_api_" + parts[0], None) if parts[0].isalpha() else None
         if handler is None:
             raise WebError(404, "There is no such page.")
         handler(app, method, parts[1:], query)
 
     # ---- the API --------------------------------------------------------------------------------------
+    def _api_session(self, app: App, method: str, rest: List[str], query: Dict[str, str]) -> None:
+        """The only request that needs no secret: it is how the page that the browser was started with gets it."""
+        if method != "POST" or rest:
+            raise WebError(405, "Not allowed.")
+        body = self._json_body()
+        token = app.redeem(body.get("key")) if isinstance(body, dict) else None
+        if token is None:
+            raise WebError(401, _LOCKED)
+        self._json(200, {"token": token})
+
     def _api_state(self, app: App, method: str, rest: List[str], query: Dict[str, str]) -> None:
         if method != "GET" or rest:
             raise WebError(405, "Not allowed.")
@@ -1406,6 +1449,11 @@ def make_server(app: App, host: str = "127.0.0.1", port: int = DEFAULT_PORT, ver
     raise OSError("no free port from %d to %d (%s)" % (port, port + 20, last))
 
 
+def _jit_switched_off() -> bool:
+    """Is the fast engine off because the user said so (and not because Numba is missing)?"""
+    return os.environ.get("PUFFINZIP_NO_JIT", "").strip() not in ("", "0", "false", "False")
+
+
 def _can_open_browser() -> bool:
     if sys.platform.startswith("win") or sys.platform == "darwin":
         return True
@@ -1440,8 +1488,12 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT, open_browser: bool 
         out.write("The page works on this computer only. Files you give it are copied to a temporary folder\n"
                   "(%s)\nthat is removed when you stop PuffinZip.\n\n" % app.work_dir)
     if not _jit.HAVE_NUMBA:
-        out.write("Numba is not installed: PuffinZip runs in slow mode (about a thousand times slower).\n"
-                  "Install it with:  pip install numba\n\n")
+        if _jit_switched_off():
+            out.write("The fast engine is switched off (PUFFINZIP_NO_JIT is set): PuffinZip runs in slow mode,\n"
+                      "about a thousand times slower.\n\n")
+        else:
+            out.write("Numba is not installed: PuffinZip runs in slow mode (about a thousand times slower).\n"
+                      "Install it with:  pip install numba\n\n")
     out.write("Press Ctrl-C in this window to stop it.\n")
     out.flush()
     if open_browser and _can_open_browser():

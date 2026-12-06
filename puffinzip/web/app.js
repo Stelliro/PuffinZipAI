@@ -6,9 +6,19 @@
  */
 'use strict';
 (function () {
-  const TOKEN = document.querySelector('meta[name="pz-token"]').content;
-  // the link that opened the page carried the secret: take it out of the address bar and the history
-  if (location.search) history.replaceState(null, '', location.pathname + location.hash);
+  // The secret that every request to PuffinZip must carry.  It arrives in the link that opens the page (see
+  // signIn) and is kept in the browser's storage for this address and port, where the page of another
+  // program cannot read it.  It is deliberately not a cookie: the browser would send a cookie to every
+  // program on this computer, whatever its port.
+  let TOKEN = null;
+
+  function keptToken() {
+    try { return localStorage.getItem('pz.token') || null; } catch (err) { return null; }
+  }
+
+  function keepToken(token) {
+    try { localStorage.setItem('pz.token', token); } catch (err) { /* private mode: it lasts until the tab is closed */ }
+  }
 
   const KINDS = ['compress', 'unpack', 'compare', 'evolve'];
   const TABS = ['compress', 'unpack', 'compare', 'evolve', 'models', 'files', 'help'];
@@ -59,6 +69,9 @@
 
   const num = (n) => Math.round(n).toLocaleString('en-US');
 
+  /** The exact number under a rounded size - nothing where the size is printed exactly already. */
+  const exactly = (n) => (n < 1024 ? '' : num(n) + ' bytes');
+
   function bytes(n) {
     if (n < 1024) return num(n) + (n === 1 ? ' byte' : ' bytes');
     let v = n;
@@ -100,12 +113,27 @@
   // ---------------------------------------------------------------- talking to PuffinZip
 
   async function api(method, path, body, raw) {
-    const headers = { 'X-PuffinZip-Token': TOKEN };
+    const used = TOKEN;
+    try {
+      return await call(method, path, body, raw, used);
+    } catch (err) {
+      // Refused: PuffinZip may have been started again, and another tab opened its new link since then.
+      // Then the secret that tab kept is the one to use.  (A refused request has changed nothing.)
+      const kept = keptToken();
+      if (err.status !== 401 || !kept || kept === used) throw err;
+      TOKEN = kept;
+      return call(method, path, body, raw, kept);
+    }
+  }
+
+  async function call(method, path, body, raw, token) {
+    const headers = {};
+    if (token) headers['X-PuffinZip-Token'] = token;
     if (body !== undefined && !raw) headers['Content-Type'] = 'application/json';
     let resp;
     try {
       resp = await fetch(path, {
-        method, headers, cache: 'no-store', credentials: 'same-origin',
+        method, headers, cache: 'no-store', credentials: 'omit',
         body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
       });
     } catch (err) {
@@ -127,7 +155,7 @@
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/files?name=' + encodeURIComponent(file.name));
-      xhr.setRequestHeader('X-PuffinZip-Token', TOKEN);
+      if (TOKEN) xhr.setRequestHeader('X-PuffinZip-Token', TOKEN);
       xhr.responseType = 'json';
       xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
       xhr.onload = () => {
@@ -165,7 +193,7 @@
     table: {},                       // figure id -> shown as a table?
     tab: 'compress',
     modelShown: null,                // details of a model, on the Models tab
-    trouble: null,                   // 'lost', 'restarted' or 'quit'
+    trouble: null,                   // 'lost', 'locked' or 'quit'
   };
   if (!Array.isArray(S.sel.compare)) S.sel.compare = [];
   if (!Array.isArray(S.sel.evolve)) S.sel.evolve = [];
@@ -175,14 +203,14 @@
 
   // ---------------------------------------------------------------- messages
 
-  function say(message, kind) {
+  function say(message, kind, sticky) {
     const el = $('banner');
     el.className = 'banner' + (kind === 'info' ? ' info' : '');
-    el.replaceChildren(
-      h('div', { class: 'grow', text: message }),
-      h('button', { class: 'btn quiet small x', type: 'button', 'aria-label': 'Close this message', text: '✕', onclick: unsay }));
+    el.replaceChildren(h('div', { class: 'grow', text: message }));
+    // a message about the state of the page stays until that state ends; any other can be closed
+    if (!sticky) el.append(h('button', { class: 'btn quiet small x', type: 'button', 'aria-label': 'Close this message', text: '✕', onclick: unsay }));
     el.hidden = false;
-    el._sticky = false;
+    el._sticky = !!sticky;
   }
 
   function unsay() { $('banner').hidden = true; }
@@ -190,22 +218,69 @@
   function trouble(kind) {
     if (S.trouble === kind) return;
     S.trouble = kind;
+    // without the secret there is nothing to show and nothing that could work: only the message stays
+    document.body.classList.toggle('locked', kind === 'locked');
     if (!kind) { if ($('banner')._sticky) unsay(); return; }
     const text = {
       lost: 'The page cannot reach PuffinZip - was it stopped? Start it again with "puffinzip web" in the terminal and open the link that it prints.',
-      restarted: 'PuffinZip has been started anew, and this page belongs to the earlier run. Open the new link that it printed in the terminal.',
+      locked: 'This page is not connected to PuffinZip. Open the link that PuffinZip printed in the terminal when it was started - ' +
+        'the complete link, with everything after the question mark. (The link is new at every start, so a page or a bookmark from an earlier start stops working.)',
       quit: 'PuffinZip has been stopped. You can close this tab. To use it again, run "puffinzip web" in the terminal.',
     }[kind];
-    say(text, kind === 'quit' ? 'info' : 'error');
-    $('banner')._sticky = true;
+    say(text, kind === 'quit' ? 'info' : 'error', true);
+    if (kind === 'locked') {
+      const pill = $('engine');
+      pill.textContent = 'not connected';
+      pill.className = 'pill broken';
+      pill.title = '';
+    }
   }
 
   async function attempt(action) {
     try { return await action(); } catch (err) {
-      if (err.lost) trouble('lost'); else if (err.status === 401) trouble('restarted'); else say(err.message);
+      if (err.lost) trouble('lost'); else if (err.status === 401) trouble('locked'); else say(err.message);
       return undefined;
     }
   }
+
+  /**
+   * Find the secret: in the link that opened the page, or kept from an earlier visit.  A secret is only
+   * adopted (and kept) once PuffinZip has accepted it, so a link with a wrong one does no harm.
+   */
+  async function signIn() {
+    const given = new URLSearchParams(location.search);
+    // take the secret out of the address bar and the history at once
+    if (location.search) history.replaceState(null, '', location.pathname + location.hash);
+    const candidates = [];
+    if (given.get('key')) {
+      // PuffinZip started the browser itself, with a key that works once: exchange it for the secret
+      try {
+        candidates.push((await call('POST', '/api/session', { key: given.get('key') }, false, null)).token);
+      } catch (err) { /* used already, or too old: a secret from before may still be good */ }
+    }
+    if (given.get('token')) candidates.push(given.get('token'));
+    if (keptToken()) candidates.push(keptToken());
+    for (const candidate of candidates) {
+      try {
+        await call('GET', '/api/state', undefined, false, candidate);
+      } catch (err) {
+        if (err.status === 401) continue;            // not the secret of this run
+        TOKEN = candidate;                           // PuffinZip cannot be reached: refresh() says so and tries again
+        return;
+      }
+      TOKEN = candidate;
+      keepToken(candidate);
+      return;
+    }
+  }
+
+  // Another tab opened a newer link: this one can go on with the secret that tab has kept.
+  addEventListener('storage', (event) => {
+    if (event.key === 'pz.token' && event.newValue && S.trouble === 'locked') {
+      TOKEN = event.newValue;
+      refresh();
+    }
+  });
 
   // ---------------------------------------------------------------- keeping up to date
 
@@ -246,11 +321,11 @@
       }
       render();
     } catch (err) {
-      if (S.trouble !== 'quit') trouble(err.status === 401 ? 'restarted' : err.lost ? 'lost' : null);
+      if (S.trouble !== 'quit') trouble(err.status === 401 ? 'locked' : err.lost ? 'lost' : null);
       if (!err.lost && err.status !== 401 && err.status !== 404) say(err.message);
     }
     refreshing = false;
-    if (S.trouble === 'quit') return;
+    if (S.trouble === 'quit' || S.trouble === 'locked') return;      // nothing more can come (see 'storage' above)
     if (again) { again = false; refresh(); return; }
     const busy = S.state && (S.state.jobs.some(active) || !S.state.engine.ready);
     timer = setTimeout(refresh, S.trouble ? 3000 : busy ? 600 : 4000);
@@ -814,15 +889,15 @@
       return h('div', { class: 'card' },
         h('div', { class: 'result-head' },
           h('h2', { text: 'Result for ' + res.input.name }),
-          stored ? h('a', { class: 'btn primary', href: '/api/files/' + res.output.id + '/download', download: res.output.name,
+          stored ? h('a', { class: 'btn primary', href: stored.download, download: res.output.name,
             text: 'Download ' + res.output.name })
             : h('span', { class: 'muted', text: 'The compressed file has been removed.' })),
         h('div', { class: 'tiles' },
           tile('of the original size', original ? pct(share) : '–',
             !original ? 'an empty file' : shrank ? (original / res.size).toFixed(original / res.size < 10 ? 2 : 1) + ' times smaller'
               : 'This file cannot be made smaller: it is stored as it is.', true),
-          tile('Original', bytes(original), num(original) + ' bytes'),
-          tile('Compressed', bytes(res.size), num(res.size) + ' bytes'),
+          tile('Original', bytes(original), exactly(original)),
+          tile('Compressed', bytes(res.size), exactly(res.size)),
           tile('Time', secs(res.seconds), res.seconds > 0.05 && original ? bytes(original / res.seconds) + ' per second' : '')),
         res.verified
           ? statusLine('good', 'Checked: unpacking this file gives back exactly the original (that took ' + secs(res.unpack_seconds) + ').')
@@ -867,11 +942,11 @@
       return h('div', { class: 'card' },
         h('div', { class: 'result-head' },
           h('h2', { text: res.output.name + ' is back' }),
-          stored ? h('a', { class: 'btn primary', href: '/api/files/' + res.output.id + '/download', download: res.output.name,
+          stored ? h('a', { class: 'btn primary', href: stored.download, download: res.output.name,
             text: 'Download ' + res.output.name })
             : h('span', { class: 'muted', text: 'The unpacked file has been removed.' })),
         h('div', { class: 'tiles' },
-          tile('Unpacked', bytes(res.size), num(res.size) + ' bytes'),
+          tile('Unpacked', bytes(res.size), exactly(res.size)),
           tile('Was compressed to', bytes(res.input.size), res.size ? pct(100 * res.input.size / res.size) + ' of the original' : ''),
           tile('Time', secs(res.seconds), res.seconds > 0.05 && res.size ? bytes(res.size / res.seconds) + ' per second' : ''),
           tile('Model', res.contents.models.join(', '), res.contents.extras.length ? 'with ' + res.contents.extras.join(', ') : '')),
@@ -952,8 +1027,9 @@
     const can = S.state.engine.jit;
     $('evolve-unavailable').hidden = can;
     if (!can) {
-      $('evolve-unavailable').textContent = 'The search needs Numba, which is not installed here: without it every attempt ' +
-        'would take minutes instead of seconds. Install it with "pip install numba" and start PuffinZip again.';
+      $('evolve-unavailable').textContent = 'The search needs the fast engine: without it every attempt would take minutes instead of seconds. ' +
+        (S.state.engine.switched_off ? 'It is switched off here (the setting PUFFINZIP_NO_JIT). Start PuffinZip without that setting.'
+          : 'It needs Numba, which is not installed here. Install it with "pip install numba" and start PuffinZip again.');
     }
     modelOptions($('evolve-start'), 'all');
     const busy = active(job) || S.sending.evolve.length > 0;
@@ -1013,7 +1089,7 @@
 
     put(P.tiles, [!!res.finished, best, seed, res.evaluations, res.input_bytes], () => h('div', { class: 'tiles' },
       tile(res.finished ? 'Best model found' : 'Best model so far', bytes(best), num(best) + ' bytes for all samples'),
-      tile('Best built-in model', bytes(seed), num(seed) + ' bytes'),
+      tile('Best built-in model', bytes(seed), exactly(seed)),
       tile('Improvement', pct(gain, 2), gain > 0 ? num(seed - best) + ' bytes saved' : 'none yet'),
       tile('Recipes tried', num(res.evaluations || 0), res.input_bytes ? 'on ' + bytes(res.input_bytes) + ' of samples' : '')));
 
@@ -1062,7 +1138,7 @@
         h('td', { class: 'num', text: m.kind === 'auto' ? 'depends on the file' : m.speed ? (m.kind === 'saved' ? 'about ' : '') + bytes(m.speed) + '/s' : '–' }),
         h('td', { class: 'actions-cell' }, m.kind === 'auto' ? null : [
           h('button', { class: 'btn small', type: 'button', text: 'Details', onclick: () => showModel(m.id) }),
-          h('a', { class: 'btn small', href: '/api/models/' + encodeURIComponent(m.id) + '/download', download: m.name + '.json', text: 'Save as file' }),
+          h('a', { class: 'btn small', href: m.download, download: m.name + '.json', text: 'Save as file' }),
           m.kind === 'saved' && h('button', { class: 'btn small danger', type: 'button', text: 'Delete', onclick: () => deleteModel(m) }),
         ])))))));
     const d = S.modelShown;
@@ -1115,7 +1191,7 @@
         h('td', { class: 'num', text: bytes(f.size) }),
         h('td', { text: f.kind === 'upload' ? 'you gave it to the page' : f.note }),
         h('td', { class: 'actions-cell' },
-          h('a', { class: 'btn small', href: '/api/files/' + f.id + '/download', download: f.name, text: 'Download' }),
+          h('a', { class: 'btn small', href: f.download, download: f.name, text: 'Download' }),
           f.pz ? h('button', { class: 'btn small', type: 'button', text: 'Unpack', onclick: () => useIn('unpack', f.id) })
             : h('button', { class: 'btn small', type: 'button', text: 'Compress', onclick: () => useIn('compress', f.id) }),
           h('button', { class: 'btn small danger', type: 'button', text: 'Remove', disabled: f.busy,
@@ -1151,8 +1227,9 @@
       text = 'warming up…'; cls = '';
       title = 'The first start prepares the engine for this computer; that takes up to a minute, once.';
     } else if (!engine.jit) {
-      text = 'slow mode: Numba is missing'; cls = 'slow';
-      title = 'Without Numba PuffinZip is about a thousand times slower. Install it with: pip install numba';
+      text = engine.switched_off ? 'slow mode: the fast engine is switched off' : 'slow mode: Numba is missing'; cls = 'slow';
+      title = engine.switched_off ? 'The setting PUFFINZIP_NO_JIT switches the fast engine off; PuffinZip is then about a thousand times slower.'
+        : 'Without Numba PuffinZip is about a thousand times slower. Install it with: pip install numba';
     } else if (engine.speed) {
       text = 'engine ready · about ' + bytes(engine.speed) + ' per second';
     }
@@ -1281,6 +1358,7 @@
       ' The files kept by this page are removed - download what you want to keep first.')) return;
     try {
       await api('POST', '/api/shutdown');
+      try { localStorage.removeItem('pz.token'); } catch (err) { /* nothing was kept */ }
       trouble('quit');
     } catch (err) {
       say(err.message);
@@ -1288,5 +1366,5 @@
   });
 
   show(location.hash.slice(1) || 'compress');
-  refresh();
+  signIn().then(refresh);
 }());

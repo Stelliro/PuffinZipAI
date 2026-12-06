@@ -27,14 +27,12 @@ class Client:
         self.app = app
         self.port = server.server_address[1]
 
-    def request(self, method, path, body=None, headers=None, token=True, cookie=False, host=None):
+    def request(self, method, path, body=None, headers=None, token=True, host=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
         try:
             head = dict(headers or {})
             if token:
                 head.setdefault("X-PuffinZip-Token", self.app.token)
-            if cookie:
-                head.setdefault("Cookie", "other=1; %s=%s; more=x" % (self.server.cookie, self.app.token))
             if host is not None:
                 head["Host"] = host
             conn.request(method, path, body=body, headers=head)
@@ -109,79 +107,156 @@ def site(tmp_path_factory):
 # who may use the page
 # ---------------------------------------------------------------------------
 
-def test_without_the_secret_nothing_is_shown(site):
-    status, head, body = site.request("GET", "/", token=False)
-    assert status == 401 and site.app.token.encode() not in body and b"token" in body
-    for path in ("/api/state", "/app.js", "/style.css", "/api/files/0123456789abcdef/download"):
-        status, _head, body = site.request("GET", path, token=False)
-        assert status == 401 and site.app.token.encode() not in body, path
-    status, _head, _body = site.request("GET", "/api/state", token=False, headers={"X-PuffinZip-Token": "guess"})
-    assert status == 401
-    status, _head, _body = site.request("GET", "/?token=guess", token=False)
-    assert status == 401
-    status, _head, _body = site.request("GET", "/api/state", token=False,
-                                        headers={"Cookie": "%s=%s" % (site.server.cookie, "x" * 43)})
-    assert status == 401
-
-
-def test_the_link_opens_the_page_and_leaves_a_cookie(site):
-    status, head, body = site.request("GET", "/?token=" + site.app.token, token=False)
-    assert status == 200 and b"<html" in body
-    cookie = head["set-cookie"]
-    assert cookie.startswith("%s=%s;" % (site.server.cookie, site.app.token))
-    assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
-    assert ('content="%s"' % site.app.token).encode() in body          # the page's scripts send it as a header
-    # with the cookie the browser gets the page and its parts, and may read - but not change - things
-    for path in ("/", "/app.js", "/style.css", "/favicon.svg", "/api/state"):
-        status, head, _body = site.request("GET", path, token=False, cookie=True)
-        assert status == 200, path
+def test_the_page_itself_holds_no_secret(site):
+    # the page and its parts are given to anybody - with or without the link's secret, always the same bytes
+    pages = set()
+    for path in ("/", "/?token=" + site.app.token, "/?token=guess", "/?key=guess"):
+        status, head, body = site.request("GET", path, token=False)
+        assert status == 200 and b"<html" in body and b"{{" not in body, path
+        pages.add(body)
+    assert len(pages) == 1
+    for path in ("/", "/app.js", "/style.css", "/favicon.svg"):
+        status, head, body = site.request("GET", path, token=False)
+        assert status == 200 and body, path
+        assert site.app.token.encode() not in body
+        assert "set-cookie" not in head                      # a cookie would go to every program on this computer
         assert head["x-content-type-options"] == "nosniff" and head["cache-control"] == "no-store"
         assert "default-src 'none'" in head["content-security-policy"]
         assert "frame-ancestors 'none'" in head["content-security-policy"]
-    status, head, body = site.request("HEAD", "/api/state", token=False, cookie=True)
+    status, head, body = site.request("HEAD", "/", token=False)
     assert status == 200 and body == b"" and int(head["content-length"]) > 0
 
 
-def test_the_key_the_browser_is_started_with_works_once(tmp_path):
+def test_the_data_answers_only_to_the_secret_in_the_header(site):
+    fid = site.upload("mine.txt", b"my own words")["id"]
+    token = site.app.token
+    try:
+        asked = [("GET", "/api/state"), ("GET", "/api/files/%s/download" % fid), ("GET", "/api/jobs/0123456789abcdef"),
+                 ("GET", "/api/models/text-code"), ("GET", "/api/models/text-code/download"), ("GET", "/api/nothing"),
+                 ("POST", "/api/jobs"), ("POST", "/api/files?name=x"), ("DELETE", "/api/files/" + fid),
+                 ("POST", "/api/shutdown"), ("POST", "/api/models?name=x")]
+        carried = [{}, {"X-PuffinZip-Token": "guess"}, {"X-PuffinZip-Token": token[:-1]},
+                   {"Cookie": "pz%d=%s; token=%s; X-PuffinZip-Token=%s" % (site.port, token, token, token)},
+                   {"Authorization": "Bearer " + token}]
+        for method, path in asked:
+            for headers in carried:
+                status, head, body = site.request(method, path, body=b"{}" if method == "POST" else None,
+                                                  headers=headers, token=False)
+                assert status == 401, (method, path, headers, status)
+                assert token.encode() not in body and b"my own words" not in body
+                assert "set-cookie" not in head
+        # the secret in the address is not the secret in the header
+        for path in ("/api/state?token=" + token, "/api/state?k=" + token, "/api/state?X-PuffinZip-Token=" + token):
+            assert site.request("GET", path, token=False)[0] == 401, path
+        assert site.state()["files"][-1]["name"] == "mine.txt"           # nothing happened; with the header it works
+        status, head, body = site.request("HEAD", "/api/state")
+        assert status == 200 and body == b"" and int(head["content-length"]) > 0
+    finally:
+        site.json("DELETE", "/api/files/" + fid, expect=200)
+
+
+def test_the_key_the_browser_is_started_with_works_once(tmp_path, capsys, monkeypatch):
     client = _site(tmp_path, warm=False)
     try:
+        def redeem(key, **kw):
+            return client.json("POST", "/api/session", {"key": key}, token=False, **kw)
+
+        assert redeem("anything")[0] == 401                  # no key has been made yet
         key = client.app.one_time_key()
         assert key and key != client.app.token
-        status, head, _body = client.request("GET", "/?key=" + key, token=False)
-        assert status == 200 and client.app.token in head["set-cookie"]
-        status, head, _body = client.request("GET", "/?key=" + key, token=False)
-        assert status == 401 and "set-cookie" not in head
-        assert client.app.one_time_key() is None
+        assert redeem(key[:-1])[0] == 401 and redeem("")[0] == 401 and redeem(None)[0] == 401 and redeem(7)[0] == 401
+        assert redeem(key, headers={"Origin": "http://evil.example"})[0] == 403
+        assert redeem(key, headers={"Sec-Fetch-Site": "cross-site"})[0] == 403
+        assert client.request("GET", "/api/session?key=" + key, token=False)[0] == 405
+        assert client.request("POST", "/api/session", body=b"not json", token=False)[0] == 400
+        assert client.request("POST", "/api/session", body=b'["%s"]' % key.encode(), token=False)[0] == 401
+        status, out = redeem(key, headers={"Origin": "http://127.0.0.1:%d" % client.port})
+        assert status == 200 and out == {"token": client.app.token}
+        assert capsys.readouterr().err == ""
+        # a second time: refused, and the terminal says so - once
+        status, out = redeem(key)
+        assert status == 401 and client.app.token not in json.dumps(out)
+        assert "a second time" in capsys.readouterr().err
+        assert redeem(key)[0] == 401 and capsys.readouterr().err == ""
+        # a new key replaces an older one that was never used
+        old, new = client.app.one_time_key(), client.app.one_time_key()
+        assert redeem(old)[0] == 401 and redeem(new)[0] == 200
+        # a key is only good for a short time
+        monkeypatch.setattr(webui, "SESSION_KEY_SECONDS", -1.0)
+        late = client.app.one_time_key()
+        assert redeem(late)[0] == 401 and redeem(late)[0] == 401
     finally:
         _close(client)
+
+
+def test_a_download_link_opens_one_file_and_nothing_else(site):
+    one = site.upload("one.txt", b"the first file")["id"]
+    two = site.upload("two.txt", b"the second file")["id"]
+    try:
+        links = {f["id"]: f["download"] for f in site.state()["files"]}
+        assert links[one].startswith("/api/files/%s/download?k=" % one) and site.app.token not in links[one]
+        # a link is all a browser needs: no header
+        status, head, body = site.request("GET", links[one], token=False)
+        assert status == 200 and body == b"the first file" and "set-cookie" not in head
+        status, head, body = site.request("HEAD", links[one], token=False)
+        assert status == 200 and body == b"" and head["content-length"] == "14"
+        key_one = links[one].split("?k=")[1]
+        # ... but its key fits nothing else
+        for method, path in (("GET", "/api/files/%s/download?k=%s" % (two, key_one)),
+                             ("GET", "/api/files/%s/download?k=%s" % (one, key_one[:-1])),
+                             ("GET", "/api/files/%s/download?k=" % one),
+                             ("GET", "/api/files/%s?k=%s" % (one, key_one)),
+                             ("GET", "/api/state?k=" + key_one),
+                             ("GET", "/api/models/%s/download?k=%s" % (one, key_one)),
+                             ("DELETE", "/api/files/%s/download?k=%s" % (one, key_one)),
+                             ("DELETE", "/api/files/%s?k=%s" % (one, key_one)),
+                             ("POST", "/api/files/%s/download?k=%s" % (one, key_one))):
+            assert site.request(method, path, token=False)[0] == 401, (method, path)
+        # another site cannot use the link through the browser
+        for site_header in ("cross-site", "same-site"):
+            assert site.request("GET", links[one], token=False, headers={"Sec-Fetch-Site": site_header})[0] == 403
+        for site_header in ("same-origin", "none"):
+            assert site.request("GET", links[one], token=False, headers={"Sec-Fetch-Site": site_header})[0] == 200
+        # the models have links of the same kind
+        models = {m["id"]: m for m in site.state()["models"]}
+        assert "download" not in models["auto"]
+        status, head, body = site.request("GET", models["text-code"]["download"], token=False)
+        assert status == 200 and json.loads(body.decode())["name"] == "text-code"
+        wrong = models["text-code"]["download"].replace("text-code", "text-large")
+        assert site.request("GET", wrong, token=False)[0] == 401
+        # a link to a file that has been removed leads nowhere
+        site.json("DELETE", "/api/files/" + one, expect=200)
+        assert site.request("GET", links[one], token=False)[0] == 404
+    finally:
+        site.json("DELETE", "/api/files/" + one)
+        site.json("DELETE", "/api/files/" + two)
 
 
 def test_a_request_for_another_host_is_refused(site):
     port = site.port
     for host in ("evil.example:%d" % port, "evil.example", "127.0.0.1", "127.0.0.1:%d" % (port + 1), ""):
-        status, _head, body = site.request("GET", "/api/state", host=host)
-        assert status == 403, host
+        for path in ("/api/state", "/", "/app.js"):
+            status, _head, body = site.request("GET", path, host=host)
+            assert status == 403, (host, path)
     for host in ("127.0.0.1:%d" % port, "localhost:%d" % port, "LOCALHOST:%d" % port, "[::1]:%d" % port):
         assert site.request("GET", "/api/state", host=host)[0] == 200, host
 
 
-def test_changing_something_takes_the_header_not_only_the_cookie(site):
+def test_a_page_from_elsewhere_is_refused_even_with_the_secret(site):
     fid = site.upload("keep.txt", b"keep me")["id"]
-    # what a foreign page could at most make the browser send: the cookie, and a body
-    status, out = site.json("POST", "/api/jobs", {"kind": "compress", "file": fid}, token=False, cookie=True)
-    assert status == 403
-    status, out = site.json("DELETE", "/api/files/" + fid, token=False, cookie=True)
-    assert status == 403
-    status, out = site.json("POST", "/api/shutdown", token=False, cookie=True)
-    assert status == 403
-    status, _head, _body = site.request("POST", "/api/files?name=x", body=b"data", token=False, cookie=True)
-    assert status == 403
-    # ... and a page from elsewhere is refused even if it knew the secret
-    status, out = site.json("DELETE", "/api/files/" + fid, headers={"Origin": "http://evil.example"})
-    assert status == 403
+    for headers in ({"Origin": "http://evil.example"}, {"Origin": "http://127.0.0.1:%d" % (site.port + 1)},
+                    {"Origin": "http://localhost:%d" % site.port}, {"Sec-Fetch-Site": "cross-site"},
+                    {"Sec-Fetch-Site": "same-site"}):
+        status, out = site.json("DELETE", "/api/files/" + fid, headers=headers)
+        assert status == 403, headers
+        status, out = site.json("POST", "/api/jobs", {"kind": "compress", "file": fid}, headers=headers)
+        assert status == 403, headers
+    for headers in ({"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}):
+        assert site.json("GET", "/api/state", headers=headers)[0] == 403
     assert [f["name"] for f in site.state()["files"] if f["id"] == fid] == ["keep.txt"]
+    assert site.json("GET", "/api/state", headers={"Sec-Fetch-Site": "same-origin"})[0] == 200
     status, out = site.json("DELETE", "/api/files/" + fid,
-                            headers={"Origin": "http://127.0.0.1:%d" % site.port})
+                            headers={"Origin": "http://127.0.0.1:%d" % site.port, "Sec-Fetch-Site": "same-origin"})
     assert status == 200
 
 
@@ -193,6 +268,8 @@ def test_unknown_addresses_and_methods(site):
         status, _head, body = site.request("GET", path)
         assert status in (400, 404, 405), (path, status)
         assert b"root:" not in body and b"import " not in body
+        if path.startswith("/api/"):
+            assert site.request("GET", path, token=False)[0] == 401, path      # a stranger learns nothing
     assert site.request("PUT", "/api/state")[0] == 501
     assert site.request("OPTIONS", "/api/state")[0] == 501       # no cross-origin permissions are ever given
     assert site.request("POST", "/")[0] == 405
@@ -364,6 +441,18 @@ def test_unpack_says_what_is_wrong(site):
     other = site.upload("archive", puffinzip.compress(b"abc" * 100))
     job = site.wait(site.start(kind="unpack", file=other["id"])["id"])
     assert job["result"]["output"]["name"] == "archive.unpacked"
+    assert sorted(os.listdir(site.app.work_dir)) == sorted(f["id"] for f in site.state()["files"])
+
+
+def test_a_file_that_claims_millions_of_parts_is_refused_quickly(site):
+    # 8 MB of empty frames: reading them all would take seconds and hundreds of megabytes (see test_pz_format)
+    t0 = time.time()
+    bomb = site.upload("bomb.pz", bytes.fromhex("d7200000") * 2000000)
+    assert bomb["pz"] is None and time.time() - t0 < 5
+    job = site.wait(site.start(kind="unpack", file=bomb["id"], min_check=0)["id"])
+    assert job["state"] == "error" and "more than 65536 frames" in job["error"]
+    assert time.time() - t0 < 10
+    site.json("DELETE", "/api/files/" + bomb["id"], expect=200)
     assert sorted(os.listdir(site.app.work_dir)) == sorted(f["id"] for f in site.state()["files"])
 
 

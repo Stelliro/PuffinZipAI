@@ -108,15 +108,33 @@ The page is a program on your own computer, not a website.
   `127.0.0.1`, which only programs on the same computer can reach, and the
   page loads nothing from the internet.
 - **Only your browser may use it.** The link in the terminal carries a long
-  random secret that is made anew at every start. Without it the program
-  answers nothing; other pages open in your browser cannot make it do
-  anything either.
+  random secret that is made anew at every start. The page keeps it in the
+  browser's storage for exactly this address and sends it along with every
+  request; without it the program gives out nothing but the empty page. Web
+  sites that are open in the same browser cannot make it do anything, and
+  neither can another program on this computer that the browser visits: no
+  cookie is used, because a browser would hand a cookie to any of them.
+- **A download link opens one file.** The Download buttons are ordinary links
+  with a key that fits this one file and nothing else, so the secret itself
+  never appears in an address or in the browser's list of downloads.
 - **It reads only what you give it.** A file you drop on the page is copied
   into a private temporary folder; the program never opens a file because a
   request named its path. The folder is removed when the program stops, so
   download what you want to keep.
 - **Compressed files are checked.** Every `.pz` file carries a check value,
   and a damaged file is reported when it is unpacked.
+
+Two things to know if you are not the only one using the computer:
+
+- **Several people logged in at the same time** (a shared server): start it
+  with `puffinzip web --no-browser` and open the printed link yourself. When
+  PuffinZip opens the browser on its own, it passes a key that works once and
+  for two minutes, and for the moment before your browser has used it,
+  another logged-in user could see it in the list of running programs. If
+  that ever happens, your page says it is not connected and the terminal
+  prints a notice - stop PuffinZip and start it again.
+- **The files you gave the page** are in a temporary folder that only your
+  user account can read, and they are gone when PuffinZip stops.
 
 `--host` makes the program listen on another address, so that the page can be
 reached from other computers. The connection is not encrypted and the secret
@@ -141,10 +159,10 @@ puffinzip web [--port 8765] [--no-browser] [--data-dir FOLDER] [--max-upload-mb 
 
 | what you see | what to do |
 |--------------|-----------|
-| "This page needs the complete link ..." in the browser | The page was opened without the secret. Use the complete link from the terminal, including everything after the question mark. |
-| "... this page belongs to the earlier run" | PuffinZip was started again since the page was opened. Open the new link. |
+| "This page is not connected to PuffinZip ..." | The page does not have the secret of the running program: it was opened without the complete link, or PuffinZip has been started again since (the link is new at every start). Open the complete link from the terminal, including everything after the question mark. Other tabs that show the same message then continue by themselves. |
 | "The page cannot reach PuffinZip" | The program in the terminal has stopped. Start it again with `puffinzip web`. |
 | "slow mode: Numba is missing" at the top | `pip install numba` inside the private environment, then start it again. Without Numba everything works, about a thousand times slower, and the search is switched off. |
+| A `.pz` file is refused with "more than 65536 frames" | No file that PuffinZip writes has that many parts, so the file is damaged or was made to waste your computer's memory. If it really was joined from very many compressed files, the command line can read it: `puffinzip decompress --max-frames 0 FILE`. |
 | A folder cannot be dropped | PuffinZip compresses single files. Make one file of the folder first: `tar -cf folder.tar folder`. |
 | `puffinzip: command not found` | The private environment is not active in this terminal: `source .venv/bin/activate`. |
 
@@ -155,6 +173,13 @@ library only) and the page is the three files in
 [`puffinzip/web/`](../puffinzip/web) (plain HTML, CSS and JavaScript, no build
 step). The page talks to the server with a small JSON interface (`/api/state`,
 `/api/files`, `/api/jobs`, `/api/models`), described at the top of
-`webui.py`. Progress comes from `puffinzip.Meter`, which any program can use
-to watch a compression from another thread. The tests are in
+`webui.py` together with the rules for who may use it. Every request to
+`/api/` carries the secret in the header `X-PuffinZip-Token`:
+
+```bash
+curl -H "X-PuffinZip-Token: SECRET" http://127.0.0.1:8765/api/state
+```
+
+Progress comes from `puffinzip.Meter`, which any program can use to watch a
+compression from another thread. The tests are in
 [`tests/test_pz_webui.py`](../tests/test_pz_webui.py).

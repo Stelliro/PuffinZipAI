@@ -26,6 +26,13 @@ the default 4-byte check value, `D7 00 00` without one.
 A stream has no end marker. A stream of several frames that is cut off
 exactly at a frame boundary is therefore a valid, shorter stream.
 
+The format puts no limit on the number of frames, but a reader has to: an
+empty frame is only a few bytes long, so a small file could otherwise claim
+millions of them and exhaust the reader's memory before anything is decoded.
+The reference decoder accepts 65,536 frames unless its caller allows more
+(`max_frames`), and the reference encoder never writes more than that into
+one stream: at the default block size that is 4 TiB of data.
+
 ## 2. Frame layout
 
 ```
@@ -261,8 +268,9 @@ silently for:
   fill frame without exactly one payload byte, a model frame with `n` = 0 or
   an empty payload, or one that claims an impossible compression ratio;
 * an embedded recipe that is too long, invalid, or not in canonical form;
-* a model that would need more memory than the caller allows, or a total
-  output larger than the caller's `max_size`;
+* a model that would need more memory than the caller allows, a total
+  output larger than the caller's `max_size`, or more frames than the
+  caller's `max_frames` (65,536 by default);
 * a payload that the arithmetic decoder does not consume exactly;
 * a check value that is shorter than the caller requires (`min_check`,
   4 bytes by default);
