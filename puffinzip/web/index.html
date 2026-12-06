@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="pz-token" content="{{TOKEN}}">
+<meta name="color-scheme" content="light dark">
+<title>PuffinZip</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="/favicon.svg" alt="" width="28" height="28">
+    <span class="brand-name">PuffinZip</span>
+    <span class="version">{{VERSION}}</span>
+  </div>
+  <div class="top-right">
+    <span id="engine" class="pill" role="status">starting…</span>
+    <button id="quit" class="btn quiet" type="button" title="Stop PuffinZip (the same as Ctrl-C in the terminal)">Quit</button>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist" aria-label="What to do">
+  <button role="tab" id="tab-compress" data-tab="compress" aria-controls="panel-compress">Compress</button>
+  <button role="tab" id="tab-unpack" data-tab="unpack" aria-controls="panel-unpack">Unpack</button>
+  <button role="tab" id="tab-compare" data-tab="compare" aria-controls="panel-compare">Compare</button>
+  <button role="tab" id="tab-evolve" data-tab="evolve" aria-controls="panel-evolve">Evolve</button>
+  <button role="tab" id="tab-models" data-tab="models" aria-controls="panel-models">Models</button>
+  <button role="tab" id="tab-files" data-tab="files" aria-controls="panel-files">Files</button>
+  <button role="tab" id="tab-help" data-tab="help" aria-controls="panel-help">Help</button>
+</nav>
+
+<div id="banner" class="banner" hidden></div>
+<div id="working" class="working" hidden></div>
+
+<main>
+
+<!-- ======================================================= compress -->
+<section id="panel-compress" role="tabpanel" aria-labelledby="tab-compress" hidden>
+  <h1>Make a file smaller</h1>
+  <p class="lead">PuffinZip reads the file bit by bit and learns to predict what comes next. The better it
+    predicts, the fewer bits it has to write. The result is a <code>.pz</code> file that unpacks to exactly the
+    original.</p>
+
+  <div class="card">
+    <h2><span class="step">1</span> Choose a file</h2>
+    <div class="drop" id="compress-drop" data-kind="compress" tabindex="0" role="button"
+         aria-label="Choose a file to compress">
+      <strong>Drop a file here</strong> or click to choose one
+      <span class="drop-note">The file stays on this computer.</span>
+    </div>
+    <div id="compress-file" class="chosen"></div>
+  </div>
+
+  <div class="card">
+    <h2><span class="step">2</span> Compress it</h2>
+    <details class="options">
+      <summary>Options <span class="muted">(the defaults are fine)</span></summary>
+      <div class="fields">
+        <label class="field">
+          <span class="label">Model</span>
+          <select id="compress-model"></select>
+          <span class="hint" id="compress-model-hint"></span>
+        </label>
+        <label class="field">
+          <span class="label">Effort</span>
+          <select id="compress-effort">
+            <option value="0">Quick – take the most likely model without trying</option>
+            <option value="1" selected>Normal – try the candidates on a sample, then compress once</option>
+            <option value="2">Thorough – compress the whole file with every candidate (several times slower)</option>
+          </select>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="compress-verify" checked>
+          <span>Check the result: unpack it again and compare with the original <span class="muted">(doubles the time)</span></span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="compress-compare" checked>
+          <span>Compare with <span id="compress-tools">gzip, bzip2 and xz</span> on this file</span>
+        </label>
+      </div>
+    </details>
+    <div class="actions">
+      <button id="compress-go" class="btn primary" type="button" disabled>Compress</button>
+      <span id="compress-estimate" class="muted"></span>
+    </div>
+    <div id="compress-progress"></div>
+  </div>
+
+  <div id="compress-result"></div>
+</section>
+
+<!-- ======================================================= unpack -->
+<section id="panel-unpack" role="tabpanel" aria-labelledby="tab-unpack" hidden>
+  <h1>Unpack a .pz file</h1>
+  <p class="lead">Give it a file that PuffinZip made, and you get the original back, byte for byte. Unpacking
+    takes about as long as compressing did: the same predictions have to be made again.</p>
+
+  <div class="card">
+    <h2><span class="step">1</span> Choose a .pz file</h2>
+    <div class="drop" id="unpack-drop" data-kind="unpack" tabindex="0" role="button"
+         aria-label="Choose a .pz file to unpack">
+      <strong>Drop a .pz file here</strong> or click to choose one
+    </div>
+    <div id="unpack-file" class="chosen"></div>
+  </div>
+
+  <div class="card">
+    <h2><span class="step">2</span> Unpack it</h2>
+    <label class="check" id="unpack-weak-row" hidden>
+      <input type="checkbox" id="unpack-weak">
+      <span>Accept a weaker check <span class="muted" id="unpack-weak-note"></span></span>
+    </label>
+    <div class="actions">
+      <button id="unpack-go" class="btn primary" type="button" disabled>Unpack</button>
+    </div>
+    <div id="unpack-progress"></div>
+  </div>
+
+  <div id="unpack-result"></div>
+</section>
+
+<!-- ======================================================= compare -->
+<section id="panel-compare" role="tabpanel" aria-labelledby="tab-compare" hidden>
+  <h1>Compare with other compressors</h1>
+  <p class="lead">An honest test on your own files: each file is compressed by PuffinZip and by the standard
+    tools at their strongest settings. Sizes are those of the complete output files, and every PuffinZip
+    result is unpacked again and compared with the original before it counts.</p>
+
+  <div class="card">
+    <h2><span class="step">1</span> Choose files</h2>
+    <div class="drop" id="compare-drop" data-kind="compare" data-multiple="1" tabindex="0" role="button"
+         aria-label="Choose files to compare on">
+      <strong>Drop files here</strong> or click to choose them
+    </div>
+    <div id="compare-files" class="chosen"></div>
+  </div>
+
+  <div class="card">
+    <h2><span class="step">2</span> Run the comparison</h2>
+    <details class="options">
+      <summary>Options <span class="muted">(the defaults are fine)</span></summary>
+      <div class="fields">
+        <label class="field">
+          <span class="label">Model</span>
+          <select id="compare-model"></select>
+        </label>
+        <label class="field">
+          <span class="label">Effort</span>
+          <select id="compare-effort">
+            <option value="0">Quick</option>
+            <option value="1" selected>Normal</option>
+            <option value="2">Thorough (several times slower)</option>
+          </select>
+        </label>
+      </div>
+    </details>
+    <div class="actions">
+      <button id="compare-go" class="btn primary" type="button" disabled>Start the comparison</button>
+      <span id="compare-estimate" class="muted"></span>
+    </div>
+    <div id="compare-progress"></div>
+  </div>
+
+  <div id="compare-result"></div>
+</section>
+
+<!-- ======================================================= evolve -->
+<section id="panel-evolve" role="tabpanel" aria-labelledby="tab-evolve" hidden>
+  <h1>Evolve a model for your own files</h1>
+  <p class="lead">A <em>model</em> is the recipe that says what PuffinZip looks at when it predicts. The search
+    takes the built-in recipes, changes them a little at random, measures each change on samples of your files,
+    and keeps what makes them smaller – thousands of times over. Give it files of the kind you want to
+    compress; the result is a model of your own.</p>
+  <p id="evolve-unavailable" class="notice" hidden></p>
+
+  <div class="card">
+    <h2><span class="step">1</span> Choose sample files</h2>
+    <div class="drop" id="evolve-drop" data-kind="evolve" data-multiple="1" tabindex="0" role="button"
+         aria-label="Choose sample files">
+      <strong>Drop typical files here</strong> or click to choose them
+      <span class="drop-note">A handful of files is enough; a piece of each is used (3 MB in total).</span>
+    </div>
+    <div id="evolve-files" class="chosen"></div>
+  </div>
+
+  <div class="card">
+    <h2><span class="step">2</span> Search</h2>
+    <div class="fields two">
+      <label class="field">
+        <span class="label">Name of the new model</span>
+        <input type="text" id="evolve-name" value="my-model" maxlength="40" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="field">
+        <span class="label">Search for (minutes)</span>
+        <input type="number" id="evolve-minutes" value="5" min="0.1" max="1440" step="any">
+        <span class="hint">Longer finds more. Ten minutes shows whether it helps; a night finds most of it.</span>
+      </label>
+    </div>
+    <details class="options">
+      <summary>Options <span class="muted">(the defaults are fine)</span></summary>
+      <div class="fields two">
+        <label class="field">
+          <span class="label">Start from</span>
+          <select id="evolve-start"></select>
+        </label>
+        <label class="field">
+          <span class="label">May become slower by up to (percent)</span>
+          <input type="number" id="evolve-slowdown" value="15" min="0" max="200" step="1">
+          <span class="hint">A bigger model compresses better but takes longer for every file.</span>
+        </label>
+        <label class="field">
+          <span class="label">Random seed</span>
+          <input type="number" id="evolve-seed" value="1" min="0" max="2147483647" step="1">
+          <span class="hint">Another number makes the search try other things.</span>
+        </label>
+      </div>
+    </details>
+    <div class="actions">
+      <button id="evolve-go" class="btn primary" type="button" disabled>Start the search</button>
+      <span class="muted" id="evolve-estimate"></span>
+    </div>
+    <div id="evolve-progress"></div>
+  </div>
+
+  <div id="evolve-result"></div>
+</section>
+
+<!-- ======================================================= models -->
+<section id="panel-models" role="tabpanel" aria-labelledby="tab-models" hidden>
+  <h1>Models</h1>
+  <p class="lead">Every compressed file says which model made it, so it can always be unpacked. The built-in
+    models have a number; a model of your own is stored inside each file it compresses (a few hundred bytes),
+    so nothing extra has to be sent along.</p>
+  <div class="card">
+    <div id="models-list"></div>
+    <div class="actions">
+      <button id="models-add" class="btn" type="button">Add a recipe file…</button>
+      <input type="file" id="models-file" accept=".json,application/json" hidden>
+      <span class="muted">for example <code>best.json</code> written by <code>puffinzip evolve</code></span>
+    </div>
+  </div>
+  <div id="models-details"></div>
+</section>
+
+<!-- ======================================================= files -->
+<section id="panel-files" role="tabpanel" aria-labelledby="tab-files" hidden>
+  <h1>Files</h1>
+  <p class="lead">Everything you gave this page, and everything it made, is kept in a temporary folder on this
+    computer until you remove it here or stop PuffinZip. Save the results you want to keep with
+    <em>Download</em>.</p>
+  <div class="card">
+    <div id="files-list"></div>
+    <p class="muted" id="files-note"></p>
+  </div>
+</section>
+
+<!-- ======================================================= help -->
+<section id="panel-help" role="tabpanel" aria-labelledby="tab-help" hidden>
+  <h1>Help</h1>
+  <div class="card prose">
+    <h2>What is this?</h2>
+    <p>PuffinZip is a compressor that <em>learns while it compresses</em>. A set of small models guesses
+      every next bit of the file, a tiny neural network learns on the fly how much to trust each of them, and
+      an arithmetic coder turns good guesses into short output. On text, source code and many kinds of data it
+      makes files clearly smaller than gzip, bzip2 and xz.</p>
+    <h2>What does it cost?</h2>
+    <p>Time. PuffinZip handles roughly one megabyte per second on one processor core<span id="help-speed"></span>,
+      and unpacking takes as long as compressing. Files larger than 64 MB are split into blocks that are
+      worked on in parallel. Use it where size matters more than speed.</p>
+    <h2>Is my data safe?</h2>
+    <p>Nothing leaves this computer. The page talks only to the PuffinZip program you started, which listens
+      on this computer alone and answers only to the link it printed. Every compressed file carries a check
+      value; a damaged file is noticed when it is unpacked, and with <em>Check the result</em> ticked a
+      compressed file is only offered after it has been unpacked again and compared with the original.</p>
+    <h2>The tabs</h2>
+    <dl>
+      <dt>Compress</dt><dd>One file in, one <code>.pz</code> file out, with a comparison against the standard tools.</dd>
+      <dt>Unpack</dt><dd>A <code>.pz</code> file in, the original out.</dd>
+      <dt>Compare</dt><dd>Several files, every compressor, a table and a chart of the result.</dd>
+      <dt>Evolve</dt><dd>Search for a model that fits your own kind of files.</dd>
+      <dt>Models</dt><dd>The built-in models and your own, with what is inside them.</dd>
+      <dt>Files</dt><dd>What the page currently keeps, to download or remove.</dd>
+    </dl>
+    <h2>Good to know</h2>
+    <ul>
+      <li>A file is unpacked by the same version of PuffinZip that packed it; keep the program with your
+        archives.</li>
+      <li>PuffinZip compresses single files. To pack a folder, make one file of it first (for example with
+        <code>tar -cf folder.tar folder</code>).</li>
+      <li>Photos, music, video and files that are already compressed (zip, jpg, mp4) hardly shrink – with any
+        compressor.</li>
+      <li>"gzip" here means the deflate method at its strongest setting as the zlib library writes it; bzip2
+        is level 9; xz is level 9 "extreme". zstd and brotli join the comparison when their Python packages
+        are installed (<code>pip install zstandard brotli</code>).</li>
+    </ul>
+    <h2>The same from the terminal</h2>
+    <pre>puffinzip compress report.txt        # writes report.txt.pz
+puffinzip decompress report.txt.pz   # restores report.txt
+puffinzip bench some_folder          # the comparison
+puffinzip evolve some_folder         # the search
+puffinzip web                        # this page</pre>
+    <p class="muted" id="help-folders"></p>
+  </div>
+</section>
+
+</main>
+
+<div id="tip" class="tip" role="tooltip" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

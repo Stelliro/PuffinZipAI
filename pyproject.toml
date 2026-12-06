@@ -1,9 +1,9 @@
 # Installs the compressor (the puffinzip/ package) and its command:
 #
-#     pip install -e .          then:  puffinzip compress myfile
+#     pip install -e .          then:  puffinzip compress myfile      or:  puffinzip web
 #
-# The original research platform (puffinzip_ai/, Web UI) is not packaged; it runs from this folder
-# (see requirements.txt and start.sh).
+# The original research platform (puffinzip_ai/ with its own Web UI) is not packaged; it runs from this
+# folder (see requirements.txt and start.sh).
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
@@ -21,3 +21,6 @@ puffinzip = "puffinzip.cli:main"
 
 [tool.setuptools]
 packages = ["puffinzip"]
+
+[tool.setuptools.package-data]
+puffinzip = ["web/*"]               # the page that 'puffinzip web' serves

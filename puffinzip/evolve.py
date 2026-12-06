@@ -637,7 +637,11 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     """Search for a recipe that makes ``samples`` as small as possible.
 
     ``score = bytes * (1 + speed_weight * complexity)``; lower is better.
-    Returns a report with the best recipe, its size, and the history.
+    Returns a report with the best recipe, its size, and the history
+    (``complexity`` and ``seed_complexity`` say what the result and the best
+    starting recipe cost in time, see :func:`complexity`).  With
+    ``speed_weight=0`` the score is the size alone, limited only by
+    ``max_complexity``.
 
     By default "bytes" is the plain total, so samples that compress badly
     (photos, audio) dominate.  With ``balance`` every sample counts the same:
@@ -718,9 +722,11 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
             ind.score = score_of(ind.bytes, ind.recipe)
         pop.sort(key=lambda x: x.score)
         log("  balanced scoring: every sample counts the same, whatever its size (sizes shown are real bytes)")
-    log("  each line below is a new best score: the size, with a small penalty for slower recipes")
+    log("  each line below is a new best score: the size, with a small penalty for slower recipes" if speed_weight > 0
+        else "  each line below is a new best: a smaller size than any recipe before it")
     seed_best = pop[0].bytes                 # equal to seed_real, also with balanced scoring (see above)
     seed_real = pop[0].real
+    seed_cost = complexity(pop[0].recipe)
     best = pop[0]
 
     def versus_start(ind: Individual) -> str:
@@ -834,6 +840,7 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     report = {"recipe": out, "bytes": best.real, "seed_bytes": seed_real, "input_bytes": total_in,
               "evaluations": evals, "seconds": elapsed, "history": history, "balanced": bool(balance),
               "interrupted": interrupted,
+              "complexity": complexity(best.recipe), "seed_complexity": seed_cost,
               "sizes": list(best.sizes),
               "population": [{"bytes": p.real, "note": p.note} for p in pop]}
     if weights is not None:

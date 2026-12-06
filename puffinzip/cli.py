@@ -9,6 +9,7 @@ bench       PATH ...           compare with gzip / bzip2 / xz / zstd / brotli on
 evolve      PATH ...           search for a model recipe tuned to your files
 show        [PRESET | FILE]    print a preset or a recipe in readable form
 selftest                       quick check that this installation works
+web                            open a page in the browser that does all of the above
 """
 from __future__ import annotations
 
@@ -403,6 +404,15 @@ def cmd_show(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_web(a: argparse.Namespace) -> int:
+    from . import webui
+
+    if a.max_upload_mb < 1:
+        raise SystemExit("puffinzip: --max-upload-mb must be at least 1")
+    return webui.serve(host=a.host, port=a.port, open_browser=not a.no_browser, data_dir=a.data_dir,
+                       max_upload=a.max_upload_mb << 20, verbose=a.verbose)
+
+
 def cmd_selftest(a: argparse.Namespace) -> int:
     import zlib
 
@@ -547,6 +557,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("selftest", help="check that this installation works")
     sp.set_defaults(func=cmd_selftest)
+
+    sp = sub.add_parser("web", help="open a page in your browser: compress, unpack, compare, evolve",
+                        description="Starts a small web server on this computer and opens its page in the "
+                                    "browser. The page works on this computer only, and files you give it "
+                                    "never leave it. Stop it with Ctrl-C.")
+    sp.add_argument("--port", type=int, default=8765,
+                    help="port to listen on (default %(default)s; the next free one is taken if it is in use, "
+                         "0 means any free port)")
+    sp.add_argument("--host", default="127.0.0.1",
+                    help="address to listen on (default %(default)s: this computer only). Another address "
+                         "makes the page reachable from other computers, without encryption - only do that "
+                         "on a network you trust")
+    sp.add_argument("--no-browser", action="store_true", help="only print the link, do not open the browser")
+    sp.add_argument("--data-dir", metavar="FOLDER",
+                    help="where evolved models are kept (default: ~/.local/share/puffinzip on Linux)")
+    sp.add_argument("--max-upload-mb", type=int, default=2048, metavar="MB",
+                    help="largest file the page accepts, in MiB (default %(default)s)")
+    sp.add_argument("--verbose", action="store_true", help="print every request")
+    sp.set_defaults(func=cmd_web, foreground=True)
     return p
 
 
@@ -606,6 +635,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if getattr(args, "output", None) and len(getattr(args, "files", [])) > 1:
         parser.error("--output can only be used with a single input file")
     try:
+        if getattr(args, "foreground", False):
+            return int(args.func(args) or 0)            # (the web page waits for Ctrl-C by itself)
         return _run_command(args.func, args)
     except KeyboardInterrupt:
         sys.stderr.write("\npuffinzip: interrupted\n")
