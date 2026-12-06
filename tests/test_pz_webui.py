@@ -455,7 +455,15 @@ def test_unpacking_keeps_to_a_memory_budget(site, monkeypatch):
     # a file from somebody else may ask for the full memory limit in every part: the page gives the
     # decoder a budget for everything it works on at once
     app = site.app
-    assert app.unpack_memory == app.threads * (app.memory + 3 * codec.DEFAULT_BLOCK_SIZE)
+    assert app.unpack_memory == app.threads * (app.memory + 4 * codec.DEFAULT_BLOCK_SIZE)
+    # ... which is enough to decode on all threads whatever this page writes: a part of the usual size that
+    # hardly got smaller, with a model that uses all the memory a model may use here
+    part = codec.FrameInfo()
+    part.method, part.n, part.payload_len = codec.M_RECIPE, codec.DEFAULT_BLOCK_SIZE, codec.DEFAULT_BLOCK_SIZE
+    part.primer, part.shrink, part.recipe = 0, 0, None
+    with monkeypatch.context() as full:
+        full.setattr(recipe, "memory_estimate", lambda *a, **k: app.memory)
+        assert codec._frame_memory(part) * app.threads <= app.unpack_memory
     asked = []
     real = codec.decompress_file
 

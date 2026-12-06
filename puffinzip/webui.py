@@ -538,10 +538,12 @@ class App:
         self.memory = int(memory)
         self.threads = int(threads) if threads else default_threads(self.memory)
         # Unpacking: what may be in memory at the same moment.  The number of threads was chosen so that
-        # every one of them can have a model of `memory` bytes; a block of the usual size and its copies
-        # come on top.  A file from somebody else may ask for four times that in every part - then fewer
-        # parts are decoded at once (see codec.decompress_file).
-        self.unpack_memory = self.threads * (self.memory + 3 * codec.DEFAULT_BLOCK_SIZE)
+        # every one of them can have a model of `memory` bytes.  On top come a block of the usual size, what
+        # it was compressed to (never more than the block itself: such a block is stored as it is) and a
+        # copy of each - which is what codec._frame_memory counts.  So every file this page writes, also with
+        # a model of its own, is decoded on all threads.  A file from somebody else may ask for four times
+        # that model in every part - then fewer parts are decoded at once (see codec.decompress_file).
+        self.unpack_memory = self.threads * (self.memory + 4 * codec.DEFAULT_BLOCK_SIZE)
         self.started = time.time()
         self.engine: Dict[str, Any] = {"jit": _jit.HAVE_NUMBA, "numba": _jit.NUMBA_VERSION, "ready": False,
                                        "switched_off": not _jit.HAVE_NUMBA and _jit_switched_off(),
