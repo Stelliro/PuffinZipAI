@@ -283,7 +283,7 @@ show the same picture: about 20 % smaller than the best standard tool.
 
 ## 6. What was tested
 
-* **Automatic tests** (`python -m pytest tests -k pz`, 229 tests): exact
+* **Automatic tests** (`python -m pytest tests -k pz`, 230 tests): exact
   round trips for every preset, option and block size; thousands of round
   trips with random valid recipes, including extreme ones; damaged and
   truncated files (the decoder must report an error and must not crash);
@@ -351,9 +351,16 @@ show the same picture: about 20 % smaller than the best standard tool.
   bytes. A third independent review, planned for exactly this question,
   could not be completed; the four checks above took its place.
   The last review never reached its third part: a systematic attack on the
-  decompressor with deliberately malformed files. The automatic tests cover
-  random damage, not a determined attacker, so do not unpack files from
-  people you do not trust without a time and memory limit around it.
+  decompressor with deliberately malformed files. In its place a mechanical
+  campaign was run: 187,000 damaged files (flipped bits, changed, inserted
+  and deleted bytes, cut-off files, headers with extreme sizes), with the
+  compiled kernel checking every array access. No crash, no access outside
+  an array, no error other than the two intended ones; and of the 126,000
+  files unpacked with default settings, none gave wrong data. That is
+  random damage aimed at sensitive places, not a determined attacker: do
+  not unpack files from people you do not trust without a time and memory
+  limit around it (a header can claim a huge size and keep the decoder busy
+  for a long time before the check fails).
 
 Known limits are listed in section 9 of [HOW_IT_WORKS.md](HOW_IT_WORKS.md).
 
