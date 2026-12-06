@@ -200,6 +200,12 @@ def _byte_valued(ctx: List[List[Any]]) -> bool:
     return all(FEATURES[t[0]][2] for t in ctx)
 
 
+#: A recipe may say what it is called and what it is; longer texts are cut to these lengths.  (Neither is
+#: part of a compressed file.)
+MAX_NAME = 64
+MAX_DESCRIPTION = 400
+
+
 def _keys(d: Any, allowed: set, what: str) -> None:
     if not isinstance(d, dict):
         raise RecipeError(f"{what}: must be a dict")
@@ -214,9 +220,9 @@ def validate(recipe: Dict[str, Any]) -> Dict[str, Any]:
                    "lr", "lr2", "winit", "wordmode", "verify", "states"}, "recipe")
     out: Dict[str, Any] = {}
     if "name" in recipe:
-        out["name"] = str(recipe["name"])[:64]
+        out["name"] = str(recipe["name"])[:MAX_NAME]
     if "description" in recipe:
-        out["description"] = str(recipe["description"])[:400]
+        out["description"] = str(recipe["description"])[:MAX_DESCRIPTION]
 
     models = recipe.get("models")
     if not isinstance(models, (list, tuple)) or not (1 <= len(models) <= MAX_MODELS):

@@ -109,6 +109,7 @@ MAX_EVOLVE_FILES = 500
 CHUNK = 1 << 18
 LOG_LINES = 400
 HISTORY_POINTS = 2000
+CANDIDATES = 3                          # how many of a search's best recipes are compressed as files at its end
 SESSION_KEY_SECONDS = 120.0             # how long the key that the browser is started with can be used
 WORK_PREFIX = "puffinzip-web-"          # the temporary folder of a run is called this plus a few random letters
 
@@ -1230,20 +1231,25 @@ class App:
         whole file, in proportion for a sample that is a piece of a larger file.  All sizes that the page
         gets while the search runs (``bytes``, ``seed_bytes``, ``history``) include that charge; ``extra``
         and ``seed_extra`` say how much of them it is, ``carried`` what the model adds to one file.  The
-        yardstick (``seed_...``) is the best of the models the search started from: the built-in ones
-        unless ``start`` names others.  ``data_bytes`` is the smallest content size any recipe reached -
-        which can belong to a recipe that loses once its own bytes are counted; the page explains that
-        when nothing was saved.
+        yardstick (``seed_...``) is the best of the models the search started from, with that charge: the
+        built-in ones unless ``start`` names others.  ``data_bytes`` is the smallest content size any
+        recipe reached.
 
-        These numbers are the search's own measure, and the compressor does more than the search: it
-        picks a built-in model for every file and helps small files with its primer.  So a recipe that
-        wins by that measure is put to the test before it is saved: the samples are compressed as files
-        (see ``_as_files``), with it and with what the user would use otherwise - Automatic, or the
-        starting model if ``start`` names one.  ``as_files`` holds those sizes, and they decide.  Only
-        when that last step does not happen is a model saved on the strength of the search's own
-        measure: ``as_files`` is ``None`` then and ``unchecked`` says why - ``"stopped"`` (PuffinZip is
-        being closed, or the job was stopped once more) or ``"failed"``.  What a search of hours has
-        found is never lost to its last step.
+        These numbers are the search's own measure - an estimate.  The compressor does more than the
+        search sees: it picks a built-in model for every file, helps small files with its primer, and
+        stores a file that does not get smaller without any model.  So the estimate decides nothing, in
+        either direction.  At the end the best few recipes that the search has come up with (``found`` of
+        them, at most ``CANDIDATES``, chosen by that estimate) are put to the test: the samples are
+        compressed as files (see ``_as_files``), with each of them and with everything the user could use
+        instead - Automatic and each of the built-in starting models, or each of the models that ``start``
+        names.  ``as_files`` holds the sizes of the recipe that did best and of the alternative that did
+        best (``versus`` says what kind that is: ``"auto"``, ``"builtin"`` - then ``auto_bytes`` is what
+        Automatic needs - or ``"start"``; ``seed_name`` is its name).  They decide whether a model is saved:
+        only a recipe that beats every alternative is.  ``bytes``, ``carried``, ``sizes`` and ``cost`` then
+        describe that recipe.  Only when that last step does not happen is a model saved on the strength of
+        the estimate (if the estimate says it wins): ``as_files`` is ``None`` then and ``unchecked`` says
+        why - ``"stopped"`` (PuffinZip is being closed, or the job was stopped once more) or ``"failed"``.
+        What a search of hours has found is never lost to its last step.
         """
         from . import evolve
 
@@ -1288,34 +1294,53 @@ class App:
             raw = _recipe.to_bytes(rec)
             return 0 if raw in named else len(raw) + len(codec._varint(len(raw))) - 1
 
+        starts = set(named) if seeds is None else {_recipe.to_bytes(rec) for rec in seeds}
         history: List[Dict[str, Any]] = []
         best: Dict[str, Any] = {}                # the recipe with the smallest total so far
         ref: Dict[str, Any] = {}                 # the best of the starting models: the yardstick
+        found: List[Dict[str, Any]] = []         # the best few recipes that the search itself has come up with
         t0 = time.time()
+
+        def weigh(state: Dict[str, Any]) -> Dict[str, Any]:
+            rec = state["recipe"]
+            per_file = carried(rec)
+            extra = int(round(files * per_file))
+            return {"total": int(state["bytes"]) + extra, "extra": extra, "carried": per_file, "recipe": rec,
+                    "sizes": list(state["sizes"]), "name": str(rec.get("name") or "the starting model")}
 
         def progress(state: Dict[str, Any]) -> None:
             if state["phase"] == "seeds":
+                if state.get("recipe") is not None:      # a starting model has been measured
+                    one = weigh(state)
+                    if not ref or one["total"] < ref["total"]:
+                        ref.clear()
+                        ref.update(one)
                 return
             if not best:
                 job.begin("Searching: trying changes, keeping what makes the samples smaller",
                           clock=p["minutes"] * 60.0, since=t0)
+                if not ref:                              # (the first report of a search is its best starting model)
+                    ref.update(weigh(state))
+                best.update(ref)
+                history.append({"seconds": round(state["seconds"], 1), "evaluations": state["evaluations"],
+                                "bytes": ref["total"], "note": state["note"]})
+                job.share(seed_bytes=ref["total"], seed_extra=ref["extra"], seed_name=ref["name"],
+                          history=list(history), bytes=ref["total"], extra=ref["extra"], carried=ref["carried"])
             if state["improved"]:
-                rec = state["recipe"]
-                per_file = carried(rec)
-                extra = int(round(files * per_file))
-                total = state["bytes"] + extra
-                if not best:
-                    ref.update(total=total, extra=extra, carried=per_file, recipe=rec,
-                               name=str(rec.get("name") or "the starting model"))
-                    job.share(seed_bytes=total, seed_extra=extra, seed_name=ref["name"])
-                if not best or total < best["total"]:
-                    best.update(total=total, extra=extra, carried=per_file, recipe=rec, sizes=list(state["sizes"]))
+                one = weigh(state)
+                if _recipe.to_bytes(one["recipe"]) not in starts:
+                    found.append(one)
+                    found.sort(key=lambda r: r["total"])
+                    del found[CANDIDATES:]
+                if one["total"] < best["total"]:
+                    best.clear()
+                    best.update(one)
                     history.append({"seconds": round(state["seconds"], 1), "evaluations": state["evaluations"],
-                                    "bytes": total, "note": state["note"]})
+                                    "bytes": one["total"], "note": state["note"]})
                     if len(history) > HISTORY_POINTS:    # an all-night run: keep every other old point
                         del history[1:len(history) // 2:2]
-                    job.share(history=list(history), bytes=total, extra=extra, carried=per_file)
-                job.share(data_bytes=state["bytes"], data_carried=per_file)
+                    job.share(history=list(history), bytes=one["total"], extra=one["extra"], carried=one["carried"])
+                job.share(data_bytes=state["bytes"], data_carried=one["carried"])
             job.share(evaluations=state["evaluations"], seconds=round(state["seconds"], 1))
 
         # One clock for both stages: the time the user gave counts from here (see evolve.evolve).
@@ -1328,51 +1353,78 @@ class App:
                                population=p["population"], workers=p.get("workers"),
                                max_slowdown=p["slowdown"], speed_weight=0.0, seed=p["seed"],
                                memory=self.memory, log=job.say, progress=progress)
-        improved = best["total"] < ref["total"]              # ... by the search's own measure
-        if not p["start"]:
+        improved = best["total"] < ref["total"]              # ... by the search's own measure: an estimate
+        # What the result has to beat, as files: everything these files could be compressed with instead.
+        if seeds is None:
+            others: List[Dict[str, Any]] = [{"name": "Automatic", "how": {"preset": "auto"}, "carried": 0}]
+            others.extend({"name": name, "how": {"preset": name}, "carried": 0} for name in evolve.DEFAULT_SEEDS)
+            role = ""
             than = "the best built-in model (%s)" % ref["name"]
-            other: Dict[str, Any] = {"preset": "auto"}       # what these files get without a model of their own
-            versus = "Automatic"
         else:
-            than = "%s, %s" % (ref["name"], "the model the search started from" if len(p["start"]) == 1
-                               else "the best of the models the search started from")
-            start = named.get(_recipe.to_bytes(ref["recipe"]))
-            other = {"preset": start} if start else {"recipe": ref["recipe"]}
-            versus = than
+            others = []
+            for rec in seeds:
+                raw = _recipe.to_bytes(rec)
+                if raw not in [o["raw"] for o in others]:
+                    others.append({"name": str(rec.get("name") or "the starting model"), "raw": raw,
+                                   "how": {"preset": named[raw]} if raw in named else {"recipe": rec},
+                                   "carried": carried(rec)})
+            role = "the model the search started from" if len(others) == 1 \
+                else "the best of the models the search started from"
+            than = "%s, %s" % (ref["name"], role)
         as_files = None
+        versus = ""
         unchecked = None                         # why the last step did not happen, if it did not
-        if improved:
+        if found:
             try:
-                as_files = self._as_files(job, pairs, best["recipe"], best["carried"], other, ref["carried"])
+                checked = self._as_files(job, pairs, found, others)
             except Exception as exc:             # (KeyboardInterrupt is not one: _as_files answers None)
                 unchecked = "failed"
-                job.say("The last step - compressing the samples as files - failed (%s). The model is kept on "
-                        "the search's own measure." % (str(exc) or type(exc).__name__))
+                job.say("The last step - compressing the samples as files - failed (%s).%s"
+                        % (str(exc) or type(exc).__name__,
+                           " The model is kept on the search's own measure." if improved else ""))
             else:
-                if as_files is None:
+                if checked is None:
                     unchecked = "stopped"
                 else:
+                    k = min(range(len(found)), key=lambda i: (checked["mine"][i]["bytes"], i))
+                    mine = checked["mine"][k]
+                    other = min(checked["others"], key=lambda r: r["bytes"])     # (the first of equals)
+                    best.clear()
+                    best.update(found[k])        # from here on "the best recipe" is the one that did best as files
+                    as_files = {"bytes": mine["bytes"], "seed_bytes": other["bytes"], "sizes": mine["sizes"],
+                                "seed_sizes": other["sizes"], "seed_models": other["models"],
+                                "seed_name": other["name"], "versus": "start", "tested": len(found),
+                                "alternatives": len(checked["others"])}
+                    if seeds is not None:
+                        versus = "%s, %s" % (other["name"], role)
+                    elif other is checked["others"][0]:
+                        as_files["versus"] = "auto"
+                        versus = "Automatic"
+                    else:                        # one built-in model for all of them does better than Automatic
+                        as_files.update(versus="builtin", auto_bytes=checked["others"][0]["bytes"])
+                        versus = "the built-in model %s" % other["name"]
                     improved = as_files["bytes"] < as_files["seed_bytes"]
+                    for way in checked["mine"] + checked["others"]:
+                        job.say("  as files: %12s bytes with %s" % ("{:,}".format(way["bytes"]), way["name"]))
         saved = None
         if improved:
-            intro = "Evolved on %d sample%s (%s)" % (len(samples), "" if len(samples) == 1 else "s",
-                                                     _human(report["input_bytes"]))
+            intro = "Evolved on %d sample%s (%s)." % (len(samples), "" if len(samples) == 1 else "s",
+                                                      _human(report["input_bytes"]))
             counted = "The %d bytes that this model adds to every file it compresses are counted in that." \
                 % best["carried"]
             rec = dict(best["recipe"])
             if as_files is not None:
-                rec["description"] = (
-                    "%s. Compressed as files, they take %s with this model and %s with %s: %.2f %% less. %s"
-                    % (intro, _human(as_files["bytes"]), _human(as_files["seed_bytes"]), versus,
-                       100.0 * (1 - as_files["bytes"] / float(as_files["seed_bytes"])), counted))
+                said = [intro, "Compressed as files, they take %s with this model and %s with %s: %.2f %% less."
+                        % (_exactly(as_files["bytes"]), _exactly(as_files["seed_bytes"]), versus,
+                           100.0 * (1 - as_files["bytes"] / float(as_files["seed_bytes"]))), counted]
             else:
-                rec["description"] = (
-                    "%s: by the search's own measure %s instead of %s, %.2f %% smaller than %s. %s This was not "
-                    "checked by compressing the samples as files: %s."
-                    % (intro, _human(best["total"]), _human(ref["total"]),
-                       100.0 * (1 - best["total"] / float(ref["total"])), than, counted,
-                       "that last step failed" if unchecked == "failed"
-                       else "the search was stopped before that last step had finished"))
+                said = [intro, "This was not checked by compressing the samples as files: %s."
+                        % ("that last step failed" if unchecked == "failed"
+                           else "the search was stopped before that last step had finished"),
+                        "By the search's own measure it needs %s instead of %s, %.2f %% less than %s."
+                        % (_exactly(best["total"]), _exactly(ref["total"]),
+                           100.0 * (1 - best["total"] / float(ref["total"])), than), counted]
+            rec["description"] = _sentences(said, _recipe.MAX_DESCRIPTION)
             saved = self.save_model(p["name"], rec)
             job.share(recipe_text=_recipe.describe(best["recipe"]))
         job.share(bytes=best["total"], extra=best["extra"], carried=best["carried"], seed_bytes=ref["total"],
@@ -1380,32 +1432,41 @@ class App:
                   evaluations=report["evaluations"], seconds=report["seconds"],
                   stopped_early=bool(report["interrupted"]), improved=improved, saved=saved,
                   model=("saved:" + saved) if saved else None, sizes=list(best["sizes"]), as_files=as_files,
-                  unchecked=unchecked,
-                  cost=evolve.complexity(best["recipe"]) / max(1.0, report["seed_complexity"]), finished=True)
+                  unchecked=unchecked, found=len(found),
+                  cost=evolve.complexity(best["recipe"]) / max(1.0, evolve.complexity(ref["recipe"])),
+                  finished=True)
 
-    def _as_files(self, job: Job, pairs: List[Tuple[Any, Optional[FileEntry]]], rec: Dict[str, Any], per_file: int,
-                  other: Dict[str, Any], other_per_file: int) -> Optional[Dict[str, Any]]:
-        """What the samples of a search take as compressed files: with the recipe ``rec``, and with the
-        model the user would use otherwise (``other``: arguments for ``codec.compress``).
+    def _as_files(self, job: Job, pairs: List[Tuple[Any, Optional[FileEntry]]], mine: List[Dict[str, Any]],
+                  others: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """What the samples of a search take as compressed files: with each of the recipes in ``mine``
+        (``recipe``, and ``carried``: what it adds to a file), and with each of the models the user could
+        use instead (``others``: ``how`` holds the arguments for ``codec.compress``, ``carried`` as above,
+        ``name``).
 
         Every sample is compressed the way the Compress tab does it, so the result contains everything the
         search does not see: the model that Automatic chooses for each file, the primer for small files,
-        the header of the file, and the recipe itself.  A sample that is a piece of a larger file is
-        compressed as that file would be (without the primer if the file is too large for it) and is
-        charged only its share of what a model of its own adds to a file (``per_file``,
-        ``other_per_file``).
+        a file that is stored as it is because no model makes it smaller, the header of the file, and
+        the recipe itself.  A sample that is a piece of a larger file is compressed as that file would be
+        (without the primer if the file is too large for it) and is charged only its share of what a
+        model of its own adds to a file.
 
-        Returns ``None`` if the work was stopped: PuffinZip is being closed, or a job that had already
-        been asked to stop was stopped once more.
+        Returns ``{"mine": [...], "others": [...]}``.  ``mine`` has one entry for each recipe, in their
+        order; ``others`` one for each of the other models, in their order, except those that do not fit
+        into the memory there is for a model here (at least one must).  An entry holds ``name``, ``bytes``,
+        ``sizes`` (one for each sample) and, in ``others``, ``models`` (what each sample was compressed
+        with).  Returns ``None`` if the work was stopped: PuffinZip is being closed, or a job that had
+        already been asked to stop was stopped once more.
         """
         with self._lock:
             if self._closing:
                 return None
             codec.interrupt(False)               # the search may have been stopped; this last step still runs
         job.begin("Checking the result: compressing your samples as files", closing=True)
+        ways = [({"recipe": m["recipe"]}, m["carried"]) for m in mine] + [(o["how"], o["carried"]) for o in others]
 
-        def measure(index: int, mine: bool) -> Tuple[int, bool, int, str]:
+        def measure(index: int, way: int) -> Tuple[int, int, int, str]:
             s, entry = pairs[index]
+            how, per_file = ways[way]
             part = 1.0
             args: Dict[str, Any] = {"effort": 1, "memory": self.memory}
             if entry is None:
@@ -1417,28 +1478,29 @@ class App:
                 part = min(1.0, len(data) / float(max(1, entry.size)))
                 if entry.size > codec.PRIMER_LIMIT:
                     args["primer"] = False
-            blob = codec.compress(data, **dict(args, recipe=rec) if mine else dict(args, **other))
+            try:
+                blob = codec.compress(data, **dict(args, **how))
+            except codec.MemoryLimitError:
+                if way < len(mine):
+                    raise
+                return index, way, -1, ""        # (a model that cannot be used here is nothing to compare with)
             model = ", ".join(_frame_summary(codec.info(blob))["models"])
             size = len(blob)
             if model == "custom recipe":         # (a piece carries its share of the model, not all of it)
-                size -= int(round((per_file if mine else other_per_file) * (1.0 - part)))
-            return index, mine, size, model
+                size -= int(round(per_file * (1.0 - part)))
+            return index, way, size, model
 
-        sizes = [0] * len(pairs)
-        seed_sizes = [0] * len(pairs)
-        seed_models = [""] * len(pairs)
-        total = float(sum(2 * s.n for s, _entry in pairs)) or 1.0
+        sizes = [[0] * len(pairs) for _way in ways]
+        models = [[""] * len(pairs) for _way in ways]
+        total = float(sum(len(ways) * s.n for s, _entry in pairs)) or 1.0
         done = 0
         tasks: List[Any] = []
         pool = ThreadPoolExecutor(max_workers=self.threads)
         try:
-            tasks.extend(pool.submit(measure, i, mine) for i in range(len(pairs)) for mine in (True, False))
+            tasks.extend(pool.submit(measure, i, way) for i in range(len(pairs)) for way in range(len(ways)))
             for task in as_completed(tasks):
-                index, mine, size, model = task.result()
-                if mine:
-                    sizes[index] = size
-                else:
-                    seed_sizes[index], seed_models[index] = size, model
+                index, way, size, model = task.result()
+                sizes[way][index], models[way][index] = size, model
                 done += pairs[index][0].n
                 job.advance(done / total, closing=True)
         except KeyboardInterrupt:
@@ -1447,8 +1509,12 @@ class App:
             for task in tasks:
                 task.cancel()
             pool.shutdown(wait=True)
-        return {"bytes": sum(sizes), "seed_bytes": sum(seed_sizes), "sizes": sizes, "seed_sizes": seed_sizes,
-                "seed_models": seed_models, "versus": "auto" if other.get("preset") == "auto" else "start"}
+        rest = [{"name": o["name"], "bytes": sum(sizes[w]), "sizes": sizes[w], "models": models[w]}
+                for w, o in enumerate(others, len(mine)) if min(sizes[w]) >= 0]
+        if not rest:
+            raise codec.MemoryLimitError("none of the models to compare with fits into the memory for a model")
+        return {"mine": [{"name": "recipe %d of the search" % (w + 1), "bytes": sum(sizes[w]), "sizes": sizes[w]}
+                         for w in range(len(mine))], "others": rest}
 
 
 def _remove(path: str) -> None:
@@ -1456,6 +1522,22 @@ def _remove(path: str) -> None:
         os.remove(path)
     except OSError:
         pass
+
+
+def _sentences(parts: List[str], limit: int) -> str:
+    """Join as many of the sentences ``parts`` - the most important first - as fit into ``limit``
+    characters, so that a text which is cut to that length never ends in the middle of one."""
+    text = ""
+    for part in parts:
+        longer = (text + " " + part) if text else part
+        if len(longer) > limit:
+            break
+        text = longer
+    return text or parts[0][:limit]
+
+
+def _exactly(n: float) -> str:
+    return "{:,} bytes".format(int(n))
 
 
 def _human(n: float) -> str:

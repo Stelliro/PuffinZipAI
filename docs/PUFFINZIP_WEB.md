@@ -49,7 +49,7 @@ as the engine is ready.
 | **Compress** | Drop one file. You get a `.pz` file to download, the size before and after, and a chart of what gzip, bzip2 and xz (and zstd and brotli, if their Python packages are installed) make of the same file. With *Check the result* ticked - the default - the file is only offered after it has been unpacked again and compared with the original. |
 | **Unpack** | Drop a `.pz` file and download the original. The page shows what is inside the file before you start. |
 | **Compare** | Drop several files. Every compressor runs on every file at its strongest setting; you get a table with all sizes in bytes and a chart of the totals. Each PuffinZip result is unpacked and compared with the original before it counts. |
-| **Evolve** | Drop a handful of files of the kind you want to compress, say how many minutes the search may take, and start it. A chart shows the size of your samples with the best recipe found so far. At the end that recipe is put to the test: your samples are compressed as files, with it and with *Automatic*. Only if it wins is it saved under the name you gave; then it can be chosen under *Compress → Options → Model*. |
+| **Evolve** | Drop a handful of files of the kind you want to compress, say how many minutes the search may take, and start it. A chart shows the size of your samples with the best recipe found so far. At the end the best recipes are put to the test: your samples are compressed as files, with each of them and with what you would use otherwise (*Automatic* and the built-in models). Only a recipe that beats all of those is saved under the name you gave; then it can be chosen under *Compress → Options → Model*. |
 | **Models** | The built-in models and your own: what each is for, how fast it is on your computer, and what is inside it. Models can be saved as a file, deleted, and added from a file (for example `best.json` written by `puffinzip evolve`). |
 | **Files** | Everything the page currently keeps - what you gave it and what it made - to download or remove. |
 | **Help** | The short version of this document. |
@@ -79,12 +79,17 @@ value.
   file it compresses (the recipe travels inside the file, a few hundred
   bytes; a sample that is a piece of a larger file is charged its share). The
   number that decides comes at the end: your samples compressed as files, the
-  way the Compress tab does it, with the new recipe and with *Automatic* - or
-  with the model you chose under *Start from*. The two can differ, because the
-  compressor does more than the search: Automatic picks the built-in model
-  that suits each file best, and files of up to 1 MB get a head start (a short
-  built-in text that the model reads first; results list it as "primer").
-  Only a recipe that wins on the files is saved.
+  way the Compress tab does it - with the three recipes that the search rates
+  best, and with everything you could use instead: *Automatic* and each of the
+  built-in models the search started from, or the model you chose under
+  *Start from*. The two kinds of numbers can differ, in either direction,
+  because the compressor does more than the search: Automatic picks the
+  built-in model that suits each file best, files of up to 1 MB get a head
+  start (a short built-in text that the model reads first; results list it as
+  "primer"), and a file that no model makes smaller is stored as it is. Only a
+  recipe that beats every alternative on the files is saved - and it is the
+  one that does best on the files, which is not always the one the search
+  rated best.
 - **Both are measured on your samples**, the same data the search learned
   from. On files it has not seen the gain is usually smaller. To find out what
   a new model is worth, compare it on other files of the same kind:
@@ -108,8 +113,9 @@ value.
 
 The search changes the built-in recipes a little at random, measures every
 change on your samples, and keeps what makes them smaller. At the end it
-compresses your samples as files, with the best recipe and with *Automatic*,
-and saves the recipe only if it wins.
+compresses your samples as files - with its best three recipes, with
+*Automatic*, and with each built-in model it started from - and saves the
+best recipe only if it beats all of the others.
 
 Do not expect much from a short search on ordinary files. The built-in models
 are themselves the result of long searches on text, source code and binary
@@ -139,8 +145,8 @@ The search looks for the smallest result and nothing else;
 model may be than the model the search starts from: the built-in model that
 suits your samples best, unless you choose one under *Start from* (15 %
 unless you change it). If you choose a starting model, the result has to
-beat that model instead of Automatic - useful when you want a better model
-that is as fast as `fast` or `tiny`.
+beat that model instead of Automatic and the built-in models - useful when
+you want a better model that is as fast as `fast` or `tiny`.
 
 A model of your own is stored inside every file it compresses (a few hundred
 bytes), so such a file can be unpacked on any computer with the same version

@@ -656,8 +656,9 @@ def test_evolve_finds_and_saves_a_model_that_can_then_be_used(site):
     res = done["result"]
     assert [s["name"] for s in res["samples"]] == ["notes-0.txt", "notes-1.txt"]
     assert res["finished"] and res["evaluations"] == 40 and not res["stopped_early"]
-    assert res["improved"] and res["bytes"] < res["seed_bytes"] and res["saved"] == "notes"
-    assert res["history"][0]["bytes"] == res["seed_bytes"] and res["history"][-1]["bytes"] == res["bytes"]
+    assert res["improved"] and res["saved"] == "notes"
+    # the chart is the search's own measure; the recipe that is kept is one of the best by it, not always the best
+    assert res["history"][0]["bytes"] == res["seed_bytes"] and res["history"][-1]["bytes"] <= res["bytes"]
     assert done["log"] and "model" in res["recipe_text"]
     # the yardstick is the model the search was told to start from, and it is named
     assert res["seed_name"] == "tiny" and res["seed_extra"] == 0
@@ -667,12 +668,15 @@ def test_evolve_finds_and_saves_a_model_that_can_then_be_used(site):
     assert res["bytes"] == res["sizes"][0] + res["sizes"][1] + res["extra"] and res["data_bytes"] <= res["bytes"] - res["extra"]
     # ... and what decided is the samples compressed as files
     real = res["as_files"]
-    assert real["versus"] == "start" and real["seed_models"] == ["tiny", "tiny"]
+    assert real["versus"] == "start" and real["seed_name"] == "tiny" and real["seed_models"] == ["tiny", "tiny"]
+    assert 1 <= real["tested"] == res["found"] <= webui.CANDIDATES and real["alternatives"] == 1
     assert real["bytes"] == sum(real["sizes"]) < real["seed_bytes"] == sum(real["seed_sizes"])
+    assert "as files" in "\n".join(done["log"])
     listed = {m["id"]: m for m in site.state()["models"]}
     said = listed["saved:notes"]["description"]
     assert listed["saved:notes"]["kind"] == "saved" and "Evolved on 2 samples" in said
-    assert "Compressed as files" in said and "tiny, the model the search started from" in said
+    assert "Compressed as files, they take %s bytes with this model and %s bytes with tiny, the model the search started " \
+           "from" % ("{:,}".format(real["bytes"]), "{:,}".format(real["seed_bytes"])) in said
     assert "The %d bytes that this model adds to every file" % res["carried"] in said
     assert os.path.exists(os.path.join(site.app.models_dir, "notes.json"))
 
@@ -720,7 +724,8 @@ def test_stopping_a_search_keeps_the_best_so_far(site):
     site.json("POST", "/api/jobs/%s/cancel" % job["id"], expect=200)
     done = site.wait(job["id"], 60)
     assert done["state"] == "done" and done["result"]["stopped_early"] and done["result"]["saved"] == "stopped"
-    assert done["result"]["bytes"] == done["result"]["history"][-1]["bytes"] < done["result"]["seed_bytes"]
+    assert done["result"]["history"][-1]["bytes"] < done["result"]["seed_bytes"]
+    assert done["result"]["history"][-1]["bytes"] <= done["result"]["bytes"]
     # a search that is stopped still puts its result to the test before it keeps it
     assert done["stage"].startswith("Checking the result")
     real = done["result"]["as_files"]
@@ -731,17 +736,92 @@ def test_stopping_a_search_keeps_the_best_so_far(site):
     assert site.wait(site.start(kind="compress", file=small["id"], compare=False)["id"])["state"] == "done"
 
 
+def _carried(rec):
+    """What a file holds more because it was compressed with a recipe of its own."""
+    raw = recipe.to_bytes(rec)
+    return len(raw) + len(codec._varint(len(raw))) - 1
+
+
 def _custom(change=1):
-    """A recipe that is nobody's built-in model, and what it adds to every file it compresses."""
+    """A recipe that is nobody's built-in model, and what it adds to every file it compresses.  It codes like
+    the built-in model "tiny"."""
     rec = recipe.clone(presets.get("tiny"))              # (a copy: the built-in model itself stays as it is)
     rec["verify"] = 400 + change
     rec = recipe.validate(rec)
-    raw = recipe.to_bytes(rec)
-    return rec, len(raw) + len(codec._varint(len(raw))) - 1
+    return rec, _carried(rec)
 
 
-@pytest.mark.skipif(not FAST, reason="compresses a dozen times")
-def test_what_a_search_found_is_measured_on_real_files(site):
+def _weak(change=0):
+    """A recipe that knows next to nothing: it is smaller than the one above, and codes far worse."""
+    rec = recipe.clone(presets.get("tiny"))
+    rec["models"] = rec["models"][:1]
+    rec["verify"] = 400 + change
+    rec = recipe.validate(rec)
+    return rec, _carried(rec)
+
+
+def _add_model(site, name, rec):
+    status, out = site.request("POST", "/api/models?name=" + name, body=recipe.to_json(rec).encode())[0::2]
+    assert status == 201 and json.loads(out.decode())["name"] == name
+
+
+def _scripted_search(monkeypatch, starts, finds, stopped=False):
+    """Put a search in the place of the real one that reports what a test tells it to.  ``starts`` holds, for
+    each model the search starts from in turn, the bytes it needs for each sample (``None``: the model does not
+    fit); ``finds`` a recipe and the bytes it needs for each sample, for one recipe after the other.  Everything
+    that the page does with the search - the bookkeeping, the last step, the verdict - is the real thing."""
+    from puffinzip import evolve
+
+    def search(samples, seeds, progress=None, **_more):
+        if seeds is None:
+            seeds = [presets.get(name) for name in evolve.DEFAULT_SEEDS]
+        assert len(seeds) == len(starts)
+        state = {"evaluations": 0, "seconds": 0.0, "input_bytes": sum(s.n for s in samples)}
+        progress(dict(state, phase="seeds", done=0, total=len(seeds)))
+        best = None
+        for i, (rec, sizes) in enumerate(zip(seeds, starts)):
+            state["evaluations"] += 1
+            if sizes is None:
+                progress(dict(state, phase="seeds", done=i + 1, total=len(seeds)))
+                continue
+            assert len(sizes) == len(samples)
+            rec = recipe.validate(rec)
+            progress(dict(state, phase="seeds", done=i + 1, total=len(seeds), recipe=rec, bytes=sum(sizes), sizes=sizes))
+            if best is None or sum(sizes) < best[0]:
+                best = (sum(sizes), rec, sizes)
+        seed_bytes = best[0]
+        progress(dict(state, phase="search", bytes=best[0], seed_bytes=seed_bytes, improved=True, note="the start",
+                      recipe=best[1], sizes=best[2]))
+        for rec, sizes in finds:
+            state["evaluations"] += 1
+            improved = sum(sizes) < best[0]
+            if improved:
+                best = (sum(sizes), rec, sizes)
+            progress(dict(state, phase="search", bytes=best[0], seed_bytes=seed_bytes, improved=improved, note="a change",
+                          recipe=best[1], sizes=best[2]))
+        return {"recipe": best[1], "bytes": best[0], "seed_bytes": seed_bytes, "input_bytes": state["input_bytes"],
+                "evaluations": state["evaluations"], "seconds": 0.5, "history": [], "interrupted": stopped,
+                "sizes": list(best[2])}
+
+    monkeypatch.setattr(evolve, "evolve", search)
+
+
+def _two_files(site, name, seed):
+    datas = [text(6000, seed + i) for i in range(2)]
+    return datas, [site.upload("%s-%d.txt" % (name, i), data)["id"] for i, data in enumerate(datas)]
+
+
+def _described(site, name):
+    return [m for m in site.state()["models"] if m["id"] == "saved:" + name][0]["description"]
+
+
+def _saved_recipe(site, name):
+    details = site.json("GET", "/api/models/" + quote("saved:" + name, safe=""), expect=200)[1]
+    return recipe.to_bytes(recipe.from_json(details["json"]))
+
+
+@pytest.mark.skipif(not FAST, reason="compresses a few dozen times")
+def test_what_a_search_found_is_measured_on_real_files(site, monkeypatch):
     from puffinzip import evolve
 
     datas = {"whole.txt": text(700, 1), "cut.txt": text(1000, 2), "large.txt": text((1 << 20) + 5000, 3)}
@@ -753,7 +833,7 @@ def test_what_a_search_found_is_measured_on_real_files(site):
     pairs = [(smp, entries[smp.name]) for smp in samples]
     assert sorted((e.name, smp.n) for smp, e in pairs) == [("cut.txt", 700), ("large.txt", 700), ("whole.txt", 700)]
     rec, per_file = _custom(1)
-    other, other_per_file = _custom(2)
+    other, other_per_file = _weak()
     job = webui.Job("evolve", {}, [], "a search")
     job.state = "running"
 
@@ -766,34 +846,51 @@ def test_what_a_search_found_is_measured_on_real_files(site):
         size = len(blob)
         if frame["method"] == "model+recipe":            # a piece carries its share of the model, not all of it
             size -= int(round(per * (1.0 - smp.n / float(entry.size))))
+            return size, "custom recipe"
         return size, frame.get("preset", frame["method"])
 
-    res = site.app._as_files(job, pairs, rec, per_file, {"preset": "auto"}, 0)
+    mine = [{"recipe": rec, "carried": per_file}, {"recipe": other, "carried": other_per_file}]
+    tiny = {"name": "tiny", "how": {"preset": "tiny"}, "carried": 0}
+    others = [{"name": "Automatic", "how": {"preset": "auto"}, "carried": 0},
+              {"name": "another", "how": {"recipe": other}, "carried": other_per_file}, tiny]
+    res = site.app._as_files(job, pairs, mine, others)
     assert job.public()["stage"].startswith("Checking the result") and job.public()["fraction"] == 1.0
-    assert res["versus"] == "auto"
-    for i, (smp, entry) in enumerate(pairs):
-        assert res["sizes"][i] == expected(smp, entry, per_file, recipe=rec)[0], entry.name
-        assert (res["seed_sizes"][i], res["seed_models"][i]) == expected(smp, entry, 0), entry.name
-    assert res["bytes"] == sum(res["sizes"]) and res["seed_bytes"] == sum(res["seed_sizes"])
+    assert [m["name"] for m in res["mine"]] == ["recipe 1 of the search", "recipe 2 of the search"]
+    assert [o["name"] for o in res["others"]] == ["Automatic", "another", "tiny"]
+    for way, how, per in ((res["mine"][0], {"recipe": rec}, per_file), (res["mine"][1], {"recipe": other}, other_per_file),
+                          (res["others"][0], {}, 0), (res["others"][1], {"recipe": other}, other_per_file),
+                          (res["others"][2], {"preset": "tiny"}, 0)):
+        for i, (smp, entry) in enumerate(pairs):
+            size, model = expected(smp, entry, per, **how)
+            assert way["sizes"][i] == size, (way["name"], entry.name)
+            assert "models" not in way or way["models"][i] == model, (way["name"], entry.name)
+        assert way["bytes"] == sum(way["sizes"])
+    assert "models" not in res["mine"][0] and res["others"][1]["models"] == ["custom recipe"] * 3
+    assert res["others"][2]["models"] == ["tiny"] * 3
     whole = [i for i, (_smp, e) in enumerate(pairs) if e.name == "whole.txt"][0]
-    assert res["sizes"][whole] == len(puffinzip.compress(datas["whole.txt"], recipe=rec))      # exactly the file
-    assert res["seed_sizes"][whole] == len(puffinzip.compress(datas["whole.txt"]))
+    assert res["mine"][0]["sizes"][whole] == len(puffinzip.compress(datas["whole.txt"], recipe=rec))      # exactly the file
+    assert res["others"][0]["sizes"][whole] == len(puffinzip.compress(datas["whole.txt"]))
     assert puffinzip.info(puffinzip.compress(datas["whole.txt"]))[0]["primer"]             # (small files get the primer)
-
-    # against a model of the user's own, both carry their recipe
-    res = site.app._as_files(job, pairs, rec, per_file, {"recipe": other}, other_per_file)
-    assert res["versus"] == "start" and res["seed_models"] == ["custom recipe"] * 3
-    for i, (smp, entry) in enumerate(pairs):
-        assert res["seed_sizes"][i] == expected(smp, entry, other_per_file, recipe=other)[0], entry.name
 
     # the step also runs for a job that was asked to stop - but not while PuffinZip is being closed
     job.cancel = True
-    assert site.app._as_files(job, pairs, rec, per_file, {"preset": "tiny"}, 0)["versus"] == "start"
+    assert [o["name"] for o in site.app._as_files(job, pairs, mine[:1], [tiny])["others"]] == ["tiny"]
     site.app._closing = True
     try:
-        assert site.app._as_files(job, pairs, rec, per_file, {"preset": "tiny"}, 0) is None
+        assert site.app._as_files(job, pairs, mine[:1], [tiny]) is None
     finally:
         site.app._closing = False
+
+    # a model that does not fit into the memory there is for a model here is nothing to compare with ...
+    big = {"name": "text-code", "how": {"preset": "text-code"}, "carried": 0}
+    monkeypatch.setattr(site.app, "memory", 8 << 20)
+    with pytest.raises(puffinzip.MemoryLimitError):
+        puffinzip.compress(datas["whole.txt"], preset="text-code", memory=site.app.memory)
+    assert [o["name"] for o in site.app._as_files(job, pairs, mine[:1], [big, tiny])["others"]] == ["tiny"]
+    with pytest.raises(puffinzip.MemoryLimitError):          # ... but there must be something to compare with,
+        site.app._as_files(job, pairs, mine[:1], [big])
+    with pytest.raises(puffinzip.MemoryLimitError):          # and a recipe that cannot be used is no result
+        site.app._as_files(job, pairs, [{"recipe": presets.get("text-code"), "carried": 0}], [tiny])
 
 
 @pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
@@ -802,10 +899,11 @@ def test_a_search_result_must_win_on_real_files_to_be_kept(site, monkeypatch):
     search = dict(kind="evolve", files=ids, start=["tiny"], minutes=5, max_evaluations=40, workers=1, seed=3,
                   sample_kb=16, total_mb=0.05)
 
-    def lost(job, pairs, rec, per_file, other, other_per_file):
-        assert other == {"preset": "tiny"} and other_per_file == 0 and per_file > 0 and len(pairs) == 2
-        return {"bytes": 1001, "seed_bytes": 1000, "sizes": [501, 500], "seed_sizes": [500, 500],
-                "seed_models": ["tiny", "tiny"], "versus": "start"}
+    def lost(job, pairs, mine, others):
+        assert [(o["name"], o["how"], o["carried"]) for o in others] == [("tiny", {"preset": "tiny"}, 0)]
+        assert 1 <= len(mine) <= webui.CANDIDATES and all(m["carried"] > 0 for m in mine) and len(pairs) == 2
+        return {"mine": [{"name": "a recipe", "bytes": 1001, "sizes": [501, 500]} for _m in mine],
+                "others": [{"name": "tiny", "bytes": 1000, "sizes": [500, 500], "models": ["tiny", "tiny"]}]}
 
     monkeypatch.setattr(site.app, "_as_files", lost)
     done = site.wait(site.start(name="loser", **search)["id"], 600)
@@ -813,7 +911,7 @@ def test_a_search_result_must_win_on_real_files_to_be_kept(site, monkeypatch):
     assert done["state"] == "done" and res["finished"]
     assert res["bytes"] < res["seed_bytes"]                  # by the search's own measure it had looked better
     assert not res["improved"] and res["saved"] is None and res["model"] is None and "recipe_text" not in res
-    assert res["as_files"]["bytes"] == 1001 and res["unchecked"] is None
+    assert res["as_files"]["bytes"] == 1001 and res["as_files"]["seed_bytes"] == 1000 and res["unchecked"] is None
     assert not [m for m in site.state()["models"] if m["kind"] == "saved"]
 
     # when that last step does not happen, the model is kept on the search's word - and says so
@@ -827,29 +925,180 @@ def test_a_search_result_must_win_on_real_files_to_be_kept(site, monkeypatch):
         res = done["result"]
         assert done["state"] == "done" and res["improved"] and res["saved"] == "unchecked" and res["as_files"] is None
         assert res["unchecked"] == why and ("no luck" in "".join(done["log"])) == (why == "failed")
-        said = [m for m in site.state()["models"] if m["id"] == "saved:unchecked"][0]["description"]
-        assert "by the search's own measure" in said and "not checked by compressing the samples as files: " + words in said
-        assert "smaller than tiny, the model the search started from" in said
+        assert res["bytes"] == res["history"][-1]["bytes"] < res["seed_bytes"]       # the best by the search's measure
+        said = _described(site, "unchecked")
+        assert "By the search's own measure" in said and "not checked by compressing the samples as files: " + words in said
+        assert "less than tiny, the model the search started from" in said
         site.json("DELETE", "/api/models/unchecked", expect=200)
     monkeypatch.undo()
 
-    # without a starting model the result has to beat Automatic, on the files as they are
-    ids = [site.upload("w-%d.txt" % i, text(12000, 60 + i))["id"] for i in range(2)]
+    # without a starting model the result has to beat Automatic and every built-in model, on the files as they are
+    datas = [text(12000, 60 + i) for i in range(2)]
+    ids = [site.upload("w-%d.txt" % i, data)["id"] for i, data in enumerate(datas)]
     done = site.wait(site.start(name="general", **dict(search, files=ids, start=[], max_evaluations=24))["id"], 600)
     res = done["result"]
     from puffinzip import evolve
     assert done["state"] == "done" and res["seed_name"] in evolve.DEFAULT_SEEDS and res["files"] == 2.0
     real = res["as_files"]
-    if real is None:                                         # nothing looked better: nothing to check, nothing kept
-        assert not res["improved"] and res["saved"] is None and res["bytes"] == res["seed_bytes"]
+    if real is None:                                         # the search came up with nothing: nothing to check
+        assert not res["found"] and not res["improved"] and res["saved"] is None and res["bytes"] == res["seed_bytes"]
     else:
-        assert real["versus"] == "auto"
-        assert real["seed_sizes"] == [len(puffinzip.compress(text(12000, 60 + i))) for i in range(2)]
+        assert real["alternatives"] == 1 + len(evolve.DEFAULT_SEEDS) and real["tested"] == res["found"] >= 1
+        sizes = {name: [len(puffinzip.compress(data, preset=name)) for data in datas]
+                 for name in ("auto",) + evolve.DEFAULT_SEEDS}
+        least = min(sum(s) for s in sizes.values())
+        assert real["seed_bytes"] == least
+        if sum(sizes["auto"]) == least:
+            assert (real["versus"], real["seed_name"], real["seed_sizes"]) == ("auto", "Automatic", sizes["auto"])
+        else:
+            assert real["versus"] == "builtin" and real["auto_bytes"] == sum(sizes["auto"])
+            assert real["seed_sizes"] == sizes[real["seed_name"]]
         assert res["improved"] == (real["bytes"] < real["seed_bytes"]) == (res["saved"] is not None)
         if res["saved"]:
-            said = [m for m in site.state()["models"] if m["id"] == res["model"]][0]["description"]
-            assert "with Automatic" in said
+            assert ("with Automatic" if real["versus"] == "auto" else "with the built-in model") in _described(site, "general")
             site.json("DELETE", "/api/models/" + res["saved"], expect=200)
+
+
+@pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
+def test_a_search_must_beat_every_model_it_started_from(site, monkeypatch):
+    datas, ids = _two_files(site, "every", 30)
+    roomy, roomy_per_file = _custom(1)
+    found, per_file = _custom(2)
+    _add_model(site, "roomy", roomy)
+    # By the content alone "roomy" is the best start, and the recipe found beats it.  With what a model of one's own
+    # adds to each of the two files, the built-in model is ahead of both: it is the yardstick, and the one to beat.
+    _scripted_search(monkeypatch, starts=[[2900, 2900], [2950, 2950]], finds=[(found, [2890, 2890])])
+    done = site.wait(site.start(kind="evolve", files=ids, name="every", start=["saved:roomy", "tiny"])["id"], 120)
+    res = done["result"]
+    assert done["state"] == "done" and res["finished"] and res["files"] == 2.0
+    assert 5900 < 5800 + 2 * roomy_per_file
+    assert (res["seed_name"], res["seed_bytes"], res["seed_extra"]) == ("tiny", 5900, 0)
+    assert res["found"] == 1 and len(res["history"]) == 1 and res["data_bytes"] == 5780
+    assert (res["bytes"], res["extra"], res["carried"]) == (5780 + 2 * per_file, 2 * per_file, per_file)
+    real = res["as_files"]
+    assert (real["versus"], real["seed_name"], real["tested"], real["alternatives"]) == ("start", "tiny", 1, 2)
+    assert real["seed_sizes"] == [len(puffinzip.compress(data, preset="tiny")) for data in datas]
+    assert real["seed_models"] == ["tiny", "tiny"]
+    assert real["sizes"] == [len(puffinzip.compress(data, recipe=found)) for data in datas]
+    assert real["bytes"] == real["seed_bytes"] + 2 * per_file    # (it codes like "tiny", and travels in every file)
+    assert not res["improved"] and res["saved"] is None and res["unchecked"] is None
+    log = "\n".join(done["log"])
+    assert "bytes with recipe 1 of the search" in log and "bytes with roomy" in log and "bytes with tiny" in log
+    site.json("DELETE", "/api/models/roomy", expect=200)
+    assert not [m for m in site.state()["models"] if m["kind"] == "saved"]
+
+
+@pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
+def test_the_files_decide_and_not_what_the_search_thought(site, monkeypatch):
+    datas, ids = _two_files(site, "decide", 40)
+    weak, weak_per_file = _weak()
+    good, per_file = _custom(1)
+    _add_model(site, "weak", weak)
+    assert per_file > weak_per_file + 1
+
+    # the search's own measure says no: the recipe saves one byte of content and adds more than that to every file.
+    # The files say yes, by far.
+    _scripted_search(monkeypatch, starts=[[3000, 3000]], finds=[(good, [2999, 3000])])
+    done = site.wait(site.start(kind="evolve", files=ids, name="yes", start=["saved:weak"])["id"], 120)
+    res = done["result"]
+    assert done["state"] == "done"
+    assert res["seed_bytes"] == 6000 + 2 * weak_per_file < res["bytes"] == 5999 + 2 * per_file and len(res["history"]) == 1
+    real = res["as_files"]
+    assert real["sizes"] == [len(puffinzip.compress(data, recipe=good)) for data in datas]
+    assert real["seed_sizes"] == [len(puffinzip.compress(data, recipe=weak)) for data in datas]
+    assert real["bytes"] < real["seed_bytes"] and res["improved"] and res["saved"] == "yes" and res["model"] == "saved:yes"
+    assert "Compressed as files, they take %s bytes with this model and %s bytes with weak, the model the search started " \
+           "from" % ("{:,}".format(real["bytes"]), "{:,}".format(real["seed_bytes"])) in _described(site, "yes")
+    assert _saved_recipe(site, "yes") == recipe.to_bytes(good)
+    site.json("DELETE", "/api/models/yes", expect=200)
+
+    # the search's own measure says yes, and by a lot.  The files say no: nothing is kept, and the page gets the facts.
+    _scripted_search(monkeypatch, starts=[[3000, 3000]], finds=[(good, [100, 100])])
+    done = site.wait(site.start(kind="evolve", files=ids, name="no", start=["tiny"])["id"], 120)
+    res = done["result"]
+    assert done["state"] == "done"
+    assert res["bytes"] == 200 + 2 * per_file < res["seed_bytes"] == 6000 and len(res["history"]) == 2
+    real = res["as_files"]
+    assert real["seed_sizes"] == [len(puffinzip.compress(data, preset="tiny")) for data in datas]
+    assert real["bytes"] == real["seed_bytes"] + 2 * per_file
+    assert not res["improved"] and res["saved"] is None and res["unchecked"] is None
+
+    # of the recipes a search came up with, the one that does best as files is kept - not the one the search liked best
+    poor, poor_per_file = _weak(1)
+    _scripted_search(monkeypatch, starts=[[3000, 3000]], finds=[(good, [2990, 2990]), (poor, [2980, 2980])])
+    done = site.wait(site.start(kind="evolve", files=ids, name="pick", start=["saved:weak"])["id"], 120)
+    res = done["result"]
+    assert done["state"] == "done" and res["found"] == 2
+    assert res["history"][-1]["bytes"] == 5960 + 2 * poor_per_file < res["seed_bytes"]       # the search's favourite
+    real = res["as_files"]
+    assert real["tested"] == 2 and real["sizes"] == [len(puffinzip.compress(data, recipe=good)) for data in datas]
+    assert res["saved"] == "pick" and _saved_recipe(site, "pick") == recipe.to_bytes(good)
+    assert (res["bytes"], res["carried"], res["sizes"]) == (5980 + 2 * per_file, per_file, [2990, 2990])
+    assert res["cost"] > 1.0                                 # (it is the larger model of the two, and says so)
+    site.json("DELETE", "/api/models/pick", expect=200)
+
+    # without a starting model: Automatic and every built-in model the search started from are the ones to beat
+    from puffinzip import evolve
+    _scripted_search(monkeypatch, starts=[[3000, 3000]] * len(evolve.DEFAULT_SEEDS), finds=[(good, [100, 100])])
+    done = site.wait(site.start(kind="evolve", files=ids, name="general")["id"], 120)
+    res = done["result"]
+    real = res["as_files"]
+    assert done["state"] == "done" and real["alternatives"] == 1 + len(evolve.DEFAULT_SEEDS)
+    sizes = {name: [len(puffinzip.compress(data, preset=name)) for data in datas] for name in ("auto",) + evolve.DEFAULT_SEEDS}
+    assert real["seed_bytes"] == min(sum(s) for s in sizes.values()) < real["bytes"] and res["saved"] is None
+    log = "\n".join(done["log"])
+    assert all("bytes with " + name in log for name in ("Automatic",) + evolve.DEFAULT_SEEDS)
+
+    # ... and when one built-in model does better for all files than Automatic, that one is the one to beat
+    def one_model_is_best(job, pairs, mine, others):
+        assert [o["name"] for o in others] == ["Automatic"] + list(evolve.DEFAULT_SEEDS)
+        assert [o["how"] for o in others] == [{"preset": "auto"}] + [{"preset": name} for name in evolve.DEFAULT_SEEDS]
+        return {"mine": [{"name": "a recipe", "bytes": 980, "sizes": [490, 490]}],
+                "others": [{"name": o["name"], "bytes": 1000 - 10 * (i == 2), "sizes": [500, 500 - 10 * (i == 2)],
+                            "models": [o["name"]] * 2} for i, o in enumerate(others)]}
+
+    monkeypatch.setattr(site.app, "_as_files", one_model_is_best)
+    done = site.wait(site.start(kind="evolve", files=ids, name="general")["id"], 120)
+    res = done["result"]
+    real = res["as_files"]
+    assert (real["versus"], real["seed_name"], real["seed_bytes"], real["auto_bytes"]) == \
+        ("builtin", evolve.DEFAULT_SEEDS[1], 990, 1000)
+    assert res["saved"] == "general"
+    assert "980 bytes with this model and 990 bytes with the built-in model %s: 1.01 %% less." % evolve.DEFAULT_SEEDS[1] \
+        in _described(site, "general")
+    site.json("DELETE", "/api/models/general", expect=200)
+    site.json("DELETE", "/api/models/weak", expect=200)
+    assert not [m for m in site.state()["models"] if m["kind"] == "saved"]
+
+
+def test_a_text_that_must_be_short_ends_with_a_whole_sentence():
+    parts = ["One.", "Two two.", "Three three three."]
+    assert webui._sentences(parts, 400) == "One. Two two. Three three three."
+    assert webui._sentences(parts, 13) == "One. Two two."
+    assert webui._sentences(parts, 12) == "One."
+    assert webui._sentences(parts, 3) == "One"               # (only a first sentence that is too long is ever cut)
+
+
+@pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
+def test_what_a_model_says_about_itself_is_never_cut_in_the_middle(site, monkeypatch):
+    datas, ids = _two_files(site, "said", 50)
+    name = "a-model-with-a-name-of-forty-characters-"
+    assert len(name) == 40
+    good, per_file = _custom(1)
+    _add_model(site, name, _weak()[0])
+    monkeypatch.setattr(recipe, "MAX_DESCRIPTION", 330)
+    monkeypatch.setattr(site.app, "_as_files", lambda *args: None)       # (the last step is cut short)
+    _scripted_search(monkeypatch, starts=[[3000, 3000]], finds=[(good, [2000, 2000])])
+    done = site.wait(site.start(kind="evolve", files=ids, name="said", start=["saved:" + name])["id"], 120)
+    assert done["state"] == "done" and done["result"]["saved"] == "said" and done["result"]["unchecked"] == "stopped"
+    said = _described(site, "said")
+    assert len(said) <= 330 and said.endswith("the model the search started from.")
+    # what must not be lost is that nobody checked; what the model adds to a file is the first thing to go
+    assert "This was not checked by compressing the samples as files: the search was stopped before" in said
+    assert "less than %s, the model the search started from." % name in said and "adds to every file" not in said
+    monkeypatch.undo()
+    for model in ("said", name):
+        site.json("DELETE", "/api/models/" + model, expect=200)
 
 
 @pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
@@ -860,11 +1109,15 @@ def test_a_model_of_its_own_must_earn_the_bytes_it_adds_to_every_file(site):
     res = done["result"]
     assert done["state"] == "done" and res["finished"] and res["files"] == 3.0 and res["seed_extra"] == 0
     # whatever the search found for the content: three files of 400 bytes cannot pay for a recipe of their own
-    assert not res["improved"] and res["saved"] is None and res["as_files"] is None
-    assert res["bytes"] == res["seed_bytes"] and len(res["history"]) == 1 and res["extra"] == 0
+    assert not res["improved"] and res["saved"] is None and len(res["history"]) == 1
     assert res["data_bytes"] <= res["seed_bytes"]
-    if res["data_bytes"] < res["seed_bytes"]:                # ... and the page is told what ate the gain
-        assert res["data_carried"] > 0 and res["data_bytes"] + 3 * res["data_carried"] >= res["seed_bytes"]
+    real = res["as_files"]
+    if res["found"]:                                         # ... which is not taken on trust: the files say so
+        assert res["data_bytes"] < res["seed_bytes"] <= res["bytes"] and res["extra"] == 3 * res["carried"] > 0
+        assert real["tested"] == res["found"] and real["bytes"] >= real["seed_bytes"]
+        assert real["seed_sizes"] == [len(puffinzip.compress(text(400, 40 + i), preset="tiny")) for i in range(3)]
+    else:
+        assert real is None and res["bytes"] == res["seed_bytes"] and res["extra"] == 0
     assert not [m for m in site.state()["models"] if m["kind"] == "saved"]
 
 

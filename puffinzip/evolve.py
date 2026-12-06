@@ -665,7 +665,9 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     ``progress``, if given, is called with a dictionary after every recipe that
     has been measured - a program with a display can follow the search that
     way instead of reading the log.  ``phase`` is ``"seeds"`` while the
-    starting recipes are measured (with ``done`` and ``total``) and
+    starting recipes are measured (with ``done`` and ``total``, and with
+    ``recipe``, ``bytes`` and ``sizes`` of the starting recipe that has just
+    been measured, unless it was a repetition or did not fit) and
     ``"search"`` afterwards (with ``bytes``, the best real size so far,
     ``seed_bytes``, ``improved``: whether this recipe is a new best, and
     ``recipe`` and ``sizes``: the best recipe so far and the bytes it needs
@@ -713,10 +715,11 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
         seen.add(key)
         nbytes, sizes = evaluate(s, samples, memory=memory)
         evals += 1
-        report("seeds", done=i + 1, total=len(seeds))
         if nbytes == float("inf"):
+            report("seeds", done=i + 1, total=len(seeds))
             log(f"  seed {s.get('name', i)} does not fit into the memory budget and is not used")
             continue
+        report("seeds", done=i + 1, total=len(seeds), recipe=s, bytes=int(nbytes), sizes=sizes)
         pop.append(Individual(s, nbytes, sizes, score_of(nbytes, s), "seed %s" % s.get("name", i), 0))
         log(f"  seed {s.get('name', i):10s} {int(nbytes):>10,} bytes ({100.0 * nbytes / total_in:.2f}%)  "
             f"complexity {complexity(s):.0f}")

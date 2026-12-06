@@ -173,10 +173,10 @@
   <p class="lead">A <em>model</em> is the recipe that says what PuffinZip looks at when it predicts. The search
     takes the built-in recipes, changes them a little at random, measures each change on samples of your files,
     and keeps what makes them smaller – thousands of times over. Give it files of the kind you want to
-    compress. At the end the best recipe is put to the test: your samples are compressed as files, with it
-    and with <em>Automatic</em>, and it becomes a model of your own only if it wins. Such a model travels
-    inside every file it compresses (a few hundred bytes), so it pays off for larger files – not for many
-    tiny ones.</p>
+    compress. At the end its best recipes are put to the test: your samples are compressed as files, with each
+    of them and with what you would use otherwise (<em>Automatic</em> and the built-in models). The best
+    recipe becomes a model of your own only if it beats all of those. Such a model travels inside every file
+    it compresses (a few hundred bytes), so it pays off for larger files – not for many tiny ones.</p>
   <p id="evolve-unavailable" class="notice" hidden></p>
 
   <div class="card">
@@ -208,8 +208,8 @@
         <label class="field">
           <span class="label">Start from</span>
           <select id="evolve-start"></select>
-          <span class="hint">If you choose a model here, the result has to beat that model instead of
-            <em>Automatic</em>.</span>
+          <span class="hint">If you choose a model here, the search starts from it, and the result has to beat
+            that model (instead of <em>Automatic</em> and the built-in models).</span>
         </label>
         <label class="field">
           <span class="label">May become slower by up to (percent)</span>

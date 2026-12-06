@@ -1093,6 +1093,18 @@
       short: 'the best of the models the search started from' };
   }
 
+  /** What the recipes of a search were compared with as files (the one that did best), in the words of the page. */
+  function rival(real) {
+    const name = real.seed_name || 'the starting model';
+    if (real.versus === 'auto') return { than: 'Automatic', label: 'With Automatic', column: 'With Automatic', sub: '' };
+    if (real.versus === 'builtin') {
+      return { than: 'the built-in model “' + name + '”', label: 'With the best built-in model', column: 'With “' + name + '”', sub: name };
+    }
+    return real.alternatives > 1
+      ? { than: name + ', the best of the models the search started from', label: 'With the best starting model', column: 'With “' + name + '”', sub: name }
+      : { than: name + ', the model the search started from', label: 'With the starting model', column: 'With the starting model', sub: name };
+  }
+
   /** The search as it goes and its outcome.  Built once per search and then updated in place, so that an
    *  opened section stays open and the chart can be read while the numbers keep coming. */
   function evolveResult(el, job, force) {
@@ -1118,12 +1130,15 @@
     const gain = 100 * (1 - best / seed);
     const now = Math.max(res.seconds || 0, points[points.length - 1].seconds);
     const Y = yardstick(job, res);
-    // The verdict: what the samples take as compressed files, with the new recipe and with what one would use otherwise.
+    // The verdict: what the samples take as compressed files, with the best of the recipes that the search came
+    // up with and with the best of everything one could use instead.  Only that decides what is saved.
     const real = res.finished && res.as_files ? res.as_files : null;
-    const other = real ? (real.versus === 'auto' ? 'Automatic' : Y.than) : '';
+    const R = real ? rival(real) : null;
     const realGain = real ? 100 * (1 - real.bytes / real.seed_bytes) : 0;
+    const whyNot = res.unchecked === 'failed' ? 'that last step failed (see the log of the search)'
+      : 'the search was stopped before that last step had finished';
 
-    put(P.head, [!!res.finished, res.saved, res.model, res.stopped_early, res.cost, best, seed, res.carried, res.data_bytes, Y, real, res.unchecked], () => {
+    put(P.head, [!!res.finished, res.saved, res.model, res.stopped_early, res.cost, best, seed, res.carried, res.found, Y, real, res.unchecked], () => {
       if (!res.finished) return h('div', { class: 'result-head' }, h('h2', { text: 'The search so far' }));
       const head = h('div', { class: 'result-head' },
         h('h2', { text: res.saved ? 'Your model “' + res.saved + '” is ready' : 'Nothing better was found' }),
@@ -1135,26 +1150,33 @@
           render();
         } }));
       const early = res.stopped_early ? ' The search was stopped early; a longer one may find more.' : '';
+      const more = ' A longer search, or more or larger sample files of the same kind, may help.';
       if (!res.saved && real) {
-        return [head, statusLine('warn', 'By its own measure – the content of your samples – the search found a recipe that needs ' +
-          pct(gain, 2) + ' less than ' + Y.than + '. But compressed as files, your samples take ' + num(real.bytes) +
-          ' bytes with it and ' + num(real.seed_bytes) + ' bytes with ' + other + ', so it was not saved. ' +
-          (real.versus === 'auto' ? 'Automatic picks the built-in model that suits each file best, and it' : 'The compressor') +
-          ' gives files of up to 1 MB a head start that the search does not use (a short built-in text the model reads first; ' +
-          'results list it as “primer”).' + (res.carried ? ' A model of your own also adds ' + num(res.carried) +
-          ' bytes to every file.' : '') + ' Larger files, or more of them, give a search more to win.' + early)];
+        const numbers = 'ompressed as files, your samples take ' + num(real.bytes) + ' bytes with ' +
+          (real.tested > 1 ? 'the best of the ' + real.tested + ' recipes that were tested' : 'the recipe the search found') +
+          ' and ' + num(real.seed_bytes) + ' bytes with ' + R.than;
+        const charge = res.carried ? ' (A model of your own adds its recipe to every file it compresses – ' + num(res.carried) +
+          ' bytes here – and that is counted.)' : '';
+        if (gain > 0) {
+          return [head, statusLine('warn', 'By its own measure – the content of your samples – the search found a recipe that needs ' +
+            pct(gain, 2) + ' less than ' + Y.than + '. But c' + numbers + ', so no model was saved.' + charge +
+            ' The search’s own measure leaves out what the compressor does for a whole file: ' +
+            (real.versus === 'auto' ? 'Automatic picks the built-in model that suits each file best, and files' : 'files') +
+            ' of up to 1 MB get a head start that the search does not use (a short built-in text the model reads first; ' +
+            'results list it as “primer”).' + more + early)];
+        }
+        return [head, statusLine('warn', 'The search found no recipe that beats ' + R.than + ' on your samples: c' + numbers + '.' +
+          charge + more + early)];
+      }
+      if (!res.saved && !res.found) {
+        const start = (job.params && job.params.start) || [];
+        return [head, statusLine('warn', 'In this time the search found no recipe that codes the content of your samples smaller than ' +
+          (!start.length ? 'the built-in models do' : start.length === 1 ? 'the model it started from does' : 'the models it started from do') +
+          '. A longer search, or more sample files of the same kind, may help.')];
       }
       if (!res.saved) {
-        // Did a recipe code the content smaller, and only its own bytes in every file ate the gain?
-        const content = seed - (res.seed_extra || 0);
-        if (res.data_bytes < content && res.data_carried) {
-          return [head, statusLine('warn', 'The search did find recipes that code the content of your samples smaller, by up to ' +
-            pct(100 * (1 - res.data_bytes / content), 2) + '. But a model of your own is stored in every file it compresses – ' +
-            num(res.data_carried) + ' bytes here – and for files as small as these samples that costs more than it saves, so ' +
-            Y.short + ' stays the better choice for them. A model of your own can only pay off on larger files.' + early)];
-        }
-        return [head, statusLine('warn', 'In this time the search found no recipe that beats ' + Y.than + ' on your samples. ' +
-          'A longer search, or more sample files of the same kind, may help.')];
+        return [head, statusLine('warn', 'By its own measure the search found no recipe that beats ' + Y.than + '. Its best recipes ' +
+          'could not be put to the test by compressing your samples as files, because ' + whyNot + '; no model was saved.')];
       }
       // (the cost of a recipe is known relative to the best of the models the search started from)
       const from = (res.seed_name ? res.seed_name + ', ' : '') + Y.short;
@@ -1166,19 +1188,21 @@
         'smaller gain than on the samples.';
       if (!real) {
         return [head, statusLine('good', 'By the search’s own measure it makes your samples ' + pct(gain, 2) + ' smaller than ' + Y.than +
-          ' does.' + counted + ' This was not checked by compressing the samples as files, because ' +
-          (res.unchecked === 'failed' ? 'that last step failed (see the log of the search)' : 'the search was stopped before that last step had finished') +
+          ' does.' + counted + ' This was not checked by compressing the samples as files, because ' + whyNot +
           '; the Compare tab shows what the model does for your files.' + speed + where)];
       }
       return [head, statusLine('good', 'Compressed as files, your samples take ' + num(real.bytes) + ' bytes with it and ' +
-        num(real.seed_bytes) + ' bytes with ' + other + ': ' + pct(realGain, 2) + ' less.' + counted + speed + where + early)];
+        num(real.seed_bytes) + ' bytes with ' + R.than + ': ' + pct(realGain, 2) + ' less.' +
+        (real.versus === 'builtin' ? ' (Automatic needs ' + num(real.auto_bytes) + ' bytes for them: for these samples that one ' +
+          'built-in model does better.)' : '') + counted +
+        (gain > 0 ? '' : ' The search’s own measure, in the chart below, does not show this gain: it leaves out what the ' +
+          'compressor does for a whole file.') + speed + where + early)];
     });
 
     put(P.tiles, [!!res.finished, best, seed, res.extra, res.evaluations, res.input_bytes, Y, real, res.saved], () => h('div', { class: 'tiles' },
       real ? [
         tile(res.saved ? 'With your new model' : 'With the best recipe found', bytes(real.bytes), num(real.bytes) + ' bytes: your samples as compressed files'),
-        tile(real.versus === 'auto' ? 'With Automatic' : 'With the ' + Y.label.toLowerCase(), bytes(real.seed_bytes),
-          [real.versus === 'auto' ? '' : res.seed_name, exactly(real.seed_bytes)].filter(Boolean).join(' · ')),
+        tile(R.label, bytes(real.seed_bytes), [R.sub, exactly(real.seed_bytes)].filter(Boolean).join(' · ')),
         tile('Difference', (realGain > 0 ? '−' : '+') + pct(Math.abs(realGain), 2),
           num(Math.abs(real.seed_bytes - real.bytes)) + (real.bytes < real.seed_bytes ? ' bytes saved' : ' bytes more')),
       ] : [
@@ -1199,7 +1223,7 @@
       () => P.plot, () => historyTable(points),
       'The line steps down each time a changed recipe makes the content of the samples smaller – counting the bytes that a model ' +
       'of your own adds to every file it compresses. Most changes do not help and leave no trace here. This is the search’s own ' +
-      'measure; at the end the best recipe is put to the test by compressing your samples as files, and only that decides.'));
+      'measure; at the end its best recipes are put to the test by compressing your samples as files, and only that decides.'));
     if (!asTable) P.plot.update(points, now, Y.short);
 
     const samples = res.samples || [];
@@ -1207,7 +1231,7 @@
     put(P.samples, [samples, res.sizes, res.carried, real, res.saved], () => h('div', {}, h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', { text: 'File' }), h('th', { text: 'Kind' }), h('th', { class: 'num', text: 'Bytes used' }),
         real ? [h('th', { class: 'num', text: res.saved ? 'With your new model' : 'With the best recipe' }),
-          h('th', { class: 'num', text: real.versus === 'auto' ? 'With Automatic' : 'With the starting model' }),
+          h('th', { class: 'num', text: R.column }),
           real.versus === 'auto' && h('th', { text: 'Automatic chose' })]
           : res.sizes && h('th', { class: 'num', text: 'With the best model' }))),
       h('tbody', {}, samples.map((smp, i) => h('tr', {},
@@ -1217,7 +1241,12 @@
           real.versus === 'auto' && h('td', { text: real.seed_models[i] })]
           : res.sizes && h('td', { class: 'num', text: num(res.sizes[i]) })))))),
     real ? h('p', { class: 'muted', text: 'Each sample compressed as a file, the way the Compress tab does it; sizes in bytes, the smaller ' +
-      'one in each row is marked ◀.' + (res.carried ? ' A file compressed with a model of your own carries that model (' + num(res.carried) +
+      'one in each row is marked ◀.' + (real.tested > 1 ? ' The ' + real.tested + ' recipes that did best by the search’s own measure were ' +
+        'compressed this way; the table shows the one that did best as files.' : '') +
+      (real.alternatives > 1 ? ' It is compared with the best of ' + (real.versus === 'start' ? 'the ' + real.alternatives +
+        ' models the search started from' : 'Automatic and the ' + (real.alternatives - 1) + ' built-in models the search started from') +
+        ', each used for all samples.' : '') +
+      (res.carried ? ' A file compressed with a model of your own carries that model (' + num(res.carried) +
       ' bytes here); a sample that is a piece of a larger file is charged its share of them.' : '') })
       : res.sizes && res.carried ? h('p', { class: 'muted', text: 'The last column is the content alone. Compressed as a file of its own, each ' +
         'sample also carries the model: ' + num(res.carried) + ' bytes.' }) : null));
