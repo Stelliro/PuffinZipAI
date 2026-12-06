@@ -293,9 +293,10 @@ suit the input (on all of it when it is small, on a sample otherwise) and
 keeps whichever produces the fewest bytes. The names `text` and `binary`
 restrict that choice to one group.
 
-A custom recipe is stored inside the compressed file (about 100 bytes), so a
-file compressed with any recipe can always be decompressed without extra
-files.
+A custom recipe is stored inside the compressed file, so a file compressed
+with any recipe can always be decompressed without extra files. That costs
+100 to 300 bytes per file (a built-in preset is stored as a single number),
+which is why custom recipes pay off on files of some size, not on tiny ones.
 
 ---
 
@@ -321,11 +322,14 @@ Details that keep the search honest and useful (`evolve.py`):
 * Bigger models are slower, so the score includes a small penalty for model
   size, and there is a hard limit. Otherwise evolution would simply keep
   adding models.
-* A candidate that is clearly behind after the first few samples is
-  abandoned early, which lets the search try many more candidates.
+* A candidate that falls hopelessly behind (by more than 3 % of the best
+  recipe's total size) is abandoned before its measurement is finished.
+  A sample that no recipe can shrink, a JPEG photo for example, counts with
+  its full size for every candidate, so it does not disturb the comparison.
 * With `--balance` every sample file has the same influence on the score,
   whatever its size and however well it compresses. Without it the largest
-  and least compressible files decide everything.
+  and least compressible files decide everything. The sizes the search
+  prints are real bytes in both cases.
 
 ### What the search found
 
@@ -412,9 +416,12 @@ first kilobytes of every file compress poorly, and small files are all
 built-in 36 KB text containing typical English, other languages, source
 code in several programming languages, and common data formats
 (`primer.py`). Nothing is output for it. Encoder and decoder both do this,
-so both start with the same experience. A 92-byte English sentence shrinks
-to 29 bytes instead of 68 (gzip makes it 95 bytes: longer than the
-original), and text files of 5 to 20 KB get about 13 % smaller on average.
+so both start with the same experience. The 96-byte sentence "Please
+remember to bring the signed forms to the meeting on Thursday afternoon at
+half past two." shrinks to 35 bytes instead of 73 (gzip makes it 95 bytes
+and xz 148: longer than the original), and text files of 5 to 20 KB get
+about 13 % smaller on average. The price is time: reading the primer takes
+about a tenth of a second, however small the file is.
 
 ---
 
@@ -446,12 +453,19 @@ file.)
   produces exactly the same bytes, and each version reads the other's files.
   One default differs: without Numba the primer (section 7) is off unless you
   ask for it, because merely reading it would take several seconds.
+* It runs on the processor only. A graphics card would not help: every bit
+  is predicted from everything that came before it, so the work is one long
+  chain of small steps that cannot be done side by side, the opposite of
+  what graphics cards are good at. What can run side by side does, each on
+  its own processor core: the blocks of a large file, and the candidates of
+  an evolution search.
 * Because runs are long, they are easy to stop: Ctrl-C ends the program
   within a moment and removes what it had written so far. An output file gets
   its final name only when it is complete (while it is being written it is
   called `NAME.part`), so half a file can never be mistaken for a finished
-  one. An evolution search (section 6) that is stopped keeps the best recipe
-  it has found.
+  one. (Only if the program is killed the hard way, or the power fails, can
+  a `NAME.part` file stay behind; it is safe to delete.) An evolution search
+  (section 6) that is stopped keeps the best recipe it has found.
 
 Use PuffinZip when size matters more than time: archives, backups you rarely
 read, sending something over a slow link, or simply to see how far prediction
@@ -468,14 +482,22 @@ can go. Use zstd or xz when you need speed.
   is not simply proportional to the size of the output. PuffinZip itself
   never writes blocks smaller than 4 KiB (except the last one), but a file
   made by someone else could consist of thousands of tiny blocks and take
-  very long to decode. Wrong data can never come out silently, and memory is
-  capped (`--memory-mb`), but put a time limit around the decoder if you
-  ever run it automatically on files from strangers.
+  very long to decode. Memory is capped (`--memory-mb`), but put a time
+  limit around the decoder if you ever run it automatically on files from
+  strangers.
+* Damage is noticed, with two footnotes. Every block carries a check value
+  (the CRC-32 of its original content), and the decompressor compares it:
+  of all the ways a file can get damaged, about one in four billion would go
+  unnoticed. First footnote: a file made of several blocks (larger than
+  64 MiB) that is cut off exactly at the border between two blocks looks
+  like a complete, shorter file. Second: you can save 2 to 3 bytes on very
+  small files with a shorter check (`--checksum auto`), but then about one
+  damaged file in 256 or in 65,536 slips through, and you have to tell the
+  decompressor to accept it (`--min-check`).
 * There are stronger compressors of the same family (PAQ8, cmix). They use
   hundreds of models and are 10 to 1000 times slower still.
-* The format is new and has one implementation. A checksum protects every
-  block, but for anything precious keep a copy in a standard format until
-  you trust it.
+* The format is new and has one implementation. For anything precious keep
+  a copy in a standard format until you trust it.
 
 ---
 

@@ -26,8 +26,8 @@ Compressed size in bytes:
 
 | benchmark set | files | original | gzip -9 | bzip2 -9 | xz -9e | zstd -22 | brotli 11 | **PuffinZip** | smaller than every other on |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Canterbury | 11 | 2,810,784 | 727,820 | 542,710 | 493,080 | 516,237 | 490,662 | **339,949** | 11 of 11 files |
-| Calgary | 18 | 3,251,493 | 1,059,661 | 866,501 | 883,752 | 920,862 | 856,672 | **668,767** | 18 of 18 files |
+| Canterbury | 11 | 2,810,784 | 727,820 | 542,710 | 493,080 | 516,237 | 490,662 | **339,959** | 11 of 11 files |
+| Calgary | 18 | 3,251,493 | 1,059,661 | 866,501 | 883,752 | 920,862 | 856,672 | **668,783** | 18 of 18 files |
 | Large Canterbury | 3 | 11,159,482 | 3,199,012 | 2,586,222 | 2,556,712 | 2,547,395 | 2,502,110 | **2,134,903** | 3 of 3 files |
 | Silesia | 12 | 211,938,580 | 67,643,273 | 54,506,769 | 48,456,004 | 52,364,062 | 49,564,563 | **38,352,612** | 12 of 12 files |
 | enwik8 | 1 | 100,000,000 | 36,475,792 | 29,008,758 | 24,831,648 | 25,270,067 | 25,742,001 | **19,788,954** | 1 of 1 files |
@@ -80,22 +80,22 @@ PuffinZip with it.
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | alice29.txt | 152,089 | 54,170 | *43,202* | 48,528 | 49,211 | 46,487 | **35,339** | -18.2 % | text-prose |
 | asyoulik.txt | 125,179 | 48,778 | *39,569* | 44,592 | 45,137 | 42,712 | **33,190** | -16.1 % | text-prose |
-| cp.html | 24,603 | 7,940 | 7,624 | 7,652 | 7,713 | *6,894* | **5,775** | -16.2 % | text-code |
-| fields.c | 11,150 | 3,115 | 3,039 | 3,032 | 3,015 | *2,717* | **2,061** | -24.1 % | text-code |
-| grammar.lsp | 3,721 | 1,222 | 1,283 | 1,292 | 1,211 | *1,124* | **856** | -23.8 % | text-code |
+| cp.html | 24,603 | 7,940 | 7,624 | 7,652 | 7,713 | *6,894* | **5,777** | -16.2 % | text-code |
+| fields.c | 11,150 | 3,115 | 3,039 | 3,032 | 3,015 | *2,717* | **2,063** | -24.1 % | text-code |
+| grammar.lsp | 3,721 | 1,222 | 1,283 | 1,292 | 1,211 | *1,124* | **858** | -23.7 % | text-code |
 | kennedy.xls | 1,029,744 | 207,029 | 130,280 | *51,868* | 64,814 | 61,498 | **16,075** | -69.0 % | binary-large |
 | lcet10.txt | 426,754 | 144,439 | *107,706* | 119,488 | 121,336 | 113,416 | **85,489** | -20.6 % | text-prose |
 | plrabn12.txt | 481,861 | 194,332 | *145,577* | 165,456 | 167,438 | 163,267 | **124,298** | -14.6 % | text-prose |
 | ptt5 | 513,216 | 52,221 | 49,759 | *39,860* | 43,537 | 40,939 | **27,342** | -31.4 % | binary-large |
-| sum | 38,240 | 12,838 | 12,909 | *9,500* | 11,101 | 10,144 | **8,323** | -12.4 % | binary-small |
-| xargs.1 | 4,227 | 1,736 | 1,762 | 1,812 | 1,724 | *1,464* | **1,201** | -18.0 % | text-prose |
-| **total** | 2,810,784 | 727,820 | 542,710 | 493,080 | 516,237 | 490,662 | **339,949** | -30.7 % |  |
+| sum | 38,240 | 12,838 | 12,909 | *9,500* | 11,101 | 10,144 | **8,325** | -12.4 % | binary-small |
+| xargs.1 | 4,227 | 1,736 | 1,762 | 1,812 | 1,724 | *1,464* | **1,203** | -17.8 % | text-prose |
+| **total** | 2,810,784 | 727,820 | 542,710 | 493,080 | 516,237 | 490,662 | **339,959** | -30.7 % |  |
 
 `kennedy.xls` shows that the automatic choice is not always the best one.
 It is made on a sample of the file, and here the sample suggested treating
 the spreadsheet as a table of 13-byte records. `--effort 2` tries every
 option on the whole file instead and gets 14,641 bytes. With effort 2 the
-totals of the Canterbury, Calgary and Large sets become 337,829, 667,360 and
+totals of the Canterbury, Calgary and Large sets become 337,839, 667,376 and
 2,128,631 bytes, which is 0.2 to 0.6 % smaller, for three to five times the
 compression time (decompression is not affected).
 
@@ -108,20 +108,20 @@ compression time (decompression is not affected).
 | book2 | 610,856 | 206,135 | *157,443* | 169,864 | 173,849 | 165,262 | **125,855** | -20.1 % | text-prose |
 | geo | 102,400 | 68,361 | 56,921 | 53,168 | 63,051 | *52,915* | **44,769** | -15.4 % | binary-small |
 | news | 377,109 | 144,480 | 118,600 | 118,908 | 122,693 | *112,968* | **92,334** | -18.3 % | text-code |
-| obj1 | 21,504 | 10,317 | 10,787 | 9,456 | 9,828 | *9,341* | **8,033** | -14.0 % | binary-small |
+| obj1 | 21,504 | 10,317 | 10,787 | 9,456 | 9,828 | *9,341* | **8,035** | -14.0 % | binary-small |
 | obj2 | 246,814 | 81,015 | 76,441 | *61,456* | 70,213 | 65,203 | **52,295** | -14.9 % | binary-small |
-| paper1 | 53,161 | 18,524 | 16,558 | 17,292 | 17,618 | *15,457* | **12,798** | -17.2 % | text-prose |
+| paper1 | 53,161 | 18,524 | 16,558 | 17,292 | 17,618 | *15,457* | **12,800** | -17.2 % | text-prose |
 | paper2 | 82,199 | 29,665 | 25,041 | 27,264 | 27,557 | *24,850* | **19,931** | -19.8 % | text-prose |
-| paper3 | 46,526 | 18,055 | 15,837 | 17,096 | 17,183 | *14,639* | **12,505** | -14.6 % | text-prose |
-| paper4 | 13,286 | 5,515 | 5,188 | 5,408 | 5,369 | *4,283* | **3,722** | -13.1 % | text-prose |
-| paper5 | 11,954 | 4,976 | 4,837 | 4,904 | 4,865 | *4,073* | **3,580** | -12.1 % | text-prose |
-| paper6 | 38,105 | 13,280 | 12,292 | 12,516 | 12,728 | *11,135* | **9,303** | -16.5 % | text-prose |
+| paper3 | 46,526 | 18,055 | 15,837 | 17,096 | 17,183 | *14,639* | **12,507** | -14.6 % | text-prose |
+| paper4 | 13,286 | 5,515 | 5,188 | 5,408 | 5,369 | *4,283* | **3,724** | -13.1 % | text-prose |
+| paper5 | 11,954 | 4,976 | 4,837 | 4,904 | 4,865 | *4,073* | **3,582** | -12.1 % | text-prose |
+| paper6 | 38,105 | 13,280 | 12,292 | 12,516 | 12,728 | *11,135* | **9,305** | -16.4 % | text-prose |
 | pic | 513,216 | 52,221 | 49,759 | *39,860* | 43,537 | 40,939 | **27,342** | -31.4 % | binary-large |
-| progc | 39,611 | 13,330 | 12,544 | 12,572 | 12,790 | *11,619* | **9,239** | -20.5 % | text-code |
+| progc | 39,611 | 13,330 | 12,544 | 12,572 | 12,790 | *11,619* | **9,241** | -20.5 % | text-code |
 | progl | 71,646 | 16,146 | 15,579 | 14,968 | 15,150 | *14,003* | **10,878** | -22.3 % | text-code |
-| progp | 49,379 | 11,168 | 10,710 | 10,348 | 10,448 | *9,880* | **7,495** | -24.1 % | text-code |
+| progp | 49,379 | 11,168 | 10,710 | 10,348 | 10,448 | *9,880* | **7,497** | -24.1 % | text-code |
 | trans | 93,695 | 18,916 | 17,899 | 16,692 | 17,294 | *15,402* | **11,701** | -24.0 % | text-code |
-| **total** | 3,251,493 | 1,059,661 | 866,501 | 883,752 | 920,862 | 856,672 | **668,767** | -21.9 % |  |
+| **total** | 3,251,493 | 1,059,661 | 866,501 | 883,752 | 920,862 | 856,672 | **668,783** | -21.9 % |  |
 
 (`pic` is the same file as `ptt5` in the Canterbury corpus.)
 
@@ -245,7 +245,7 @@ What the search and the selection gained, measured on the validation set:
 
 | validation files | hand-written recipes | built-in models, automatic choice | change |
 |---|---:|---:|---:|
-| 118 small files, 2.4 MB | 664,272 | 655,733 | −1.3 % |
+| 118 small files, 2.4 MB | 664,494 | 655,955 | −1.3 % |
 | 7 text files, 59 MB | 7,609,474 | 7,369,183 | −3.2 % |
 | 14 binary files, 91 MB | 14,046,411 | 13,656,618 | −2.8 % |
 
@@ -283,14 +283,27 @@ show the same picture: about 20 % smaller than the best standard tool.
 
 ## 6. What was tested
 
-* **Automatic tests** (`python -m pytest tests`, 212 tests): exact round
-  trips for every preset, option and block size; thousands of round trips
-  with random valid recipes, including extreme ones; damaged and truncated
-  files (the decoder must report an error, never crash or return wrong data
-  silently); identical output of the compiled kernel and the plain-Python
-  kernel; reference files that every future version must still decode;
-  stopping a running compression; and the two checks of the arithmetic
-  described below.
+* **Automatic tests** (`python -m pytest tests -k pz`, 229 tests): exact
+  round trips for every preset, option and block size; thousands of round
+  trips with random valid recipes, including extreme ones; damaged and
+  truncated files (the decoder must report an error and must not crash);
+  identical output of the compiled kernel and the plain-Python kernel;
+  reference files that every future version must still decode; stopping a
+  running compression; and the two checks of the arithmetic described below.
+* **Damage is noticed.** Every block stores the CRC-32 of its original
+  content and the decompressor compares it, so of all possible damage about
+  one case in four billion goes unnoticed. It was not always so. Until the
+  last review the check was shortened for small inputs (1 byte below 256
+  bytes, 2 bytes below 64 KiB), and a measurement on damaged files of about
+  110 bytes showed that 0.5 % of them were unpacked to wrong text without
+  any error. Now the full check is the default for every size. That costs 2
+  to 3 bytes on small files; every number in this document includes it. The
+  decompressor also refuses a shorter check unless it is told to expect one
+  (`--min-check`), because the length of the check is written in the file
+  and can be damaged like anything else. In the same measurement after the
+  change, none of 1,859 damaged files was unpacked to wrong data. One gap
+  remains: a file of several blocks (larger than 64 MiB) that is cut off
+  exactly between two blocks looks like a complete, shorter file.
 * **Independent review.** Two reviews tried to break the codec, one looking
   for out-of-range memory access in the kernel, one for any input or option
   combination where decoding does not return the original. Neither found
@@ -299,6 +312,13 @@ show the same picture: about 20 % smaller than the best standard tool.
   fixed since: the memory limit could be exceeded silently, mid-sized binary
   inputs were up to 2.8 % larger than necessary, and several statements in
   the documentation were inexact.
+  A last review, of the command line, the evolution search and this
+  documentation, ran out of its time budget before it was finished. What it
+  had found by then was real and is fixed: the short check described above;
+  a crash when a compressed file is cut off while it is being unpacked; an
+  existing file with the name of the temporary output being overwritten;
+  the search finding nothing when one sample cannot be compressed, and
+  presenting weighted totals as bytes.
 * **The same result on every computer.** A compressed file is only useful
   if the computer that unpacks it calculates exactly the same predictions as
   the one that packed it. The kernel therefore uses whole numbers only, and
@@ -319,8 +339,8 @@ show the same picture: about 20 % smaller than the best standard tool.
      billion, millions of times more than the error of any maths library,
      and a checksum guards the tables anyway.
   4. The whole test suite, reference files included, passes with Python 3.8,
-     3.9, 3.10, 3.13 and 3.14, Numba 0.58, 0.60 and 0.68, and NumPy 1.24,
-     2.0, 2.2 and 2.5. All of them write exactly the same bytes.
+     3.9, 3.10, 3.12, 3.13 and 3.14, Numba 0.58, 0.60 and 0.68, and NumPy
+     1.24, 2.0, 2.2 and 2.5. All of them write exactly the same bytes.
 
   Checks 1 and 2 are part of the test suite, so a later change to the kernel
   that breaks them is noticed.
@@ -330,6 +350,10 @@ show the same picture: about 20 % smaller than the best standard tool.
   decodes reference files and verifies that the same input produces the same
   bytes. A third independent review, planned for exactly this question,
   could not be completed; the four checks above took its place.
+  The last review never reached its third part: a systematic attack on the
+  decompressor with deliberately malformed files. The automatic tests cover
+  random damage, not a determined attacker, so do not unpack files from
+  people you do not trust without a time and memory limit around it.
 
 Known limits are listed in section 9 of [HOW_IT_WORKS.md](HOW_IT_WORKS.md).
 

@@ -1,0 +1,23 @@
+# Installs the compressor (the puffinzip/ package) and its command:
+#
+#     pip install -e .          then:  puffinzip compress myfile
+#
+# The original research platform (puffinzip_ai/, Web UI) is not packaged; it runs from this folder
+# (see requirements.txt and start.sh).
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "puffinzip"
+version = "1.0.0"
+description = "A compressor that learns while it compresses (context mixing with evolved models)"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = ["numpy", "numba"]
+
+[project.scripts]
+puffinzip = "puffinzip.cli:main"
+
+[tool.setuptools]
+packages = ["puffinzip"]

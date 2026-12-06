@@ -153,6 +153,15 @@ def test_the_check_value_can_be_chosen(tmp_path):
     assert run("compress", src, "-q", "-o", tmp_path / "x.pz", "--checksum", "3") == 2      # not a valid choice
 
 
+def test_the_package_description_matches_the_code():
+    import re
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "pyproject.toml"), encoding="utf-8") as fh:
+        described = fh.read()
+    assert re.search(r'^version = "([^"]+)"', described, re.M).group(1) == puffinzip.__version__
+    assert 'puffinzip = "puffinzip.cli:main"' in described and callable(cli.main)
+
+
 def test_show_and_recipe_file(sample, tmp_path, capsys):
     assert run("show") == 0
     listing = capsys.readouterr().out

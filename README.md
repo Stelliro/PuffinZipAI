@@ -25,18 +25,24 @@ The price is time. PuffinZip handles roughly half a megabyte per second per proc
 
 ### Try it
 
-```bash
-pip install numpy numba          # Numba makes it about 1000x faster; the code also runs without it
+On Linux (Pop!_OS, Ubuntu, Debian, ...), in a terminal inside this folder:
 
-python -m puffinzip selftest                 # check that everything works on this machine
-python -m puffinzip compress myfile          # writes myfile.pz
-python -m puffinzip decompress myfile.pz     # restores myfile
-python -m puffinzip bench some_folder        # compare with gzip, bzip2 and xz on your own files
-python -m puffinzip evolve some_folder       # evolve a model for your own kind of data
-python -m puffinzip show text-code           # look inside a built-in model
+```bash
+python3 -m venv .venv            # once: a private Python environment for this project
+source .venv/bin/activate        # in every new terminal, before using it
+pip install -e .                 # once: installs NumPy, Numba and the "puffinzip" command
+
+puffinzip selftest               # check that everything works on this machine
+puffinzip compress myfile        # writes myfile.pz
+puffinzip decompress myfile.pz   # restores myfile
+puffinzip bench some_folder      # compare with gzip, bzip2 and xz on your own files
+puffinzip evolve some_folder     # evolve a model for your own kind of data
+puffinzip show text-code         # look inside a built-in model
 ```
 
-It needs Python 3.8 or newer (tested with 3.8, 3.9, 3.10, 3.13 and 3.14 on Linux). It is written to run on Windows and macOS too but has not been tried there yet, which is what `selftest` is for: it tells you in a few seconds whether your machine computes exactly what it should. Big files take a while: a progress display shows how far it is, Ctrl-C stops it at once, and the output file only appears under its final name when it is complete (until then it is called `myfile.pz.part`).
+Nothing has to be compiled by hand: it is all Python, and Numba translates the inner loop to machine code the first time it runs (a few seconds, once). If the first line complains that `venv` is missing, run `sudo apt install python3-venv` and repeat it. The private environment is needed because current Pop!_OS and Ubuntu versions refuse a plain `pip install` (the message says *externally-managed-environment*). Without the `pip install -e .` step, `python3 -m puffinzip compress myfile` does the same from inside this folder, given `pip install numpy numba`; without Numba the code still runs, about 1000 times slower.
+
+It needs Python 3.8 or newer. It was tested with 3.8, 3.9, 3.10, 3.12, 3.13 and 3.14 on Linux (Pop!_OS 22.04 comes with 3.10, Pop!_OS 24.04 with 3.12). It is written to run on Windows and macOS too but has not been tried there, which is what `selftest` is for: it tells you in a few seconds whether your machine computes exactly what it should. Big files take a while: a progress display shows how far it is, Ctrl-C stops it at once, and the output file only appears under its final name when it is complete (until then it is called `myfile.pz.part`).
 
 From Python:
 
@@ -68,7 +74,7 @@ Compression is prediction: whatever can be predicted does not have to be written
 | `bench.py` | honest benchmarks against the standard compressors |
 | `cli.py` | the `python -m puffinzip` command line |
 
-Tests: `pip install pytest`, then `python -m pytest tests` (about two minutes).
+Tests: `pip install pytest`, then `python -m pytest tests -k pz` (about two minutes; `-k pz` selects the compressor's tests, the Web UI of the original platform has its own).
 
 ---
 

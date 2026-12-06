@@ -20,7 +20,11 @@ one. The encoder omits the length when the whole input fits in one frame
 (this saves 1 to 4 bytes, which matters for very small inputs) and stores it
 in every frame otherwise.
 
-An empty input is a valid stream of one frame: `D7 00 00` (3 bytes).
+An empty input is a valid stream of one frame: `D7 0C 00 00 00 00 00` with
+the default 4-byte check value, `D7 00 00` without one.
+
+A stream has no end marker. A stream of several frames that is cut off
+exactly at a frame boundary is therefore a valid, shorter stream.
 
 ## 2. Frame layout
 
@@ -80,9 +84,17 @@ every frame has exactly one valid encoding of its header fields.
 ### checksum
 
 The low 1, 2 or 4 bytes of the CRC-32 (the common zlib/PNG polynomial) of
-the frame's original data. By default the encoder uses 1 byte for inputs
-below 256 bytes, 2 bytes below 64 KiB and 4 bytes otherwise; an empty frame
-has none.
+the frame's original data. The reference encoder stores all 4 bytes unless
+asked otherwise. On request it stores 2, 1 or none, or scales the check
+with the input (`checksum="auto"`: 1 byte for inputs below 256 bytes,
+2 bytes below 64 KiB, 4 bytes otherwise, none for an empty frame).
+
+The size of the check is a header field, and nothing protects the header.
+A decoder must therefore not let the stream decide how strongly it is
+checked: damage to flags bits 2-3 would otherwise shorten the check or
+switch it off. The reference decoder rejects every frame whose check is
+shorter than its caller expects (`min_check`, 4 bytes unless told
+otherwise).
 
 ## 3. Methods
 
@@ -252,7 +264,16 @@ silently for:
 * a model that would need more memory than the caller allows, or a total
   output larger than the caller's `max_size`;
 * a payload that the arithmetic decoder does not consume exactly;
+* a check value that is shorter than the caller requires (`min_check`,
+  4 bytes by default);
 * a checksum mismatch.
+
+Two kinds of damage cannot be detected. Damage that leaves all of the above
+intact and happens to produce the same check value is one: for random damage
+that is 1 case in 2^32 with the full check, 1 in 2^16 or 2^8 with a 2- or
+1-byte check, and every case if the caller accepts frames without a check.
+The other is a stream of several frames that ends exactly at a frame
+boundary (section 1).
 
 ## 8. Stability
 
