@@ -807,8 +807,8 @@
       let caption = verdict(rows[0], rows.slice(1), 'file is');
       if (rows.length > 1) {
         const best = rows.slice(1).reduce((a, b) => (b.size < a.size ? b : a));
-        caption += ' PuffinZip took ' + secs(res.seconds) + ', ' + best.name + ' ' + secs(best.seconds) +
-          ': the smaller file is paid for with time.';
+        caption += ' PuffinZip took ' + secs(res.seconds) + ', ' + best.name + ' took ' + secs(best.seconds) +
+          (res.size < best.size && res.seconds > best.seconds ? ': the smaller file is paid for with time.' : '.');
       }
       if (comparing) caption = 'Still measuring the other compressors… ' + caption;
       return h('div', { class: 'card' },

@@ -3,7 +3,7 @@
 **AI-driven compression research.** Two things live in this repository:
 
 1. **PuffinZip** ([`puffinzip/`](puffinzip)) — a compressor that *learns while it compresses*. It predicts every bit of a file with many small models whose opinions are combined by an online-trained neural mixer, and the model designs ("recipes") were found by evolutionary search. On five public benchmark sets it produces smaller files than gzip, bzip2, xz, zstd and brotli on **every one of the 45 files**.
-2. **The original research platform** ([`puffinzip_ai/`](puffinzip_ai), Web UI) — populations of Q-learning and Dueling-DQN agents that explore compression strategies, breed across dual gene pools, and are scored against real baselines. It is described [further down](#the-original-research-platform).
+2. **The original research platform** ([`puffinzip_ai/`](puffinzip_ai), with its own Web UI) — populations of Q-learning and Dueling-DQN agents that explore compression strategies, breed across dual gene pools, and are scored against real baselines. It is described [further down](#the-original-research-platform).
 
 > [PolyForm Noncommercial 1.0.0](LICENSE)
 
@@ -38,11 +38,30 @@ puffinzip decompress myfile.pz   # restores myfile
 puffinzip bench some_folder      # compare with gzip, bzip2 and xz on your own files
 puffinzip evolve some_folder     # evolve a model for your own kind of data
 puffinzip show text-code         # look inside a built-in model
+puffinzip web                    # all of this in your browser, with buttons and charts
 ```
 
 Nothing has to be compiled by hand: it is all Python, and Numba translates the inner loop to machine code the first time it runs (a few seconds, once). If the first line complains that `venv` is missing, run `sudo apt install python3-venv` and repeat it. The private environment is needed because current Pop!_OS and Ubuntu versions refuse a plain `pip install` (the message says *externally-managed-environment*). Without the `pip install -e .` step, `python3 -m puffinzip compress myfile` does the same from inside this folder, given `pip install numpy numba`; without Numba the code still runs, about 1000 times slower.
 
 It needs Python 3.8 or newer. It was tested with 3.8, 3.9, 3.10, 3.12, 3.13 and 3.14 on Linux (Pop!_OS 22.04 comes with 3.10, Pop!_OS 24.04 with 3.12). It is written to run on Windows and macOS too but has not been tried there, which is what `selftest` is for: it tells you in a few seconds whether your machine computes exactly what it should. Big files take a while: a progress display shows how far it is, Ctrl-C stops it at once, and the output file only appears under its final name when it is complete (until then it is called `myfile.pz.part`).
+
+### In the browser
+
+`puffinzip web` opens a page in your browser where the compressor works with buttons instead of commands:
+
+<p align="center">
+  <img src="docs/assets/puffinzip-web-compress.png" alt="PuffinZip in the browser: a file was compressed to a fraction of its size, and a bar chart compares the result with gzip, bzip2, xz, zstd and brotli" width="820">
+</p>
+
+| tab | what it does |
+|-----|--------------|
+| **Compress** | drop a file, download the `.pz` file, and see what gzip, bzip2 and xz make of the same file |
+| **Unpack** | drop a `.pz` file, download the original |
+| **Compare** | several files at once: every compressor on every file, as a table and a chart |
+| **Evolve** | let the search look for a model that fits your own kind of files, and watch it improve |
+| **Models** | the built-in models and your own, how fast each is on your computer, and what is inside |
+
+It is a program on your own computer, not a website: nothing is sent anywhere, it listens on this computer only and answers only to the link it prints in the terminal. Keep the terminal open while you use the page, and stop it with the page's Quit button or Ctrl-C. **[docs/PUFFINZIP_WEB.md](docs/PUFFINZIP_WEB.md)** has the details. (The files in the picture are from this repository; the picture of the Evolve tab is in that document.)
 
 From Python:
 
@@ -73,8 +92,9 @@ Compression is prediction: whatever can be predicted does not have to be written
 | `evolve.py` | the evolutionary search over recipes |
 | `bench.py` | honest benchmarks against the standard compressors |
 | `cli.py` | the `python -m puffinzip` command line |
+| `webui.py`, `web/` | the page in the browser (`puffinzip web`): a small local server and the page it serves |
 
-Tests: `pip install pytest`, then `python -m pytest tests -k pz` (about two minutes; `-k pz` selects the compressor's tests, the Web UI of the original platform has its own).
+Tests: `pip install pytest`, then `python -m pytest tests -k pz` (two to three minutes; `-k pz` selects the compressor's tests, the Web UI of the original platform has its own).
 
 ---
 
@@ -136,6 +156,8 @@ pip install -r requirements.txt
 ```
 
 ### 2. Launch the Web UI
+
+This is the dashboard of the original platform. (The compressor has a page of its own, started with `puffinzip web` - see [In the browser](#in-the-browser) above.)
 
 ```bash
 # Windows

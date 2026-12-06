@@ -167,6 +167,23 @@ def test_balanced_scoring_gives_every_sample_the_same_weight(tmp_path):
     assert history["seed_bytes"] == sum(sizes) and history["history"][-1]["bytes"] == real
 
 
+def test_a_slowdown_limit_is_measured_against_the_best_starting_recipe():
+    samples = [evolve.Sample("t", text(9000, 43))]
+    seeds = [presets.get("fast"), presets.get("tiny")]
+    lines = []
+    for limit in (1.0, 1.3):
+        report = evolve.evolve(samples, seeds, minutes=5.0, max_evaluations=30, population=4, workers=1, seed=3,
+                               speed_weight=0.0, max_slowdown=limit, log=lines.append)
+        assert report["bytes"] <= report["seed_bytes"]
+        assert report["complexity"] <= report["seed_complexity"] * limit + 1e-9
+        # with the size as the only score, every entry of the history is smaller than the one before it
+        sizes = [h["bytes"] for h in report["history"]]
+        assert all(b < a for a, b in zip(sizes, sizes[1:]))
+    assert any("times the best starting recipe" in line for line in lines)
+    with pytest.raises(ValueError):
+        evolve.evolve(samples, seeds, minutes=0.01, max_slowdown=0.9, log=lambda m: None)
+
+
 def test_progress_reports_follow_the_search():
     samples = [evolve.Sample("t", text(9000, 41)), evolve.Sample("r", records(6000, 12, 42))]
     seen = []

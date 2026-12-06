@@ -630,6 +630,7 @@ class Individual:
 def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] = None, *,
            minutes: float = 10.0, max_evaluations: Optional[int] = None, population: int = 8,
            workers: Optional[int] = None, max_complexity: Optional[float] = None,
+           max_slowdown: Optional[float] = None,
            speed_weight: float = 0.0003, memory: int = codec.DEFAULT_MEMORY, seed: int = 1,
            balance: bool = False, out_dir: Optional[str] = None,
            log: Callable[[str], None] = print,
@@ -642,6 +643,11 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     starting recipe cost in time, see :func:`complexity`).  With
     ``speed_weight=0`` the score is the size alone, limited only by
     ``max_complexity``.
+
+    ``max_complexity`` is the largest cost a recipe may have (1.15 times that
+    of the costliest starting recipe if not given).  ``max_slowdown`` states
+    the limit the way a user thinks of it and takes precedence: 1.15 means
+    "at most 15 % slower than the best starting recipe is on these samples".
 
     By default "bytes" is the plain total, so samples that compress badly
     (photos, audio) dominate.  With ``balance`` every sample counts the same:
@@ -666,6 +672,8 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     if seeds is None:
         seeds = [presets.get(n) for n in DEFAULT_SEEDS]
     seeds = [R.validate(s) for s in seeds]
+    if max_slowdown is not None and not max_slowdown >= 1.0:
+        raise ValueError("max_slowdown must be 1.0 or more (1.15 allows a recipe that is 15% slower)")
     if max_complexity is None:
         max_complexity = max(complexity(s) for s in seeds) * 1.15
     workers = workers or max(1, (os.cpu_count() or 2))
@@ -673,8 +681,8 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
         workers = 1
     codec.warmup()
     total_in = sum(s.n for s in samples)
-    log(f"evolve: {len(samples)} samples, {total_in:,} bytes; {workers} worker(s); "
-        f"complexity limit {max_complexity:.0f}")
+    log(f"evolve: {len(samples)} samples, {total_in:,} bytes; {workers} worker(s)"
+        + ("" if max_slowdown is not None else f"; complexity limit {max_complexity:.0f}"))
 
     def score_of(nbytes: float, rec: Dict[str, Any]) -> float:
         return nbytes * (1.0 + speed_weight * complexity(rec))
@@ -727,6 +735,9 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     seed_best = pop[0].bytes                 # equal to seed_real, also with balanced scoring (see above)
     seed_real = pop[0].real
     seed_cost = complexity(pop[0].recipe)
+    if max_slowdown is not None:
+        max_complexity = seed_cost * max_slowdown        # (the search below reads it when it makes a recipe)
+        log(f"  complexity limit {max_complexity:.0f}: {max_slowdown:.2f} times the best starting recipe")
     best = pop[0]
 
     def versus_start(ind: Individual) -> str:

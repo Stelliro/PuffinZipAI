@@ -372,7 +372,7 @@ select, input[type="text"], input[type="number"] {
 .tile.hero { grid-column: span 2; display: flex; align-items: center; gap: 16px; }
 .tile.hero .value { font-size: 52px; line-height: 1; letter-spacing: -0.03em; }
 .tile.hero .label { font-size: 15px; color: var(--text); font-weight: 550; }
-@media (max-width: 520px) { .tile.hero { grid-column: span 1; flex-direction: column; align-items: flex-start; gap: 4px; } }
+@media (max-width: 520px) { .tile.hero { grid-column: 1 / -1; } .tile.hero .value { font-size: 44px; } }
 
 .status { display: flex; align-items: flex-start; gap: 8px; margin: 0 0 12px; }
 .model-name { white-space: nowrap; }

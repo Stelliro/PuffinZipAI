@@ -382,6 +382,12 @@ If your files are all of one kind (logs of one program, one sensor format,
 one game's save files), a recipe evolved for them will usually beat the
 general presets.
 
+The same search runs behind the *Evolve* tab of the page that `puffinzip web`
+opens in your browser ([PUFFINZIP_WEB.md](PUFFINZIP_WEB.md)): drop a few
+typical files, say how many minutes it may take, and watch a chart of the
+best size found so far. The model it finds is kept and can be chosen whenever
+you compress a file.
+
 ---
 
 ## 7. Three helpers the encoder decides about

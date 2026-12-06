@@ -24,6 +24,33 @@ One job runs at a time (the compressor uses all the cores that are useful by
 itself); further jobs wait in a queue.  The models found by the evolution
 search are kept in a folder of their own, so they survive a restart:
 ``~/.local/share/puffinzip/models`` on Linux.
+
+The interface between the page and the server
+---------------------------------------------
+Answers are JSON unless noted; an error is ``{"error": "a sentence for the
+user"}`` with a fitting status code.  ``ID`` is the id the server gave.
+
+====== ========================== ==================================================
+GET    /api/state                 everything the page shows: engine, files, jobs,
+                                  models, the other compressors, limits
+POST   /api/files?name=NAME       the body is the file itself; answers 201 and
+                                  the file's entry
+GET    /api/files/ID/download     the file (not JSON)
+DELETE /api/files/ID              remove it
+POST   /api/jobs                  ``{"kind": "compress" | "unpack" | "compare" |
+                                  "evolve", ...}``; answers 201 and the job
+GET    /api/jobs/ID               the job with its result so far and its log
+POST   /api/jobs/ID/cancel        stop it
+DELETE /api/jobs/ID               forget a job that has ended
+GET    /api/models/ID             what is inside a model
+POST   /api/models?name=NAME      the body is a recipe as JSON: add it
+GET    /api/models/ID/download    the recipe as a JSON file
+DELETE /api/models/NAME           delete one of your own models
+POST   /api/shutdown              the "Quit" button
+====== ========================== ==================================================
+
+What a job takes and gives back is documented at the functions that check
+(``App._params_...``) and run it (``App._run_...``).
 """
 from __future__ import annotations
 
@@ -1015,8 +1042,6 @@ class App:
             for model in p["start"]:
                 preset, rec = self.load_model(model)
                 seeds.append(rec if rec is not None else presets.get(preset))
-        base = max(evolve.complexity(_recipe.validate(s)) for s in
-                   (seeds if seeds is not None else [presets.get(n) for n in evolve.DEFAULT_SEEDS]))
         history: List[Dict[str, Any]] = []
         searching = [False]
 
@@ -1038,11 +1063,12 @@ class App:
             job.share(evaluations=state["evaluations"], seconds=round(state["seconds"], 1))
 
         job.begin("Measuring the starting models on your samples")
-        # speed_weight=0: the page promises the smallest result within the slowdown the user allows, so
-        # the size is all that counts and "the best so far" never gets larger
+        # The page promises the smallest result that is at most so much slower than the best built-in
+        # model: speed_weight=0 makes the size all that counts (so "the best so far" never gets larger),
+        # max_slowdown is the limit.
         report = evolve.evolve(samples, seeds, minutes=p["minutes"], max_evaluations=p.get("max_evaluations"),
                                population=p["population"], workers=p.get("workers"),
-                               max_complexity=base * p["slowdown"], speed_weight=0.0, seed=p["seed"],
+                               max_slowdown=p["slowdown"], speed_weight=0.0, seed=p["seed"],
                                memory=self.memory, log=job.say, progress=progress)
         improved = report["bytes"] < report["seed_bytes"]
         saved = None
