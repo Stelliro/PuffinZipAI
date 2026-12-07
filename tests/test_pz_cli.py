@@ -480,3 +480,61 @@ def test_a_search_is_kept_and_can_be_continued(tmp_path, capsys):
     kept.write_text(kept.read_text()[:-40])
     assert run("evolve", files, "-o", out, "--continue", "--minutes", "0.03") == 1
     assert "damaged" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not puffinzip.HAVE_NUMBA, reason="the search needs the compiled kernel")
+def test_a_search_never_trains_on_its_own_files_and_says_how_to_go_on(tmp_path, capsys, monkeypatch):
+    import shlex
+    from puffinzip import evolve
+
+    files = tmp_path / "files"
+    files.mkdir()
+    (files / "a.txt").write_bytes(text(9000, 15))
+    (files / "b.bin").write_bytes(records(7000, 12, 16))
+    out = files / "evolved"                              # (the output folder in the folder of samples)
+    kept = out / "search.json"
+    small = ("--workers", "1", "--population", "3", "--sample-kb", "8", "--minutes", "0.03")
+    assert run("evolve", files, "-o", out, "--start", "tiny", *small) == 0
+    said = capsys.readouterr().out
+    state = evolve.load_state(str(kept))
+    assert [s["name"] for s in state["samples"]] == ["a.txt", "b.bin"]
+    # how to go on: the command to give, without what a continued search keeps as it was (here --start)
+    again = [line.strip() for line in said.splitlines() if line.strip().endswith("--continue")]
+    assert len(again) == 1 and "--start" not in again[0] and "-m 0.03" in again[0]
+    if os.name != "nt":
+        # ... and that command goes on where the search stopped: what it wrote is not taken as samples
+        assert run(*(shlex.split(again[0])[3:] + ["--workers", "1"])) == 0
+        said = capsys.readouterr().out
+        assert "3 files in the output folder" in said and "continuing a search" in said and "measured again" not in said
+        more = evolve.load_state(str(kept))
+        assert more["samples"] == state["samples"] and more["evaluations"] > state["evaluations"]
+        state = more
+
+    # what does not go together, and values a saved search could not hold
+    for argv, word in ((("--continue", "--new"), "--new"), (("--continue", "--seed", "2"), "--seed"),
+                       (("--new", "--max-slowdown", "inf"), "--max-slowdown"),
+                       (("--new", "--max-slowdown", "nan"), "--max-slowdown"),
+                       (("--new", "--max-slowdown", "0.5"), "--max-slowdown"),
+                       (("--new", "--seed", str(2 ** 64)), "--seed")):
+        code, why = _refused("evolve", files, "-o", out, *argv)
+        assert code == 1 and word in why, argv
+    assert evolve.load_state(str(kept)) == state
+
+    # a search saved by another version is measured again - and the log says why
+    data = json.loads(kept.read_text())
+    data["puffinzip"] = "0.9.0"
+    kept.write_text(json.dumps(data))
+    assert run("evolve", files, "-o", out, "--continue", "--minutes", "0.03", "--workers", "1") == 0
+    said = capsys.readouterr().out
+    assert "it was saved by PuffinZip 0.9.0" in said and "other samples" not in said
+    assert "measured again on these samples first, with this version" in said
+
+    # when the search cannot be kept at the end, it does not say that it was
+    def full(state, path):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(evolve, "save_state", full)
+    assert run("evolve", files, "-o", out, "--continue", "--minutes", "0.03", "--workers", "1") == 0
+    said = capsys.readouterr().out
+    assert "could not be kept" in said and "an older state of a search is still there" in said
+    assert "The search itself is kept" not in said

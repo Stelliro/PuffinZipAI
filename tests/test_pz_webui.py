@@ -1241,6 +1241,7 @@ def test_a_search_is_kept_and_goes_on_where_it_stopped(site, monkeypatch):
     # what it found has to beat the model it saved before, too - and then takes its place
     assert tested[-1] == [("tiny", "start"), ("goes-on", "before")]
     assert res2["as_files"]["against"] == [{"name": "tiny", "kind": "start"}, {"name": "goes-on", "kind": "before"}]
+    assert res2["as_files"]["alternatives"] == 1                          # (the one model it started from)
     assert res2["saved"] == "goes-on" and res2["replaced"] and res2["model"] == "saved:goes-on"
     assert res2["kept"] == {"name": "goes-on", "generation": gens2[-1]["generation"], "evaluations": 42}
     said = _described(site, "goes-on")
@@ -1305,7 +1306,36 @@ def test_a_search_is_kept_and_goes_on_where_it_stopped(site, monkeypatch):
     _forget_searches(site)
 
 
-def test_the_kept_searches_can_be_listed_and_deleted(site):
+def _hand_made_state(**web):
+    """A small saved search, as ``evolve`` writes one (``web``: what the page keeps with it)."""
+    import random
+    from puffinzip import evolve
+    rec = recipe.validate(recipe.clone(presets.get("tiny")))
+    rng = random.Random(1).getstate()
+    state = {"format": evolve.STATE_FORMAT, "version": evolve.STATE_VERSION, "puffinzip": puffinzip.__version__,
+             "settings": {"population": 2, "speed_weight": 0.0, "max_complexity": 1000.0, "balance": False, "seed": 1,
+                          "memory": 64 << 20},
+             "samples": [{"name": "a.txt", "bytes": 1000, "digest": "0" * 32}], "input_bytes": 1000,
+             "starts": [{"id": 1, "recipe": rec, "sizes": [500]}], "weights": None, "seed_bytes": 500,
+             "seed_score": 500.0, "seed_complexity": evolve.complexity(rec), "evaluations": 1, "seconds": 1.5,
+             "generation": 0, "current": {"tried": 0, "joined": 0, "improved": False, "note": ""}, "next_id": 2,
+             "rng": [3, list(rng[1]), rng[2]], "seen": [evolve._key(rec)],
+             "population": [{"id": 1, "parents": [], "born": 0, "note": "seed tiny", "bytes": 500.0, "sizes": [500],
+                             "recipe": rec}],
+             "tree": {"1": {"parents": [], "born": 0, "note": "seed tiny", "bytes": 500}}, "flying": [],
+             "history": [{"evals": 1, "seconds": 0.0, "bytes": 500, "note": "seed tiny"}],
+             "generations": [], "extra": {"web": dict({"start": ["tiny"], "files": ["a.txt"]}, **web)}}
+    assert evolve.check_state(state)
+    return state
+
+
+def _put_search(site, name, state=None, raw=None):
+    os.makedirs(site.app.searches_dir, exist_ok=True)
+    with open(os.path.join(site.app.searches_dir, name + ".json"), "w") as fh:
+        fh.write(raw if raw is not None else json.dumps(state))
+
+
+def test_the_kept_searches_can_be_listed_and_deleted(site, monkeypatch):
     folder = site.app.searches_dir
     os.makedirs(folder, exist_ok=True)
     with open(os.path.join(folder, "damaged.json"), "w") as fh:
@@ -1315,11 +1345,65 @@ def test_the_kept_searches_can_be_listed_and_deleted(site):
     listed = site.json("GET", "/api/searches", expect=200)[1]["searches"]
     assert [k["name"] for k in listed] == ["damaged"] and listed[0]["broken"] and not listed[0]["busy"]
     assert site.state()["searches"] == listed and site.state()["folders"]["searches"] == folder
+
+    # Whatever a file holds - numbers of 400 digits, characters that count as digits, NaN - the page goes on working
+    # and lists it as broken, so that it can be deleted.
+    good = _hand_made_state()
+    huge = json.loads(json.dumps(good))
+    huge["seconds"] = 10 ** 400
+    odd = json.loads(json.dumps(good))
+    odd["tree"]["\u00b2"] = {"parents": [], "born": 0, "note": "", "bytes": 1}
+    nan = json.loads(json.dumps(good))
+    nan["extra"]["note"] = float("nan")                                  # (json writes it as NaN, and reads it)
+    for name, state in (("huge", huge), ("odd", odd), ("nan", nan)):
+        _put_search(site, name, state)
+    _put_search(site, "settings", raw='{"format": "puffinzip-search", "version": 1, "settings": {"population": 8, '
+                                      '"speed_weight": 1%s}}' % ("0" * 400))
+    # ... and what the page keeps with a search is read with the same care: a size it cannot use is not used
+    _put_search(site, "big-numbers", _hand_made_state(total_mb=10 ** 400, slowdown=10 ** 400, sample_kb=10 ** 400,
+                                                      bytes=10 ** 400, history=[{"evaluations": 1, "bytes": 2,
+                                                                                 "seconds": 10 ** 400, "note": "x"}]))
+    status, listed = site.json("GET", "/api/searches")
+    assert status == 200
+    broken = {k["name"]: k["broken"] for k in listed["searches"]}
+    assert set(broken) == {"damaged", "huge", "odd", "nan", "settings", "big-numbers"}
+    assert broken["big-numbers"] is None and all(broken[n] for n in broken if n != "big-numbers")
+    assert "what was kept with it" in broken["nan"] and "settings" in broken["settings"]
+    assert site.request("GET", "/api/state")[0] == 200
+    numbers = webui.App._web_part(evolve_state := site.app.load_search("big-numbers"))
+    assert (numbers["total_mb"], numbers["slowdown"], numbers["sample_kb"], numbers["bytes"]) == (3.0, 1.15, 256, None)
+    assert numbers["history"] == [] and evolve_state["seconds"] == 1.5
+    # a file that cannot be used for a reason nobody thought of is listed as broken as well
+    real = webui.App._web_part
+
+    def surprise(state):
+        if state["extra"]["web"].get("files") == ["surprise.txt"]:
+            raise RuntimeError("something nobody thought of")
+        return real(state)
+
+    monkeypatch.setattr(webui.App, "_web_part", staticmethod(surprise))
+    _put_search(site, "surprise", _hand_made_state(files=["surprise.txt"]))
+    status, listed = site.json("GET", "/api/searches")
+    assert status == 200 and [k["broken"] for k in listed["searches"] if k["name"] == "surprise"] == [
+        "the saved search cannot be used (RuntimeError)"]
+    assert site.request("GET", "/api/state")[0] == 200
+    monkeypatch.setattr(webui.App, "_web_part", staticmethod(real))
+    for name in ("huge", "odd", "nan", "settings", "big-numbers", "surprise"):
+        site.json("DELETE", "/api/searches/" + name, expect=200)
+
     if FAST:
         entry = site.upload("some.txt", text(3000, 5))
         status, out = site.json("POST", "/api/jobs", dict(kind="evolve", files=[entry["id"]], name="damaged",
                                                           **{"continue": True}))
         assert status == 400 and "The search damaged cannot be continued" in out["error"]
+        # a new search cannot take its name unasked; asked (new), it takes its place
+        new = dict(kind="evolve", files=[entry["id"]], name="damaged", start=["tiny"], minutes=1, max_evaluations=1,
+                   workers=1)
+        status, out = site.json("POST", "/api/jobs", new)
+        assert status == 409 and "is kept from before, but it cannot be continued (the saved search is damaged" in out["error"]
+        assert "Start a new search in its place, or give this one another name." in out["error"]
+        assert site.wait(site.start(new=True, **new)["id"], 300)["state"] == "done"
+        assert _kept(site, "damaged")["broken"] is None
     for bad in ("..", "../models/x", "a b", "-x", "x" * 41, "con"):
         assert site.request("DELETE", "/api/searches/" + quote(bad, safe=""))[0] in (400, 404)
     assert site.request("POST", "/api/searches/damaged")[0] == 405 and site.request("GET", "/api/searches/damaged")[0] == 405
@@ -1327,6 +1411,160 @@ def test_the_kept_searches_can_be_listed_and_deleted(site):
     site.json("DELETE", "/api/searches/damaged", expect=404)
     assert site.state()["searches"] == [] and os.listdir(folder) == ["notes.txt"]
     os.remove(os.path.join(folder, "notes.txt"))
+
+
+def _scripted_resume(monkeypatch, finds, keep=True):
+    """Put a search in the place of the real one, for a search that is continued with the same samples: it reports the
+    starting model as the state has it, then ``finds`` (a recipe and its content sizes) one after the other, each a
+    new best by the search's own measure.  ``keep``: whether the state it returns can be written."""
+    from puffinzip import evolve
+
+    def search(samples, resume=None, progress=None, extra=None, **_more):
+        assert resume is not None
+        start = resume["starts"][0]
+        yardstick = sum(start["sizes"])
+        base = {"evaluations": resume["evaluations"], "seconds": resume["seconds"] + 1.0,
+                "input_bytes": sum(s.n for s in samples), "generation": resume["generation"]}
+        progress(dict(base, phase="resume", same_samples=True, done=0, total=0,
+                      starts=[{"recipe": start["recipe"], "bytes": yardstick, "sizes": start["sizes"]}]))
+        for i, (rec, sizes) in enumerate(finds):
+            base["evaluations"] += 1
+            progress(dict(base, phase="search", bytes=sum(sizes), seed_bytes=yardstick, improved=True,
+                          note="change %d" % i, recipe=rec, sizes=sizes))
+        rec, sizes = finds[-1]
+        state = dict(resume, evaluations=base["evaluations"], extra=dict(resume["extra"], **(extra or {}))) if keep \
+            else {"not": float("nan")}
+        return {"recipe": rec, "bytes": sum(sizes), "seed_bytes": yardstick, "input_bytes": base["input_bytes"],
+                "evaluations": base["evaluations"], "seconds": base["seconds"], "history": [], "interrupted": False,
+                "sizes": list(sizes), "generation": resume["generation"], "state": state}
+
+    monkeypatch.setattr(evolve, "evolve", search)
+
+
+@pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
+def test_the_chart_of_a_continued_search_never_steps_up(site, monkeypatch):
+    """The chart counts what a model adds to every file; the search ranks the content alone.  So a search that is
+    continued may go on with a recipe whose total is larger than the best point of its chart: a later recipe that
+    beats that one, but not the chart, adds no point."""
+    from puffinzip import evolve
+    ids = [site.upload("steps-%d.txt" % i, text(6000, 300 + i))["id"] for i in range(2)]
+    plain = dict(kind="evolve", files=ids, name="steps", minutes=5, workers=1)
+    monkeypatch.setattr(site.app, "_as_files", _verdict([], True))
+    first = site.wait(site.start(start=["tiny"], max_evaluations=2, population=2, sample_kb=16, total_mb=0.05,
+                                 **plain)["id"], 300)
+    assert first["state"] == "done"
+    # the chart as the search kept it: the start, then a recipe that was cheap to carry
+    path = os.path.join(site.app.searches_dir, "steps.json")
+    state = evolve.load_state(path)
+    start = first["result"]["seed_bytes"]
+    assert start == sum(state["starts"][0]["sizes"])                    # (a built-in model: a file carries nothing)
+    low = start - 1000
+    state["extra"]["web"]["history"] = [{"seconds": 0.0, "evaluations": 1, "bytes": start, "note": "the start"},
+                                        {"seconds": 1.0, "evaluations": 2, "bytes": low, "note": "cheap to carry"}]
+    evolve.save_state(state, path)
+    # a recipe of its own, which every file carries: its total is above the chart's last point, below the start;
+    # then one that beats it - but not the chart
+    heavy, carry = _custom(11)
+    charge = int(round(first["result"]["files"] * carry))
+    content = low + 300 - charge
+    _scripted_resume(monkeypatch, [(heavy, [content - 100, 100]), (heavy, [content - 105, 100])], keep=False)
+    job = site.wait(site.start(max_evaluations=2, **dict(plain, **{"continue": True}))["id"], 300)
+    res = job["result"]
+    assert job["state"] == "done" and res["resumed"] and res["finished"]
+    assert [p["bytes"] for p in res["history"]] == [start, low]          # (no point above the last one)
+    assert res["bytes"] == low + 300                                    # (what this run kept, by its total)
+    # the state could not be written: the job says so and ends as it should - the search is just not kept again
+    assert res["kept"] is None and any("could not be kept" in line for line in job["log"])
+    for name in [m["name"] for m in site.state()["models"] if m["kind"] == "saved"]:
+        site.json("DELETE", "/api/models/" + name, expect=200)
+    _forget_searches(site)
+
+
+@pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
+def test_the_same_files_in_another_order_give_the_same_samples(site, monkeypatch):
+    """A search cuts its samples from the files in an order of their own: the same files, chosen in another order or
+    sent to the page once more, give the same samples - also two different files of the same name."""
+    monkeypatch.setattr(site.app, "_as_files", lambda *args: None)
+    datas = [text(17000, 400), text(17000, 401), records(17000, 12, 402)]
+    a = site.upload("a.txt", datas[0])["id"]
+    b = site.upload("b.txt", datas[1])["id"]
+    c = site.upload("a.txt", datas[2])["id"]                             # (another file with the same name)
+    plain = dict(kind="evolve", name="order", minutes=5, workers=1)
+    first = site.wait(site.start(files=[a, b, c], start=["tiny"], max_evaluations=3, population=2, sample_kb=4,
+                                 total_mb=0.05, **plain)["id"], 300)
+    assert first["state"] == "done"
+    again = [site.upload("b.txt", datas[1])["id"], site.upload("a.txt", datas[2])["id"],
+             site.upload("a.txt", datas[0])["id"]]
+    more = site.wait(site.start(files=again, max_evaluations=3, **dict(plain, **{"continue": True}))["id"], 300)
+    assert more["state"] == "done" and more["result"]["same_samples"] is True
+    assert more["result"]["samples"] == first["result"]["samples"]
+    assert more["result"]["generations"][:len(first["result"]["generations"])] == first["result"]["generations"]
+    _forget_searches(site)
+
+
+def test_a_model_is_replaced_only_while_it_is_still_the_one_the_search_saved(site):
+    """The model a search saved is replaced by a better one - but not when it was changed, or another model was put
+    under its name, while the search ran: that one is the user's."""
+    first, _c = _custom(21)
+    second, _c = _custom(22)
+    third, _c = _custom(23)
+    assert site.app.save_model("kept", first) == "kept"
+    assert site.app.save_model("kept", second, replace=True, expect=webui._digest(first)) == "kept"
+    assert _saved_recipe(site, "kept") == recipe.to_bytes(second)
+    # "kept" is no longer the model with that fingerprint: it stays, the new one gets a name of its own
+    assert site.app.save_model("kept", third, replace=True, expect=webui._digest(first)) == "kept-2"
+    assert _saved_recipe(site, "kept") == recipe.to_bytes(second) and _saved_recipe(site, "kept-2") == recipe.to_bytes(third)
+    # a model that is gone leaves its place free
+    site.json("DELETE", "/api/models/kept", expect=200)
+    assert site.app.save_model("kept", third, replace=True, expect=webui._digest(first)) == "kept"
+    for name in ("kept", "kept-2"):
+        site.json("DELETE", "/api/models/" + name, expect=200)
+
+
+@pytest.mark.skipif(not FAST, reason="the search needs the compiled kernel")
+def test_a_model_changed_during_the_last_step_of_a_search_stays(site, monkeypatch):
+    """The last step of a search - compressing the samples as files - takes a while.  If the model the search saved
+    before is replaced by the user meanwhile, the search does not overwrite it: its new model gets a name of its own."""
+    from puffinzip import evolve
+    ids = [site.upload("last-%d.txt" % i, text(6000, 500 + i))["id"] for i in range(2)]
+    plain = dict(kind="evolve", files=ids, name="last-step", minutes=5, workers=1)
+    monkeypatch.setattr(site.app, "_as_files", lambda *args: None)
+    assert site.wait(site.start(start=["tiny"], max_evaluations=2, population=2, sample_kb=16, total_mb=0.05,
+                                **plain)["id"], 300)["state"] == "done"
+    for name in [m["name"] for m in site.state()["models"] if m["kind"] == "saved"]:
+        site.json("DELETE", "/api/models/" + name, expect=200)
+    # the model this search saved before
+    own, _c = _custom(30)
+    _add_model(site, "last-step", own)
+    path = os.path.join(site.app.searches_dir, "last-step.json")
+    state = evolve.load_state(path)
+    state["extra"]["web"]["model"] = {"name": "last-step", "digest": webui._digest(own)}
+    evolve.save_state(state, path)
+
+    mine, _c = _custom(31)
+    winning = _verdict([], True)
+
+    def meanwhile(job, pairs, found, others):
+        assert [o["kind"] for o in others][-1] == "before"
+        # while the samples are compressed as files, the user deletes the model and puts a recipe of their own there
+        site.json("DELETE", "/api/models/last-step", expect=200)
+        _add_model(site, "last-step", mine)
+        return winning(job, pairs, found, others)
+
+    monkeypatch.setattr(site.app, "_as_files", meanwhile)
+    better, _c = _custom(32)
+    _scripted_resume(monkeypatch, [(better, [1000, 100])])
+    job = site.wait(site.start(max_evaluations=2, **dict(plain, **{"continue": True}))["id"], 300)
+    res = job["result"]
+    assert job["state"] == "done" and res["found"] == 1
+    assert res["saved"] == "last-step-2" and not res["replaced"]
+    assert _saved_recipe(site, "last-step") == recipe.to_bytes(mine)
+    assert _saved_recipe(site, "last-step-2") == recipe.to_bytes(better)
+    assert any("The model last-step was changed while the search ran" in line for line in job["log"])
+    assert _kept(site, "last-step")["model"] == "last-step-2"
+    for name in ("last-step", "last-step-2"):
+        site.json("DELETE", "/api/models/" + name, expect=200)
+    _forget_searches(site)
 
 
 def test_a_model_is_compared_with_automatic_beside_it(site):
@@ -1752,7 +1990,8 @@ def test_the_evolve_tab_in_a_browser(tmp_path):
         files = [os.path.join(ROOT, name) for name in ("README.md", os.path.join("docs", "HOW_IT_WORKS.md"),
                                                        os.path.join("docs", "PUFFINZIP_WEB.md"))]
         run = subprocess.run([node, os.path.join(ROOT, "tests", "pz_page_evolve.js"), link] + files,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900,
+                             env=dict(os.environ, PZ_SEARCHES=str(tmp_path / "data" / "searches")))
         out = run.stdout.decode("utf-8", "replace")
         assert run.returncode == 0 and "all checks passed" in out and "FAIL" not in out, out
     finally:

@@ -337,11 +337,16 @@ Details that keep the search honest and useful (`evolve.py`):
 * The search remembers where each member of the population came from, so it
   can show the way from a starting recipe to the best one, change by change.
 * It keeps its whole state in a small file, `search.json`: the population,
-  that family tree, the state of its random numbers and which recipes it has
-  tried - never the content of your files. `--continue` goes on from there:
-  with the same sample files exactly as if it had never been stopped, with
-  other files after it has measured its recipes on those. So a search can
-  grow from minutes to days, a piece at a time.
+  that family tree, the state of its random numbers, which recipes it has
+  tried and which ones it was measuring when it was stopped - never the
+  content of your files. `--continue` goes on from there. With the same
+  sample files (and the same version of PuffinZip) it goes on exactly where
+  it stopped, also after Ctrl-C: a recipe whose measurement was cut short is
+  measured again first. With other files it first measures its recipes on
+  those, together with the recipes it started from, which join the
+  population again - on new files a starting recipe may well beat
+  everything the search found for the old ones. So a search can grow from
+  minutes to days, a piece at a time.
 
 ### What the search found
 
@@ -391,8 +396,9 @@ You can run it on your own data:
     python -m puffinzip evolve folder_with_typical_files --minutes 30 --continue
     python -m puffinzip compress --recipe evolved/best.json somefile
 
-(the second line gives the same search 30 minutes more; `--population 16`
-lets it follow more paths at once, and needs a longer search to pay off).
+(the second line gives the same search 30 minutes more - the first one
+prints it when it ends; `--population 16` lets it follow more paths at once,
+and needs a longer search to pay off).
 
 If your files are all of one kind (logs of one program, one sensor format,
 one game's save files), a recipe evolved for them will usually beat the

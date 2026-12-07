@@ -777,6 +777,7 @@
     let points = [];
     let now = 0;
     let origin = 'the model the search started with';
+    let from = 0;                // where the time axis begins: 0, or the start of a line that begins anew
     let inside = false;          // someone is reading values off the chart: it holds still meanwhile
     let keys = false;            // ... and does so with the keyboard
     let stale = false;
@@ -787,13 +788,15 @@
     const draw = () => {
       if (!points.length || !box.isConnected) return;
       stale = false;
+      const shown = points;      // (what is drawn: new points wait until nobody reads the chart)
       const W = Math.max(320, box.clientWidth || 640);
       const H = 250;
-      const unit = unitFor(Math.max(...points.map((p) => p.bytes)));
-      const last = points[points.length - 1];
-      const first = points[0];
-      const xs = Math.max(now, last.seconds, 1);
-      const values = points.map((p) => p.bytes / unit.size);
+      const unit = unitFor(Math.max(...shown.map((p) => p.bytes)));
+      const last = shown[shown.length - 1];
+      const first = shown[0];
+      const t0 = Math.min(from, first.seconds);
+      const xs = Math.max(now, last.seconds, t0 + 1);
+      const values = shown.map((p) => p.bytes / unit.size);
       let lo = Math.min(...values);
       let hi = Math.max(...values);
       if (hi - lo < 1e-9) {
@@ -812,7 +815,7 @@
       const m = { left: 14 + 7.2 * Math.max(...ticks.map((v) => label(v).length)), right: 86, top: 14, bottom: 30 };
       const pw = W - m.left - m.right;
       const ph = H - m.top - m.bottom;
-      const X = (sec) => m.left + pw * (sec / xs);
+      const X = (sec) => m.left + pw * ((sec - t0) / (xs - t0));
       const Y = (b) => m.top + ph * (1 - (b / unit.size - lo) / (hi - lo));
       const g = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, height: H, 'aria-hidden': 'true' });
       for (const v of ticks) {
@@ -820,12 +823,14 @@
         g.append(svg('line', { class: v === lo ? 'axis' : 'grid', x1: m.left, x2: m.left + pw, y1: y, y2: y }),
           svg('text', { class: 'tick', x: m.left - 8, y: y + 4, 'text-anchor': 'end', text: label(v) }));
       }
-      const ts = timeStep(xs);
-      for (let sec = 0; sec <= xs + 1e-9; sec += ts) {
-        g.append(svg('text', { class: 'tick', x: X(sec), y: H - 8, 'text-anchor': sec === 0 ? 'start' : 'middle', text: clock(sec) }));
+      const ts = timeStep(xs - t0);
+      // (the axis begins with its first tick; a tick close after it would sit on its label)
+      for (let sec = t0, next = (Math.floor(t0 / ts + 1e-9) + 1) * ts; sec <= xs + 1e-9; sec = next, next += ts) {
+        if (sec > t0 && sec - t0 < ts / 2) continue;
+        g.append(svg('text', { class: 'tick', x: X(sec), y: H - 8, 'text-anchor': sec === t0 ? 'start' : 'middle', text: clock(sec) }));
       }
       let d = 'M' + X(first.seconds).toFixed(1) + ' ' + Y(first.bytes).toFixed(1);
-      for (let i = 1; i < points.length; i += 1) d += 'H' + X(points[i].seconds).toFixed(1) + 'V' + Y(points[i].bytes).toFixed(1);
+      for (let i = 1; i < shown.length; i += 1) d += 'H' + X(shown[i].seconds).toFixed(1) + 'V' + Y(shown[i].bytes).toFixed(1);
       d += 'H' + X(xs).toFixed(1);
       const cross = svg('line', { class: 'cross', y1: m.top, y2: m.top + ph, visibility: 'hidden' });
       const dot = svg('circle', { class: 'dot', r: 5, visibility: 'hidden' });
@@ -838,8 +843,8 @@
         dot.setAttribute('visibility', on ? 'visible' : 'hidden');
       };
       point = (i) => {
-        at = Math.max(0, Math.min(points.length - 1, i));
-        const p = points[at];
+        at = Math.max(0, Math.min(shown.length - 1, i));
+        const p = shown[at];
         cross.setAttribute('x1', X(p.seconds));
         cross.setAttribute('x2', X(p.seconds));
         dot.setAttribute('cx', X(p.seconds));
@@ -849,14 +854,14 @@
         showTip(r.left + X(p.seconds), r.top + Y(p.bytes), {
           value: num(p.bytes) + ' bytes', name: 'best model so far', accent: true,
           more: 'after ' + clock(p.seconds) + ' · ' + num(p.evaluations) + ' recipes tried · ' +
-            (at ? pct(100 * (1 - p.bytes / first.bytes), 2) + ' smaller than at the start' : origin),
+            (at ? pct(100 * (1 - p.bytes / first.bytes), 2) + ' smaller than at the start' + (t0 ? ' of this line' : '') : origin),
         });
       };
       const hit = svg('rect', { class: 'hit', x: m.left, y: m.top, width: pw + m.right, height: ph });
       hit.addEventListener('pointermove', (e) => {
-        const sec = ((e.clientX - box.getBoundingClientRect().left - m.left) / pw) * xs;
+        const sec = t0 + ((e.clientX - box.getBoundingClientRect().left - m.left) / pw) * (xs - t0);
         let nearest = 0;
-        for (let i = 1; i < points.length; i += 1) if (points[i].seconds <= sec) nearest = i;   // the step in force at that time
+        for (let i = 1; i < shown.length; i += 1) if (shown[i].seconds <= sec) nearest = i;   // the step in force at that time
         inside = true;
         point(nearest);
       });
@@ -864,8 +869,8 @@
       g.append(hit);
       box.replaceChildren(g);
       box.setAttribute('aria-label', 'Line chart. Size of the samples with the best model so far: ' + num(last.bytes) + ' bytes after ' +
-        clock(xs) + ', down from ' + num(first.bytes) + ' bytes at the start. The arrow keys step through the improvements; ' +
-        'the same numbers are in the table view.');
+        clock(xs) + ', down from ' + num(first.bytes) + ' bytes ' + (t0 ? 'where the line begins, after ' + clock(t0) : 'at the start') +
+        '. The arrow keys step through the improvements; the same numbers are in the table view.');
     };
 
     const leave = () => {
@@ -887,10 +892,11 @@
       if (points.length && box.matches(':focus-visible')) { inside = true; keys = true; point(points.length - 1); }
     });
     box.addEventListener('blur', leave);
-    box.update = (newPoints, newNow, newOrigin) => {
+    box.update = (newPoints, newNow, newOrigin, newFrom) => {
       points = newPoints;
       now = newNow;
       if (newOrigin) origin = newOrigin;
+      from = newFrom || 0;
       if (inside) stale = true; else draw();
     };
     box._draw = () => { if (!inside) draw(); };
@@ -928,14 +934,15 @@
     const draw = () => {
       if (rows.length < 2 || !box.isConnected) return;
       stale = false;
+      const shown = rows;        // (what is drawn: new generations wait until nobody reads the chart)
       const W = Math.max(320, box.clientWidth || 640);
       const H = 250;
-      const unit = unitFor(Math.max(...rows.map((r) => r.worst)));
-      const first = rows[0].generation;
-      const last = rows[rows.length - 1];
+      const unit = unitFor(Math.max(...shown.map((r) => r.worst)));
+      const first = shown[0].generation;
+      const last = shown[shown.length - 1];
       const span = Math.max(1, last.generation - first);
-      let lo = Math.min(...rows.map((r) => r.best)) / unit.size;
-      let hi = Math.max(...rows.map((r) => r.worst)) / unit.size;
+      let lo = Math.min(...shown.map((r) => r.best)) / unit.size;
+      let hi = Math.max(...shown.map((r) => r.worst)) / unit.size;
       if (hi - lo < 1e-9) {
         const pad = unit.size === 1 ? Math.max(1, Math.round(hi * 0.005)) : Math.max(0.01, hi * 0.005);
         hi += pad;
@@ -964,8 +971,8 @@
       for (let gen = Math.ceil(first / gs) * gs; gen <= last.generation + 1e-9; gen += gs) {
         g.append(svg('text', { class: 'tick', x: X(gen), y: H - 8, 'text-anchor': gen === first ? 'start' : 'middle', text: String(gen) }));
       }
-      const line = (key) => rows.map((r, i) => (i ? 'L' : 'M') + X(r.generation).toFixed(1) + ' ' + Y(r[key]).toFixed(1)).join('');
-      const band = line('worst') + rows.slice().reverse().map((r) => 'L' + X(r.generation).toFixed(1) + ' ' + Y(r.best).toFixed(1)).join('') + 'Z';
+      const line = (key) => shown.map((r, i) => (i ? 'L' : 'M') + X(r.generation).toFixed(1) + ' ' + Y(r[key]).toFixed(1)).join('');
+      const band = line('worst') + shown.slice().reverse().map((r) => 'L' + X(r.generation).toFixed(1) + ' ' + Y(r.best).toFixed(1)).join('') + 'Z';
       // the two labels at the end must not sit on each other
       let yBest = Y(last.best) + 4;
       let yMean = Y(last.mean) + 4;
@@ -988,8 +995,8 @@
         dot.setAttribute('visibility', on ? 'visible' : 'hidden');
       };
       point = (i) => {
-        at = Math.max(0, Math.min(rows.length - 1, i));
-        const r = rows[at];
+        at = Math.max(0, Math.min(shown.length - 1, i));
+        const r = shown[at];
         cross.setAttribute('x1', X(r.generation));
         cross.setAttribute('x2', X(r.generation));
         dot.setAttribute('cx', X(r.generation));
@@ -1006,8 +1013,8 @@
       hit.addEventListener('pointermove', (e) => {
         const gen = first + ((e.clientX - box.getBoundingClientRect().left - m.left) / pw) * span;
         let nearest = 0;
-        for (let i = 1; i < rows.length; i += 1) {
-          if (Math.abs(rows[i].generation - gen) < Math.abs(rows[nearest].generation - gen)) nearest = i;
+        for (let i = 1; i < shown.length; i += 1) {
+          if (Math.abs(shown[i].generation - gen) < Math.abs(shown[nearest].generation - gen)) nearest = i;
         }
         inside = true;
         point(nearest);
@@ -1015,9 +1022,10 @@
       hit.addEventListener('pointerleave', () => { if (!keys) leave(); });
       g.append(hit);
       box.replaceChildren(g);
-      const change = last.best < rows[0].best ? 'down from ' + num(rows[0].best) + ' bytes'
-        : last.best > rows[0].best ? 'up from ' + num(rows[0].best) + ' bytes' : 'as many as';
-      box.setAttribute('aria-label', 'Line chart of the population over ' + rows.length + ' generations. The best recipe needs ' +
+      const change = last.best < shown[0].best ? 'down from ' + num(shown[0].best) + ' bytes'
+        : last.best > shown[0].best ? 'up from ' + num(shown[0].best) + ' bytes' : 'as many as';
+      box.setAttribute('aria-label', 'Line chart of the population from generation ' + first + ' to generation ' + last.generation +
+        (shown.length < span + 1 ? ' (of a long search, older generations are thinned out)' : '') + '. The best recipe needs ' +
         num(last.best) + ' bytes for the content of the samples in generation ' + last.generation + ', ' + change + ' in generation ' +
         first + '; the average of the population is ' + num(last.mean) + ' bytes. The arrow keys step through the generations; the same ' +
         'numbers are in the table view.');
@@ -1364,7 +1372,8 @@
       }))));
     }
     select.replaceChildren(...out);
-    select.value = [...select.options].some((o) => o.value === keep && !o.disabled) ? keep : '';
+    // (a search that is running is disabled here - and stays chosen if it was: it is the one being continued)
+    select.value = [...select.options].some((o) => o.value === keep) ? keep : '';
   }
 
   /** The kept search that "What to do" says to continue, or null for a new search. */
@@ -1397,6 +1406,7 @@
       chooseWhat();
       if (!S.sel.evolve.length) say('Choose the sample files – the same ones to go on exactly where the search stopped – and continue the search.', 'info');
     }
+    (S.sel.evolve.length ? what : $('evolve-drop')).focus({ preventScroll: true });
     what.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
@@ -1426,6 +1436,7 @@
     $('evolve-name').value = freeName(m.name + '-more');
     render();
     say('The search will start from your model “' + m.name + '” and train it further on the sample files you choose here.', 'info');
+    start.focus({ preventScroll: true });
     start.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
@@ -1438,6 +1449,7 @@
     $('compare-auto').checked = true;
     render();
     if (!S.sel.compare.length) say('Choose the files to test “' + m.name + '” on, then start the comparison.', 'info');
+    $(S.sel.compare.length ? 'compare-go' : 'compare-drop').focus();
   }
 
   async function deleteSearch(k, event) {
@@ -1501,7 +1513,10 @@
     }
     const P = el._parts;
     const points = res.history;
-    const best = points[points.length - 1].bytes;
+    // The chart is the best so far and never steps up.  At the end, if the best recipes could not be put to the test
+    // as files, the result is the recipe this run has kept (after a continued search that may be one with a
+    // larger total than the chart's last point: the chart also holds what the search found before).
+    const best = res.finished && !(res.as_files) && res.bytes ? res.bytes : points[points.length - 1].bytes;
     const seed = res.seed_bytes || points[0].bytes;
     const gain = 100 * (1 - best / seed);
     const now = Math.max(res.seconds || 0, points[points.length - 1].seconds);
@@ -1514,7 +1529,8 @@
     const whyNot = res.unchecked === 'failed' ? 'that last step failed (see the log of the search)'
       : 'the search was stopped before that last step had finished';
 
-    const kept = res.finished && res.kept && !active(job) ? res.kept : null;
+    const keptNow = res.kept ? keptSearch(res.kept.name) : null;     // (it may have been deleted since, or be running)
+    const kept = res.finished && res.kept && !active(job) && keptNow && !keptNow.busy ? res.kept : null;
     put(P.head, [!!res.finished, res.saved, res.replaced, res.model, res.stopped_early, res.cost, best, seed, res.carried, res.found, Y, real,
       res.unchecked, kept], () => {
       if (!res.finished) {
@@ -1582,7 +1598,7 @@
           'compressor does for a whole file.') + speed + where + early)];
     });
 
-    put(P.tiles, [!!res.finished, best, seed, res.extra, res.evaluations, res.input_bytes, Y, real, res.saved], () => h('div', { class: 'tiles' },
+    put(P.tiles, [!!res.finished, best, seed, res.extra, res.bytes, res.evaluations, res.input_bytes, Y, real, res.saved], () => h('div', { class: 'tiles' },
       real ? [
         tile(res.saved ? 'With your new model' : 'With the best recipe found', bytes(real.bytes), num(real.bytes) + ' bytes: your samples as compressed files'),
         tile(R.label, bytes(real.seed_bytes), [R.sub, exactly(real.seed_bytes)].filter(Boolean).join(' · ')),
@@ -1590,7 +1606,7 @@
           num(Math.abs(real.seed_bytes - real.bytes)) + (real.bytes < real.seed_bytes ? ' bytes saved' : ' bytes more')),
       ] : [
         tile(res.finished ? 'Best model found' : 'Best model so far', bytes(best), num(best) + ' bytes for all samples' +
-          (res.extra ? ', ' + num(res.extra) + ' of them the model itself' : '')),
+          (res.extra && res.bytes === best ? ', ' + num(res.extra) + ' of them the model itself' : '')),
         tile(Y.label, bytes(seed), [res.seed_name, exactly(seed)].filter(Boolean).join(' · ')),
         tile(res.finished ? 'Improvement' : 'Improvement so far', pct(gain, 2), gain > 0 ? num(seed - best) + ' bytes saved' +
           (res.finished ? '' : ' – checked on whole files at the end') : 'none yet'),
@@ -1600,15 +1616,19 @@
     const unit = unitFor(Math.max(...points.map((p) => p.bytes)));
     const asTable = !!S.table.evolve;
     if (force) P.fig._key = null;
-    put(P.fig, [asTable, unit.name, asTable ? points : null], () => figure('evolve',
+    const anew = res.resumed && res.same_samples === false
+      ? ' This search worked on other samples before (other files, or another version of PuffinZip): its recipes were measured ' +
+        'again on these first, so the line begins anew here.' : '';
+    put(P.fig, [asTable, unit.name, asTable ? points : null, anew], () => figure('evolve',
       'The search’s own measure: the samples with the best recipe so far',
       'in ' + unit.name + ', counting what a model of your own adds to every file – lower is better; along the bottom the time ' +
       'since the start (minutes:seconds)',
       () => P.plot, () => historyTable(points),
       'The line steps down each time a changed recipe makes the content of the samples smaller – counting the bytes that a model ' +
       'of your own adds to every file it compresses. Most changes do not help and leave no trace here. This is the search’s own ' +
-      'measure; at the end its best recipes are put to the test by compressing your samples as files, and only that decides.'));
-    if (!asTable) P.plot.update(points, now, Y.short);
+      'measure; at the end its best recipes are put to the test by compressing your samples as files, and only that decides.' + anew));
+    // (a search that went on with other samples begins its line anew: the time axis begins there)
+    if (!asTable) P.plot.update(points, now, Y.short, res.resumed && res.same_samples === false ? points[0].seconds : 0);
 
     // the population, generation by generation
     const gens = res.generations || [];
@@ -1624,7 +1644,9 @@
         'A new recipe joins the population when it beats its worst member, which then leaves. The line of the best recipe ' +
         'steps down whenever a generation brings a new best; the band shows how far apart the population is. These are the ' +
         'sizes the search goes by: the content of your samples, without what a model of your own adds to every file it compresses ' +
-        '(a few hundred bytes; the chart above and the result count that).'));
+        '(a few hundred bytes; the chart above and the result count that).' +
+        (gens.length < gens[gens.length - 1].generation - gens[0].generation + 1
+          ? ' Of a long search, older generations are thinned out: not every one of them is shown.' : '')));
       if (!gTable) P.genPlot.update(gens);
     } else {
       put(P.gens, null, () => null);
@@ -1977,11 +1999,16 @@
     if (!Number.isInteger(seed) || seed < 0) { say('The random seed must be a whole number, 0 or larger.'); return; }
     const start = $('evolve-start').value;
     const body = { files: S.sel.evolve, name, minutes, seed, population, slowdown: 1 + slowdown / 100, start: start ? [start] : [] };
-    if (keptSearch(name)) {
+    const there = ((S.state && S.state.searches) || []).find((k) => k.name === name);
+    if (there) {
       await keyReleased(event);                    // (a key that is still down would answer the question by itself)
-      if (!confirm('A search called "' + name + '" is kept from before. Start a new search in its place? The kept search is then ' +
-        'replaced (a model it saved stays). Choose Cancel to keep it: you can continue it under "What to do", or give the new ' +
-        'search another name.')) return;
+      if (!confirm(there.broken
+        ? 'A search called "' + name + '" is kept from before, but it cannot be continued (' + there.broken + '). Start a new ' +
+          'search in its place? The kept search is then replaced (a model it saved stays). Choose Cancel to keep it, or give ' +
+          'the new search another name.'
+        : 'A search called "' + name + '" is kept from before. Start a new search in its place? The kept search is then ' +
+          'replaced (a model it saved stays). Choose Cancel to keep it: you can continue it under "What to do", or give the new ' +
+          'search another name.')) return;
       body.new = true;
     }
     startJob('evolve', body);

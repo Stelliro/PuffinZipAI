@@ -632,6 +632,7 @@ MAX_STATE_BYTES = 32 << 20           # a larger file is not a saved search
 MAX_KEPT_GENERATIONS = 2000          # of a very long search, every other old generation is forgotten
 SEEN_LIMIT = 250000                  # recipes a search remembers having tried; it forgets the oldest
 _HEX16 = frozenset("0123456789abcdef")
+_BIG = 2 ** 53                       # no count or size in a saved search is larger (a float holds it exactly)
 
 
 class StateError(ValueError):
@@ -727,16 +728,29 @@ def check_state(state: Any) -> Dict[str, Any]:
     A state is data that was written to a file and may come back damaged, cut
     short or edited, so nothing in it is trusted: every recipe is validated
     like one from a file, every number is checked for its kind and range.
-    Raises :class:`StateError` with a sentence for the user.
+    Raises :class:`StateError` with a sentence for the user - and no other
+    error, whatever the data holds: a program that lists saved searches
+    relies on that.
     """
+    try:
+        return _check_state(state)
+    except StateError:
+        raise
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError, OverflowError, RecursionError) as exc:
+        raise StateError("the saved search is damaged (%s)" % (str(exc)[:200] or type(exc).__name__))
+
+
+def _check_state(state: Any) -> Dict[str, Any]:
     def bad(what: str) -> None:
         raise StateError("the saved search is damaged: " + what)
 
-    def whole(v: Any, lo: int = 0, hi: Optional[int] = None) -> bool:
-        return isinstance(v, int) and not isinstance(v, bool) and v >= lo and (hi is None or v <= hi)
+    def whole(v: Any, lo: int = 0, hi: int = _BIG) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
 
-    def number(v: Any, lo: float = 0.0) -> bool:
-        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= lo
+    def number(v: Any, lo: float = 0.0, hi: float = float(_BIG)) -> bool:
+        # (a whole number is compared as it is: math.isfinite cannot take one of 400 digits)
+        return (not isinstance(v, bool) and (isinstance(v, int) or isinstance(v, float) and math.isfinite(v))
+                and lo <= v <= hi)
 
     def text(v: Any, most: int = 4000) -> bool:
         return isinstance(v, str) and len(v) <= most
@@ -785,7 +799,7 @@ def check_state(state: Any) -> Dict[str, Any]:
     if "weights" not in state or weights is not None and not (isinstance(weights, list) and len(weights) == n
                                                                and all(number(w) and w > 0 for w in weights)):
         bad("the weights of its samples")
-    if not (whole(state.get("seed_bytes")) and number(state.get("seed_score"))
+    if not (whole(state.get("seed_bytes"), 1) and number(state.get("seed_score")) and state["seed_score"] > 0
             and number(state.get("seed_complexity")) and state["seed_complexity"] > 0
             and whole(state.get("evaluations")) and number(state.get("seconds")) and whole(state.get("generation"))
             and whole(state.get("next_id"), 1) and whole(state.get("input_bytes"))):
@@ -797,6 +811,7 @@ def check_state(state: Any) -> Dict[str, Any]:
     rng = state.get("rng")
     if not (isinstance(rng, list) and len(rng) == 3 and rng[0] == 3 and isinstance(rng[1], list)
             and len(rng[1]) == 625 and all(whole(v, 0, 0xFFFFFFFF) for v in rng[1]) and rng[1][624] <= 624
+            and (rng[1][0] & 0x80000000 or any(rng[1][1:624]))       # (all zero: it would give 0 for ever)
             and (rng[2] is None or (isinstance(rng[2], float) and math.isfinite(rng[2])))):
         bad("its random numbers")
     seen = state.get("seen")
@@ -819,12 +834,23 @@ def check_state(state: Any) -> Dict[str, Any]:
         bad("its family tree")
     tree: Dict[str, Dict[str, Any]] = {}
     for k, v in tree_in.items():
-        if not (isinstance(k, str) and k.isdigit() and len(k) <= 18 and int(k) >= 1 and isinstance(v, dict)
+        if not (isinstance(k, str) and k.isascii() and k.isdigit() and len(k) <= 16 and int(k) >= 1 and isinstance(v, dict)
                 and parents(v.get("parents"), int(k)) and whole(v.get("born")) and text(v.get("note"))
                 and (v.get("bytes") is None or whole(v.get("bytes")))):
             bad("its family tree")
-        tree[str(int(k))] = {"parents": list(v["parents"]), "born": v["born"], "note": v["note"], "bytes": v["bytes"]}
-    top = max([m["id"] for m in population] + [e["id"] for e in starts] + [int(k) for k in tree])
+        tree[str(int(k))] = {"parents": list(v["parents"]), "born": v["born"], "note": v["note"], "bytes": v.get("bytes")}
+    # the recipes that were being measured when the state was made (a state from before they were kept has none)
+    fly_in = state.get("flying", [])
+    if not (isinstance(fly_in, list) and len(fly_in) <= 4096 and all(
+            isinstance(f, dict) and whole(f.get("id"), 1) and parents(f.get("parents"), f["id"]) and text(f.get("note"))
+            for f in fly_in)):
+        bad("the recipes it was measuring")
+    flying = [{"id": f["id"], "parents": list(f["parents"]), "note": f["note"], "recipe": recipe(f.get("recipe"))}
+              for f in sorted(fly_in, key=lambda f: f["id"])]
+    if len({f["id"] for f in flying} | {m["id"] for m in population}) != len(flying) + len(population):
+        bad("the numbering of its recipes")
+    top = max([m["id"] for m in population] + [e["id"] for e in starts] + [int(k) for k in tree]
+              + [f["id"] for f in flying])
     if state["next_id"] <= top:
         bad("the numbering of its recipes")
 
@@ -852,7 +878,11 @@ def check_state(state: Any) -> Dict[str, Any]:
     generations = rows("generations", ("generation", "evaluations", "bytes", "worst", "members", "tried", "joined"),
                        ("seconds", "mean"), ("improved",))
     extra = state.get("extra", {})
-    if not isinstance(extra, dict):
+    try:                                 # plain data that can be written again (json reads NaN; it is not written)
+        extra = json.loads(json.dumps(extra, allow_nan=False)) if isinstance(extra, dict) else None
+    except (TypeError, ValueError, RecursionError):
+        extra = None
+    if extra is None:
         bad("what was kept with it")
     return {
         "format": STATE_FORMAT, "version": STATE_VERSION, "puffinzip": str(state.get("puffinzip", ""))[:40],
@@ -867,7 +897,8 @@ def check_state(state: Any) -> Dict[str, Any]:
         "seconds": float(state["seconds"]), "generation": state["generation"],
         "current": {"tried": cur["tried"], "joined": cur["joined"], "improved": cur["improved"], "note": cur["note"]},
         "next_id": state["next_id"], "rng": [3, list(rng[1]), rng[2]], "seen": list(seen),
-        "population": population, "tree": tree, "history": history, "generations": generations, "extra": extra,
+        "population": population, "tree": tree, "flying": flying, "history": history, "generations": generations,
+        "extra": extra,
     }
 
 
@@ -946,12 +977,17 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     (``population``, if given, makes the population larger or smaller from
     here on).  With the samples the state was made on - and the same
     ``memory`` and program version - a search with one worker continues
-    exactly as if it had never stopped.  (A search remembers the last
+    exactly as if it had never stopped, also when it was stopped in the
+    middle of measuring a recipe (Ctrl-C, or Stop in the Web UI): the
+    recipes that were being measured are kept in the state (``flying``) and
+    are measured first when the search goes on.  (A search remembers the last
     ``SEEN_LIMIT`` recipes it has tried, so that it does not measure one twice;
     a search of days forgets the oldest rather than fill the memory.)  With other samples every recipe of
     the population and every starting recipe is measured again first
     (``same_samples`` in the report is ``False`` then), and the history
-    begins anew, because sizes on different samples cannot be compared.
+    begins anew, because sizes on different samples cannot be compared;
+    the starting recipes then join the population again, as in a new
+    search, so that the best of all of them on these samples go on.
 
     ``progress``, if given, is called with a dictionary after every recipe that
     has been measured - a program with a display can follow the search that
@@ -1031,7 +1067,7 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     history: List[Dict[str, Any]] = []
     generations: List[Dict[str, Any]] = []
     weights: Optional[List[float]] = None
-    t_start = time.time()
+    t_start = time.monotonic()                           # (not the wall clock: that may be set back meanwhile)
     before = kept["seconds"] if resumed else 0.0         # the time this search has worked in earlier runs
     evals = kept["evaluations"] if resumed else 0        # recipes measured by this search, in all its runs
     here = 0                                             # ... and in this run
@@ -1039,9 +1075,13 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     current = dict(kept["current"]) if resumed else {"tried": 0, "joined": 0, "improved": False, "note": ""}
     next_id = kept["next_id"] if resumed else len(seeds) + 1
     same_samples: Optional[bool] = None
+    # recipes that were made but not measured when the search was stopped: they are measured first, so that a search
+    # that is continued goes on exactly as it would have (each: number, parents, recipe, what was changed, its key)
+    waiting: List[Tuple[int, List[int], Dict[str, Any], str, str]] = [] if not resumed else [
+        (f["id"], f["parents"], f["recipe"], f["note"], _key(f["recipe"])) for f in kept["flying"]]
 
     def seconds() -> float:
-        return before + (time.time() - t_start)
+        return before + (time.monotonic() - t_start)
 
     def report(phase: str, **more: Any) -> None:
         if progress is not None:
@@ -1122,18 +1162,25 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
         history = kept["history"]
         generations = kept["generations"]
         seed_best, seed_real, seed_cost = kept["seed_score"], kept["seed_bytes"], kept["seed_complexity"]
-        same_samples = ([(d["bytes"], d["digest"]) for d in described]
-                        == [(d["bytes"], d["digest"]) for d in kept["samples"]]
-                        and cfg["memory"] == memory and kept["puffinzip"] == __version__)
+        why = []                             # why sizes measured before do not hold here, if they do not
+        if [(d["bytes"], d["digest"]) for d in described] != [(d["bytes"], d["digest"]) for d in kept["samples"]]:
+            why.append("it worked on other samples before")
+        if cfg["memory"] != memory:
+            why.append("it worked with another memory budget before (%d MiB)" % (cfg["memory"] >> 20))
+        if kept["puffinzip"] != __version__:
+            why.append("it was saved by %s" % ("PuffinZip " + kept["puffinzip"] if kept["puffinzip"]
+                                                 else "another version of PuffinZip"))
+        same_samples = not why
         log(f"  continuing a search: generation {generation}, {evals} recipes tried, "
-            f"population of {len(pop)}" + ("" if same_samples else "; it worked on other samples before"))
+            f"population of {len(pop)}" + "".join("; " + w for w in why))
         again = 0 if same_samples else len({ind.id for ind in starts + pop})
         report("resume", same_samples=same_samples, done=0, total=again)
         if not same_samples:
             # Sizes on other samples (or with another memory budget, or from another version of the program)
             # say nothing here: every recipe is measured again, the starting recipes first - they are the
             # yardstick - and the history begins anew.
-            log("  its recipes are measured again on these samples first")
+            log("  its recipes are measured again on these samples first" + ("" if why[0].startswith("it worked on other samples")
+                                                                            else ", with this version and memory budget"))
             todo = starts + [ind for ind in pop if ind.id not in {s.id for s in starts}]
             measured: List[Tuple[float, List[int]]] = []
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1165,10 +1212,15 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
                     ind.score = score_of(ind.bytes, ind.recipe)
                 first = min(starts, key=lambda x: x.score)
             seed_best, seed_real, seed_cost = first.bytes, first.real, complexity(first.recipe)
+            # the starting recipes join the population again, as in a new search: the best of everything that
+            # was measured here goes on (on these samples a starting recipe may beat the whole old population)
+            ids = {ind.id for ind in pop}
+            pop += [ind for ind in starts if ind.id not in ids]
             for ind in pop:
                 ind.bytes = weighed(ind.sizes)
                 ind.score = score_of(ind.bytes, ind.recipe)
             pop.sort(key=lambda x: x.score)
+            del pop[population:]
             members = {ind.id for ind in pop} | {ind.id for ind in starts}
             for ident, node in tree.items():
                 if ident not in members:
@@ -1177,9 +1229,9 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
                 remember(ind)
             seen.clear()
             order.clear()
-            for ind in pop + starts:
-                if _key(ind.recipe) not in seen:
-                    see(_key(ind.recipe))
+            for key in [_key(ind.recipe) for ind in pop + starts] + [job[4] for job in waiting]:
+                if key not in seen:
+                    see(key)
             history.clear()
             generations.clear()
             current = {"tried": 0, "joined": 0, "improved": False, "note": ""}
@@ -1187,8 +1239,11 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
             for ind in starts:
                 ind.bytes = weighed(ind.sizes)
                 ind.score = score_of(ind.bytes, ind.recipe)
-        if len(pop) > population:
-            del pop[population:]
+            pop.sort(key=lambda x: x.score)          # (as it was saved: the sort keeps the order of equals)
+            if population != cfg["population"]:
+                # made smaller from here on: the best stay.  (With the same setting nothing is cut, as in a search
+                # that was never stopped: there the population is cut when a new recipe joins it.)
+                del pop[population:]
         report("resume", same_samples=same_samples, done=again, total=again,
                starts=[{"recipe": ind.recipe, "bytes": ind.real, "sizes": ind.sizes} for ind in starts])
     log("  each line below is a new best score: the size, with a small penalty for slower recipes" if speed_weight > 0
@@ -1243,13 +1298,13 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     report("search", bytes=best.real, seed_bytes=seed_real, improved=True, note=best.note,
            recipe=best.recipe, sizes=best.sizes)
 
-    flying: Dict[Any, Tuple[List[int], str, int]] = {}     # a recipe being measured -> its parents, key and number
+    flying: Dict[Any, Tuple[int, List[int], Dict[str, Any], str, str]] = {}   # a recipe being measured -> as waiting
 
     def prune() -> None:
         """Keep the members, the starting recipes and their ancestors in the family tree; forget the rest."""
         # (the parents of recipes still being measured stay too: such a recipe may join the population later)
         wanted = ({p.id for p in pop} | {s.id for s in starts}
-                  | {ident for parents, _key_of_it, _ident in flying.values() for ident in parents})
+                  | {ident for job in list(flying.values()) + waiting for ident in job[1]})
         stack = list(wanted)
         while stack:
             for parent in tree.get(stack.pop(), {"parents": []})["parents"]:
@@ -1262,7 +1317,6 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     def snapshot() -> Dict[str, Any]:
         """The state of the search as plain data that owns everything it holds."""
         prune()
-        unfinished = {key for _parents, key, _ident in flying.values()}
         return {
             "format": STATE_FORMAT, "version": STATE_VERSION, "puffinzip": __version__,
             "settings": {"population": population, "speed_weight": float(speed_weight),
@@ -1275,7 +1329,10 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
             "evaluations": evals, "seconds": round(seconds(), 3), "generation": generation,
             "current": dict(current), "next_id": next_id,
             "rng": [3, list(rng.getstate()[1]), rng.getstate()[2]],
-            "seen": [key for key in order if key not in unfinished],
+            "seen": list(order),
+            # (recipes that were made and not yet measured: a search that is continued measures them first)
+            "flying": [{"id": job[0], "parents": list(job[1]), "note": job[3], "recipe": R.clone(job[2])}
+                       for job in sorted(list(flying.values()) + waiting, key=lambda job: job[0])],
             "population": [{"id": p.id, "parents": list(p.parents), "born": p.born, "note": p.note,
                             "bytes": float(p.bytes), "sizes": list(p.sizes), "recipe": R.clone(p.recipe)}
                            for p in pop],
@@ -1284,14 +1341,14 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
             "extra": dict(kept["extra"] if resumed else {}, **(extra or {})),
         }
 
-    last_kept = time.time()
+    last_kept = time.monotonic()
     keeping_failed = False
 
     def keep(state: Optional[Dict[str, Any]] = None) -> None:
         """Hand the state of the search to whoever keeps it.  A search of hours is not lost because the disk
         is full: the problem is said once, and the search goes on."""
         nonlocal last_kept, keeping_failed
-        last_kept = time.time()
+        last_kept = time.monotonic()
         if checkpoint is None and not out_dir:
             return
         try:
@@ -1353,17 +1410,21 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
     tree_limit = 2 * len(tree) + 1000        # the family tree is pruned whenever it has grown past this
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            last_log = time.time()
+            last_log = time.monotonic()
             while True:
-                now = time.time()
+                now = time.monotonic()
                 stop = now >= deadline
                 while not stop and len(flying) < workers and (max_evaluations is None
                                                               or here + len(flying) < max_evaluations):
-                    child = make_child()
-                    if child is None:
-                        break
-                    flying[pool.submit(run_one, (child[0], child[1], list(best.sizes)))] = (child[2], child[3], next_id)
-                    next_id += 1
+                    if waiting:                  # (made before the search was stopped: they come first)
+                        job = waiting.pop(0)
+                    else:
+                        child = make_child()
+                        if child is None:
+                            break
+                        job = (next_id, child[2], child[0], child[1], child[3])
+                        next_id += 1
+                    flying[pool.submit(run_one, (job[2], job[3], list(best.sizes)))] = job
                 if not flying:
                     break
                 done = [f for f in flying if f.done()]
@@ -1372,7 +1433,7 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
                     continue
                 for fut in done:
                     rec, note, nbytes, sizes = fut.result()      # (raises if the search is being stopped)
-                    parents, _key_of_it, ident = flying.pop(fut)
+                    ident, parents = flying.pop(fut)[:2]
                     evals += 1
                     here += 1
                     current["tried"] += 1
@@ -1412,21 +1473,22 @@ def evolve(samples: Sequence[Sample], seeds: Optional[Sequence[Dict[str, Any]]] 
                             prune()
                             tree_limit = 2 * len(tree) + 1000
                         describe_generation(generations[-1])
-                        if time.time() - last_kept >= checkpoint_seconds:
+                        if time.monotonic() - last_kept >= checkpoint_seconds:
                             keep()
-                if time.time() - last_log > 120:
-                    last_log = time.time()
+                if time.monotonic() - last_log > 120:
+                    last_log = time.monotonic()
                     log(f"  ... generation {generation + 1}, {evals} recipes tried, best {best.real:,} bytes")
     except KeyboardInterrupt:
         # Ctrl-C (see codec.interrupt): stop searching, keep what has been found
         interrupted = True
         log("evolve: interrupted - keeping the best recipe found so far")
-    # (recipes that were still being measured count as never tried: they may be made again)
+    # (recipes that were still being measured are kept in the state as they are: a search that is continued
+    # measures them first)
     final = snapshot()
     flying.clear()
     save()
     keep(final)
-    elapsed = time.time() - t_start
+    elapsed = time.monotonic() - t_start
     log(f"evolve: finished after {elapsed / 60.0:.1f} min and {here if resumed else evals} recipes"
         + (f" ({evals} in all, generation {generation})" if resumed else "")
         + f"; best {best.real:,} bytes "

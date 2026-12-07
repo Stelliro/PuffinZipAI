@@ -368,13 +368,22 @@ def cmd_evolve(a: argparse.Namespace) -> int:
         raise SystemExit("puffinzip: the evolution search needs Numba (pip install numba)")
     if a.population is not None and not 2 <= a.population <= evolve.MAX_POPULATION:
         raise SystemExit("puffinzip: --population must be a number from 2 to %d" % evolve.MAX_POPULATION)
+    # (values a saved search could not hold are refused now, not when the search is to be continued)
+    if a.max_slowdown is not None and not (math.isfinite(a.max_slowdown) and a.max_slowdown >= 1.0):
+        raise SystemExit("puffinzip: --max-slowdown must be 1.0 or more (1.15 allows a recipe that is 15% slower)")
+    if a.seed is not None and not -(2 ** 63) <= a.seed <= 2 ** 63:
+        raise SystemExit("puffinzip: --seed must be a whole number between -2^63 and 2^63")
     kept = os.path.join(a.out, "search.json")
     state = None
     if a.resume:
-        for given, flag in ((a.start, "--start"), (a.balance, "--balance"), (a.max_slowdown is not None, "--max-slowdown")):
+        if a.new:
+            raise SystemExit("puffinzip: --continue and --new cannot be used together: go on with the kept search, "
+                             "or start a new one in its place")
+        for given, flag in ((a.start, "--start"), (a.balance, "--balance"), (a.max_slowdown is not None, "--max-slowdown"),
+                            (a.seed is not None, "--seed")):
             if given:
                 raise SystemExit(f"puffinzip: {flag} cannot be used with --continue: a search that is continued "
-                                 "keeps its recipes and its rules")
+                                 "keeps its recipes, its rules and its random numbers")
         if not os.path.exists(kept):
             raise SystemExit(f"puffinzip: there is no search to continue in {a.out} (no search.json there)")
         state = evolve.load_state(kept)
@@ -399,7 +408,17 @@ def cmd_evolve(a: argparse.Namespace) -> int:
         raise SystemExit("puffinzip: --sample-kb and --total-mb must be larger than 0")
     said = lambda m: print(m, flush=True)                       # noqa: E731
     print("loading samples ...", flush=True)
-    samples = evolve.load_samples(a.paths, sample_bytes=cut["sample_kb"] << 10,
+    # What the search writes (best.json, history.json, search.json) is never one of its samples: with the output
+    # folder inside a folder of samples it would train on its own files, and never find the same samples again.
+    from .bench import collect_files
+    out_dir = os.path.normcase(os.path.realpath(a.out))
+    every = collect_files(a.paths)
+    files = [f for f in every if not _inside(os.path.normcase(os.path.realpath(f)), out_dir)]
+    left_out = len(every) - len(files)
+    if left_out:
+        print(f"  ({left_out} file{'' if left_out == 1 else 's'} in the output folder {a.out} "
+              f"{'is' if left_out == 1 else 'are'} not used as samples)", flush=True)
+    samples = evolve.load_samples(files, sample_bytes=cut["sample_kb"] << 10,
                                   max_total=int(cut["total_mb"] * (1 << 20)), seed=cut["seed"], log=said)
 
     extra = {"samples": cut}                                    # (kept with the search, for --continue)
@@ -436,10 +455,44 @@ def cmd_evolve(a: argparse.Namespace) -> int:
     print(f"The best recipe is in {best}.  Use it with:")
     print(f"    python -m puffinzip compress --recipe {best} FILE")
     print("(the recipe is stored inside each compressed file, so nothing extra is needed to decompress)")
+    # The search is kept once more here, so that what is said below is certain (the search itself only says once
+    # that it could not save its state, and goes on).
+    try:
+        evolve.save_state(report["state"], kept)
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"The search could not be kept in {kept} ({exc}), so it cannot be continued"
+              + (": an older state of a search is still there, and --continue would go on from that one."
+                 if os.path.exists(kept) else "."))
+        return 0
+    again = ["python", "-m", "puffinzip", "evolve"] + list(a.paths) + (["-o", a.out] if a.out != "evolved" else []) \
+        + (["-m", "%g" % a.minutes] if a.minutes != 10.0 else []) + ["--continue"]
+    shown = _command_line(again)
+    if len(shown) > 300:                                         # (a long list of files)
+        shown = _command_line(["python", "-m", "puffinzip", "evolve"]) + " (the same files or folders)" \
+            + (" " + _command_line(["-o", a.out]) if a.out != "evolved" else "") + " --continue"
     print(f"The search itself is kept in {kept}: generation {report['generation']}, "
-          f"{report['evaluations']:,} recipes tried. To go on with it, give the same command again with --continue")
-    print("(with the same files it continues exactly where it stopped; with other files it trains on those).")
+          f"{report['evaluations']:,} recipes tried. To go on with it:")
+    print(f"    {shown}")
+    print("(with the same files - and the same version of PuffinZip - it continues exactly where it stopped; with "
+          "other files it trains on those).")
     return 0
+
+
+def _inside(path: str, folder: str) -> bool:
+    """Whether ``path`` is ``folder`` or lies in it (both made absolute and normal beforehand)."""
+    try:
+        return os.path.commonpath([path, folder]) == folder
+    except ValueError:                                           # (another drive, on Windows)
+        return False
+
+
+def _command_line(args: List[str]) -> str:
+    """A command as one would type it in this system's shell."""
+    if os.name == "nt":
+        import subprocess
+        return subprocess.list2cmdline(args)
+    import shlex
+    return " ".join(shlex.quote(x) for x in args)
 
 
 def cmd_show(a: argparse.Namespace) -> int:
@@ -607,12 +660,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("-o", "--out", default="evolved", help="output folder (default: %(default)s)")
     sp.add_argument("-m", "--minutes", type=float, default=10.0, help="how long to search (default: %(default)s)")
     sp.add_argument("--population", type=int, default=None, metavar="N",
-                    help="how many recipes the search keeps and breeds from (default: 8). A larger population "
-                         "follows more side paths at once and needs a longer search to pay off")
+                    help="how many recipes the search keeps and breeds from (default: 8, or as in the search that "
+                         "is continued). A larger population follows more side paths at once and needs a longer "
+                         "search to pay off")
     sp.add_argument("--continue", dest="resume", action="store_true",
                     help="go on with the search that is kept in the output folder (search.json), for --minutes "
-                         "more. With the same files it continues exactly where it stopped; with other files "
-                         "its recipes are measured on those first, and it trains on them")
+                         "more. With the same files - and the same version of PuffinZip - it continues exactly "
+                         "where it stopped, also after Ctrl-C; with other files its recipes are measured on those "
+                         "first, and it trains on them")
     sp.add_argument("--new", action="store_true",
                     help="start a new search although the output folder holds one (which is replaced)")
     sp.add_argument("--sample-kb", dest="sample_kb", type=int, default=None,
@@ -630,7 +685,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="give every sample file the same influence instead of counting total bytes")
     sp.add_argument("--seed", type=int, default=None,
                     help="number that steers the random choices (default: 1); another number makes the search "
-                         "try other things (two runs are never exactly alike: the search works against the clock)")
+                         "try other things (two runs are never exactly alike: the search works against the clock). "
+                         "Not with --continue: a search that is continued goes on with its own random numbers")
     sp.set_defaults(func=cmd_evolve)
 
     sp = sub.add_parser("show", help="print a preset or recipe in readable form")

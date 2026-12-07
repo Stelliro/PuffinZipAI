@@ -783,8 +783,10 @@ class App:
                 "models": len(rec["models"]), "complexity": round(evolve.complexity(rec), 1),
                 "embedded_bytes": len(_recipe.to_bytes(rec)) if preset is None else 0}
 
-    def save_model(self, name: str, rec: Dict[str, Any], replace: bool = False) -> str:
-        """Write ``rec`` into the models folder; returns the name used (a number is added if it is taken)."""
+    def save_model(self, name: str, rec: Dict[str, Any], replace: bool = False, expect: Optional[str] = None) -> str:
+        """Write ``rec`` into the models folder; returns the name used (a number is added if it is taken).
+        With ``replace`` the model of that name is replaced - with ``expect`` only if it is still the model with that
+        fingerprint (see ``_digest``): one that was changed or put there meanwhile is the user's, and stays."""
         if name == "auto" or name in presets.ALL_NAMES:
             raise WebError(400, "'%s' is the name of a built-in model - please choose another one." % name)
         path = self._model_path(name)
@@ -794,6 +796,12 @@ class App:
         os.makedirs(self.models_dir, exist_ok=True)
         with self._lock:
             final = name
+            if replace and expect is not None:
+                try:
+                    _preset, there = self.load_model("saved:" + name)
+                except WebError:
+                    there = None
+                replace = there is not None and _digest(there) == expect
             if not replace:
                 k = 1
                 while os.path.exists(path):
@@ -850,7 +858,9 @@ class App:
             return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
 
         def number(v: Any, lo: float = 0.0, hi: float = 1e18) -> bool:
-            return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and lo <= v <= hi
+            # (a whole number is compared as it is: math.isfinite cannot take one of 400 digits)
+            return (not isinstance(v, bool) and (isinstance(v, int) or isinstance(v, float) and math.isfinite(v))
+                    and lo <= v <= hi)
 
         def pick(key: str, fits: Callable[[Any], bool], default: Any) -> Any:
             for source in (web, cut):
@@ -918,11 +928,9 @@ class App:
             stamp = (st.st_mtime_ns, st.st_size)
             known = self._search_cache.get(name)
             if known is None or known[0] != stamp:       # (the page asks every second: read a file only once)
+                info: Dict[str, Any]
                 try:
                     state = evolve.load_state(path)
-                except evolve.StateError as exc:
-                    info: Dict[str, Any] = {"name": name, "broken": str(exc)}
-                else:
                     web = self._web_part(state)
                     info = {"name": name, "broken": None, "generation": state["generation"],
                             "evaluations": state["evaluations"], "seconds": state["seconds"],
@@ -930,6 +938,8 @@ class App:
                             "files": web["files"][:20], "start": web["start"], "slowdown": web["slowdown"],
                             "model": web["model"]["name"] if web["model"] else None,
                             "bytes": web["bytes"], "seed_bytes": web["seed_bytes"]}
+                except Exception as exc:     # (whatever is wrong with it: the page has to go on working)
+                    info = {"name": name, "broken": _unusable(exc)}
                 known = (stamp, dict(info, updated=st.st_mtime))
                 self._search_cache[name] = known
             out.append(dict(known[1], busy=self._searching(name) is not None))
@@ -943,9 +953,11 @@ class App:
         if not os.path.exists(path):
             raise WebError(404, "There is no kept search called %s." % name)
         try:
-            return evolve.load_state(path)
-        except evolve.StateError as exc:
-            raise WebError(400, "The search %s cannot be continued: %s." % (name, str(exc)[:1].lower() + str(exc)[1:]))
+            state = evolve.load_state(path)
+            self._web_part(state)
+            return state
+        except Exception as exc:             # (see kept_searches)
+            raise WebError(400, "The search %s cannot be continued: %s." % (name, _unusable(exc)))
 
     def keep_search(self, name: str, state: Dict[str, Any]) -> None:
         from . import evolve
@@ -1257,6 +1269,11 @@ class App:
                                                evolve.MAX_POPULATION))
             return params, params["files"], "Continue the search '%s'" % name
         if os.path.exists(kept) and not self._flag(body, "new", False):
+            try:
+                self._web_part(evolve.load_state(kept))
+            except Exception as exc:             # (see kept_searches)
+                raise WebError(409, "A search called %s is kept from before, but it cannot be continued (%s). Start a "
+                                    "new search in its place, or give this one another name." % (name, _unusable(exc)))
             raise WebError(409, "A search called %s is kept from before. Continue it, start a new search in its "
                                 "place, or give this one another name." % name)
         start = body.get("start", [])
@@ -1466,12 +1483,13 @@ class App:
         p = job.params
         kept = self.load_search(p["name"]) if p.get("continue") else None
         before_web = self._web_part(kept) if kept is not None else None
-        entries = [self.file(fid) for fid in p["files"]]
+        entries = _in_order([self.file(fid) for fid in p["files"]])
         whole = {os.path.basename(e.path): e for e in entries}
         job.plan(0, 4)
         job.begin("Preparing the samples", unknown=True)
         try:
-            # (a search that is continued cuts its samples as before: the same files then give the same samples)
+            # (a search that is continued cuts its samples as before: the same files - in any order, see _in_order -
+            # then give the same samples)
             samples = evolve.load_samples([e.path for e in entries], sample_bytes=p["sample_kb"] << 10,
                                           max_total=int(p["total_mb"] * (1 << 20)), seed=p["seed"])
         except ValueError:
@@ -1484,7 +1502,9 @@ class App:
             if entry is not None:
                 s.name = entry.name
             pairs.append((s, entry))
-        pairs.sort(key=lambda pair: pair[0].name)
+        # by name; samples of the same name (and size) by their content: the order may not depend on chance either
+        prints = {id(s): d["digest"] for s, d in zip(samples, evolve.describe_samples(samples))}
+        pairs.sort(key=lambda pair: (pair[0].name, pair[0].n, prints[id(pair[0])]))
         samples = [s for s, _entry in pairs]
         job.share(samples=[{"name": s.name, "size": s.n, "kind": "text" if s.text else "binary"} for s in samples],
                   input_bytes=sum(s.n for s in samples), files=round(files, 3), history=[], evaluations=0,
@@ -1545,6 +1565,11 @@ class App:
                     "sizes": list(state["sizes"]), "name": str(rec.get("name") or "the starting model")}
 
         def point(state: Dict[str, Any], total: int, note: str) -> None:
+            """A point of the chart of the best so far - only if it is lower than the last: the chart never steps
+            up.  (A search that is continued may hold a recipe with a smaller total than the one it goes on with:
+            the total counts what a model adds to every file, the search ranks the content alone.)"""
+            if history and total >= history[-1]["bytes"]:
+                return
             history.append({"seconds": round(state["seconds"], 1), "evaluations": state["evaluations"],
                             "bytes": total, "note": note[:300]})
             if len(history) > HISTORY_POINTS:            # an all-night run: keep every other old point
@@ -1613,10 +1638,8 @@ class App:
                     # starting model, as in a new search.  The chart is the best so far: it never steps up.
                     one = weigh(state)
                     best.update(one if one["total"] < ref["total"] else ref)
-                    if not history:
-                        point(state, ref["total"], "the best starting model, on these samples")
-                    if best["total"] < history[-1]["bytes"]:
-                        point(state, best["total"], "the best recipe of the search, on these samples")
+                    point(state, ref["total"], "the best starting model, on these samples")
+                    point(state, best["total"], "the best recipe of the search, on these samples")
                 job.share(seed_bytes=ref["total"], seed_extra=ref["extra"], seed_name=ref["name"],
                           history=list(history), bytes=best["total"], extra=best["extra"], carried=best["carried"])
             if state["improved"]:
@@ -1720,7 +1743,7 @@ class App:
                     as_files = {"bytes": mine["bytes"], "seed_bytes": other["bytes"], "sizes": mine["sizes"],
                                 "seed_sizes": other["sizes"], "seed_models": other["models"],
                                 "seed_name": other["name"], "versus": kind, "tested": len(found),
-                                "alternatives": len(checked["others"]),
+                                "alternatives": sum(1 for o in checked["others"] if o.get("kind") != "before"),
                                 "against": [{"name": o["name"], "kind": o.get("kind") or kind}
                                             for o in checked["others"]]}
                     if kind == "before":
@@ -1757,8 +1780,11 @@ class App:
                 said.append("The search behind it has tried %s recipes in %d generations."
                             % ("{:,}".format(report["evaluations"]), report["generation"]))
             rec["description"] = _sentences(said, _recipe.MAX_DESCRIPTION)
-            if before is not None:               # the same search's model: the better one takes its place
-                saved = self.save_model(before["name"], rec, replace=True)
+            if before is not None:               # the same search's model: the better one takes its place ...
+                saved = self.save_model(before["name"], rec, replace=True, expect=_digest(before["recipe"]))
+                if saved != before["name"]:      # ... unless it was changed while the search ran: then it stays
+                    job.say("The model %s was changed while the search ran: it stays as it is, and the new model is "
+                            "saved as %s." % (before["name"], saved))
             else:
                 saved = self.save_model(p["name"], rec)
             web["model"] = {"name": saved, "digest": _digest(rec)}
@@ -1771,7 +1797,7 @@ class App:
             # kept once more, now that it is known which model the search has saved
             try:
                 self.keep_search(p["name"], state)
-            except OSError as exc:
+            except (OSError, ValueError, TypeError) as exc:      # (a full disk; something that is not data)
                 job.say("The state of the search could not be kept (%s): it cannot be continued." % exc)
             else:
                 job.share(kept={"name": p["name"], "generation": report["generation"],
@@ -1780,7 +1806,7 @@ class App:
                   seed_extra=ref["extra"], seed_name=ref["name"], data_bytes=report["bytes"],
                   evaluations=report["evaluations"], seconds=report["seconds"],
                   stopped_early=bool(report["interrupted"]), improved=improved, saved=saved,
-                  replaced=bool(saved) and before is not None,
+                  replaced=before is not None and saved == before["name"],
                   model=("saved:" + saved) if saved else None, sizes=list(best["sizes"]), as_files=as_files,
                   unchecked=unchecked, found=len(found),
                   cost=evolve.complexity(best["recipe"]) / max(1.0, evolve.complexity(ref["recipe"])),
@@ -1865,6 +1891,33 @@ class App:
             raise codec.MemoryLimitError("none of the models to compare with fits into the memory for a model")
         return {"mine": [{"name": "recipe %d of the search" % (w + 1), "bytes": sum(sizes[w]), "sizes": sizes[w]}
                          for w in range(len(mine))], "others": rest}
+
+
+def _unusable(exc: BaseException) -> str:
+    """Why a kept search cannot be used, for a sentence: what ``evolve.check_state`` says, or the kind of error."""
+    from . import evolve
+
+    if isinstance(exc, evolve.StateError):
+        text = str(exc)
+        return text[:1].lower() + text[1:]
+    return "the saved search cannot be used (%s)" % type(exc).__name__
+
+
+def _in_order(entries: List[FileEntry]) -> List[FileEntry]:
+    """The files in an order that does not depend on how they were chosen: by name and size, and files that agree in
+    both by their content.  A search cuts its samples from the files in this order, so the same files - chosen in
+    any order, or sent to the page once more after a restart - give the same samples, and a kept search goes on
+    exactly where it stopped."""
+    ties = collections.Counter((e.name, e.size) for e in entries)
+
+    def content(path: str) -> str:
+        h = hashlib.blake2b(digest_size=16)
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        return h.hexdigest()
+
+    return sorted(entries, key=lambda e: (e.name, e.size, content(e.path) if ties[(e.name, e.size)] > 1 else ""))
 
 
 def _digest(rec: Dict[str, Any]) -> str:

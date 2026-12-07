@@ -25,7 +25,8 @@ const column = (page, n) => page.evaluate((i) => [...document.querySelectorAll('
   page.on('pageerror', (e) => problems.push('pageerror: ' + e.message));
   page.on('response', (r) => { if (r.status() >= 400) problems.push('http ' + r.status() + ': ' + r.request().method() + ' ' + new URL(r.url()).pathname); });
   const asked = [];
-  page.on('dialog', async (d) => { asked.push(d.message()); await d.accept(); });
+  let answer = true;                                             // (what a question is answered with: OK, or Cancel)
+  page.on('dialog', async (d) => { asked.push(d.message()); if (answer) await d.accept(); else await d.dismiss(); });
   await page.goto(LINK);
   await page.waitForSelector('#engine.ready', { timeout: 300000 });
   const token = await page.evaluate(() => localStorage.getItem('pz.token'));
@@ -100,10 +101,16 @@ const column = (page, n) => page.evaluate((i) => [...document.querySelectorAll('
     .every((id) => document.getElementById(id).hidden)));
   check('... keeps its population', (await page.$eval('#evolve-population', (e) => e.value)) === '4');
   check('... and the button says what it does', (await page.$eval('#evolve-go', (b) => b.textContent)) === 'Continue the search');
+  const focused = () => page.evaluate(() => document.activeElement && document.activeElement.id);
+  check('... and puts the focus there', (await focused()) === 'evolve-what', await focused());
   await page.fill('#evolve-minutes', '0.15');
   await page.click('#evolve-go');
   await page.waitForFunction(() => { const h2 = document.querySelector('#evolve-result .result-head h2'); return h2 && h2.textContent === 'The search so far (continued)'; },
     null, { timeout: 120000 });
+  // (while it runs, its choice under "What to do" is disabled - and stays chosen: it is the one being continued)
+  await page.waitForFunction(() => { const o = [...document.querySelectorAll('#evolve-what option')].find((x) => x.value === 'continue:page-test');
+    return o && o.disabled; }, null, { timeout: 60000 });
+  check('"What to do" stays on the search while it runs', (await page.$eval('#evolve-what', (s) => s.value)) === 'continue:page-test');
   await page.waitForFunction(() => { const h2 = document.querySelector('#evolve-result .result-head h2');
     return h2 && !h2.textContent.startsWith('The search so far') && !document.querySelector('#evolve-go').disabled; }, null, { timeout: 300000 });
   const more = await lastSearch();
@@ -113,6 +120,8 @@ const column = (page, n) => page.evaluate((i) => [...document.querySelectorAll('
     res.generations.length > first.result.generations.length, JSON.stringify([res.resumed, res.same_samples, res.evaluations]));
   check('... its chart of the best so far never steps up', res.history.every((p, i) => !i || p.bytes <= res.history[i - 1].bytes),
     res.history.map((p) => p.bytes).join());
+  check('... "What to do" is still on it when it has ended', (await page.$eval('#evolve-what', (s) => s.value)) === 'continue:page-test');
+  check('... and the page offers to continue it again', await page.locator('#evolve-result button', { hasText: 'Continue this search' }).count() === 1);
 
   // ---- a model of one's own on the Models tab: Train further, Benchmark
   let state = await get('/api/state');
@@ -137,6 +146,7 @@ const column = (page, n) => page.evaluate((i) => [...document.querySelectorAll('
   await named(mine.name).locator('button', { hasText: 'Benchmark' }).click();
   check('"Benchmark" opens Compare with the model, and Automatic beside it', (await page.$eval('#compare-model', (s) => s.value)) === mine.id &&
     await page.$eval('#compare-auto', (c) => c.checked));
+  check('... and puts the focus on choosing the files', (await focused()) === 'compare-drop', await focused());
   await page.setInputFiles('#panel-compare input[type=file]', FILES.slice(0, 2));
   await page.waitForFunction(() => !document.querySelector('#compare-go').disabled, null, { timeout: 60000 });
   await page.click('#compare-go');
@@ -152,6 +162,7 @@ const column = (page, n) => page.evaluate((i) => [...document.querySelectorAll('
   check('"Train further" continues the search that made the model, or starts a new one from it',
     kept ? what === 'continue:' + kept.name : what === '' && start === mine.id && (await page.$eval('#evolve-name', (e) => e.value)) === mine.name + '-more',
     what + ' / ' + start);
+  check('... and puts the focus there', (await focused()) === (kept ? 'evolve-what' : 'evolve-start'), await focused());
 
   // ---- a kept search deleted
   await page.click('#tab-models');
@@ -160,7 +171,36 @@ const column = (page, n) => page.evaluate((i) => [...document.querySelectorAll('
   await page.waitForFunction(() => !document.querySelector('#searches-list tbody'), null, { timeout: 15000 });
   check('"Delete" asks first, then the search is gone', asked.length === 1 && asked[0].startsWith('Delete the kept search "page-test"'), asked.join(' | '));
   check('... and the model stays', (await get('/api/state')).models.some((m) => m.id === mine.id));
+  await page.click('#tab-evolve');
+  check('... and the Evolve tab no longer offers to continue it', await page.locator('#evolve-result .result-head h2').count() === 1 &&
+    await page.locator('#evolve-result button', { hasText: 'Continue this search' }).count() === 0);
+  await page.click('#tab-models');
   await page.evaluate(async ([tok, n]) => fetch('/api/models/' + n, { method: 'DELETE', headers: { 'X-PuffinZip-Token': tok } }), [token, mine.name]);
+
+  // ---- a kept search that cannot be continued still has its name: a new search of that name is asked about first
+  if (process.env.PZ_SEARCHES) {
+    const fs = require('fs');
+    fs.mkdirSync(process.env.PZ_SEARCHES, { recursive: true });
+    fs.writeFileSync(require('path').join(process.env.PZ_SEARCHES, 'broken-one.json'), '{"format": "puffinzip-search", "version": 1}');
+    const row = page.locator('#searches-list tbody tr', { hasText: 'broken-one' });
+    await row.waitFor({ timeout: 15000 });
+    check('a kept search that cannot be used is listed, with "Delete" only', await row.locator('button').count() === 1 &&
+      (await row.textContent()).includes('cannot be continued'), await row.textContent());
+    await page.click('#tab-evolve');
+    await page.selectOption('#evolve-what', '');
+    await page.fill('#evolve-name', 'broken-one');
+    await page.waitForFunction(() => !document.querySelector('#evolve-go').disabled, null, { timeout: 15000 });
+    const jobs = (await get('/api/state')).jobs.length;
+    asked.length = 0;
+    answer = false;
+    await page.click('#evolve-go');
+    for (let i = 0; i < 100 && !asked.length; i += 1) await page.waitForTimeout(50);
+    answer = true;
+    check('... a new search of its name is asked about first', asked.length === 1 &&
+      asked[0].startsWith('A search called "broken-one" is kept from before, but it cannot be continued'), asked.join(' | '));
+    check('... and Cancel starts nothing', (await get('/api/state')).jobs.length === jobs);
+    await page.evaluate(async (tok) => fetch('/api/searches/broken-one', { method: 'DELETE', headers: { 'X-PuffinZip-Token': tok } }), token);
+  }
 
   check('no errors in the page and no failed requests', problems.length === 0, problems.join(' | '));
   await browser.close();

@@ -408,7 +408,12 @@ def test_a_saved_search_is_checked_before_it_is_used(tmp_path):
     def put(key, value):
         return lambda s: s.__setitem__(key, value)
 
-    bad = [drop(key) for key in good if key not in ("extra", "puffinzip")]
+    deep: list = []
+    inner = deep
+    for _ in range(50000):
+        inner.append([])
+        inner = inner[0]
+    bad = [drop(key) for key in good if key not in ("extra", "puffinzip", "flying")]
     bad += [put("format", "something-else"), put("version", 0), put("version", "1"), put("extra", []),
             put("weights", [1.0]), put("weights", [float("nan"), 1.0]), put("seen", ["xyz"]), put("seen", [1]),
             put("next_id", 1), put("evaluations", -1), put("seconds", float("inf")), put("generation", 1.5),
@@ -434,7 +439,28 @@ def test_a_saved_search_is_checked_before_it_is_used(tmp_path):
             lambda s: s["tree"].__setitem__("3", {"parents": [3], "born": 0, "note": "", "bytes": 1}),
             lambda s: s["tree"].__setitem__("3", {"parents": [], "born": 0, "note": 5, "bytes": 1}),
             lambda s: s["current"].__setitem__("tried", None),
-            lambda s: s["history"][0].__setitem__("bytes", "many")]
+            lambda s: s["history"][0].__setitem__("bytes", "many"),
+            # numbers of any size, characters that count as digits, values that would only fail later
+            put("seconds", 10 ** 400), put("evaluations", 10 ** 400), put("next_id", 2 ** 60), put("seed_bytes", 0),
+            put("seed_score", 0), put("rng", [3, [0] * 624 + [624], None]),
+            lambda s: s["settings"].__setitem__("speed_weight", 10 ** 400),
+            lambda s: s["population"][0].__setitem__("sizes", [10 ** 400] * len(s["samples"])),
+            lambda s: s["population"][0].__setitem__("bytes", -(10 ** 400)),
+            lambda s: s["generations"][0].__setitem__("mean", 10 ** 400),
+            lambda s: s["tree"].__setitem__("\u00b2", {"parents": [], "born": 0, "note": "", "bytes": 1}),
+            lambda s: s["tree"].__setitem__("\u0663", {"parents": [], "born": 0, "note": "", "bytes": 1}),
+            # what is kept with it must be plain data that can be written again
+            put("extra", {"note": float("nan")}), put("extra", {"deep": deep}),
+            # the recipes that were being measured
+            put("flying", "none"), put("flying", [{"id": 99}]),
+            lambda s: s.__setitem__("flying", [{"id": s["population"][0]["id"], "parents": [], "note": "",
+                                                "recipe": s["population"][0]["recipe"]}]),
+            lambda s: s.__setitem__("flying", [{"id": s["next_id"], "parents": [], "note": "",
+                                                "recipe": s["population"][0]["recipe"]}]),
+            lambda s: s.__setitem__("flying", [{"id": s["next_id"] - 1, "parents": [s["next_id"]], "note": "",
+                                                "recipe": s["population"][0]["recipe"]}]),
+            lambda s: s.__setitem__("flying", [{"id": s["next_id"] - 1, "parents": [], "note": "",
+                                                "recipe": {"models": []}}])]
     for number, edit in enumerate(bad):
         with pytest.raises(evolve.StateError):
             evolve.check_state(changed(edit))
@@ -446,6 +472,8 @@ def test_a_saved_search_is_checked_before_it_is_used(tmp_path):
             evolve.check_state(junk)
     with pytest.raises(evolve.StateError, match="newer version"):
         evolve.check_state(changed(put("version", evolve.STATE_VERSION + 1)))
+    # a search saved before the recipes being measured were kept has none
+    assert evolve.check_state(changed(drop("flying")))["flying"] == []
 
     # files that are not a saved search
     for name, content in (("empty", b""), ("cut", path.read_bytes()[:500]), ("text", b"hello"), ("bytes", b"\xff\xfe\x00"),
@@ -465,26 +493,101 @@ def test_a_saved_search_is_checked_before_it_is_used(tmp_path):
     assert json.dumps(state, sort_keys=True) == before
 
 
-def test_recipes_that_were_being_measured_when_a_search_was_stopped_can_be_made_again(monkeypatch):
+def test_a_search_stopped_during_a_measurement_goes_on_exactly_where_it_stopped(monkeypatch):
+    """Ctrl-C (or Stop in the Web UI) nearly always lands while a recipe is being measured: that recipe is kept in
+    the state and measured first when the search goes on, so the search is the same as one that never stopped."""
     samples = _samples()
+    whole = _found(_search(samples, max_evaluations=45))
     real = evolve.evaluate
-    calls = []
+    for stop_at in (3, 9, 15, 23, 30):                   # (1 and 2: the starting recipes, before the search begins)
+        calls = []
 
-    def stopping(rec, smp, **kw):
-        calls.append(rec)
-        if len(calls) == 9:                                                  # the search is stopped during a measurement
-            raise KeyboardInterrupt()
-        return real(rec, smp, **kw)
+        def stopping(rec, smp, **kw):
+            calls.append(rec)
+            if len(calls) == stop_at:                    # the search is stopped during this measurement
+                raise KeyboardInterrupt()
+            return real(rec, smp, **kw)
 
-    monkeypatch.setattr(evolve, "evaluate", stopping)
-    report = _search(samples, max_evaluations=40)
-    monkeypatch.setattr(evolve, "evaluate", real)
-    assert report["interrupted"] and report["evaluations"] == 8
+        monkeypatch.setattr(evolve, "evaluate", stopping)
+        first = _search(samples, max_evaluations=45)
+        monkeypatch.setattr(evolve, "evaluate", real)
+        assert first["interrupted"] and first["evaluations"] == stop_at - 1
+        state = evolve.check_state(json.loads(json.dumps(first["state"])))      # (as it is written and read again)
+        assert [recipe.to_bytes(f["recipe"]) for f in state["flying"]] == [recipe.to_bytes(calls[-1])]
+        assert state["flying"][0]["id"] == state["next_id"] - 1
+        assert all(evolve._key(rec) in state["seen"] for rec in calls)          # ... it counts as tried
+        again = _search(samples, resume=state, max_evaluations=45 - first["evaluations"], population=None)
+        assert _found(again) == whole, stop_at
+        assert again["state"]["flying"] == []
+    # stopped once more before it measured them: they are still kept
+    state = evolve.check_state(first["state"])
+    still = _search(samples, resume=state, minutes=0.0, population=None)
+    assert still["measured"] == 0 and still["state"]["flying"] == state["flying"]
+    assert _found(_search(samples, resume=still["state"], max_evaluations=45 - first["evaluations"],
+                          population=None)) == whole
+
+
+def test_a_search_with_fewer_places_than_starting_recipes_goes_on_exactly(monkeypatch):
+    """The starting recipes all stay in the population until a new recipe joins it, also if there are more of them
+    than the population has places: a search that is continued before then keeps them too."""
+    samples = _samples()
+    seeds = [presets.get(n) for n in evolve.DEFAULT_SEEDS]
+    assert len(seeds) == 4
+    for places in (2, 3):
+        kw = dict(minutes=30.0, population=places, workers=1, seed=1, speed_weight=0.0, log=lambda m: None)
+        whole = _found(evolve.evolve(samples, seeds, max_evaluations=4 + 12, **kw))
+        first = evolve.evolve(samples, seeds, max_evaluations=4, **kw)
+        assert len(first["population"]) == 4                                   # (the starting recipes, all of them)
+        for again_with in (None, places):
+            kw.update(population=again_with)
+            assert _found(evolve.evolve(samples, resume=first["state"], max_evaluations=12, **kw)) == whole
+
+
+def test_a_search_that_goes_on_with_other_samples_keeps_the_best_starting_recipe():
+    """On other samples a starting recipe may beat the whole old population: the starting recipes join it again,
+    so the search goes on from the best there is, as a new search does, and never ends worse than its start."""
+    seeds = [presets.get(n) for n in evolve.DEFAULT_SEEDS]
+    kw = dict(minutes=30.0, population=4, workers=1, seed=3, speed_weight=0.0, log=lambda m: None)
+    texts = [evolve.Sample("a", text(12000, 50)), evolve.Sample("b", text(9000, 61))]
+    tables = [evolve.Sample("c", records(8000, 12, 51)), evolve.Sample("d", records(6000, 20, 52))]
+    first = evolve.evolve(texts, seeds, max_evaluations=60, **kw)
+    kw.pop("population")
+    report = evolve.evolve(tables, resume=first["state"], max_evaluations=12, **kw)
+    assert report["same_samples"] is False
+    starts = {evolve._key(s): evolve.evaluate(s, tables)[0] for s in seeds}
+    assert report["seed_bytes"] == min(starts.values())
+    assert report["bytes"] <= report["seed_bytes"]
+    best_start = min(starts, key=starts.get)
+    members = {evolve._key(m["recipe"]): m for m in report["population"]}
+    # the best starting recipe is in the population, unless recipes that do better have pushed it out
+    assert best_start in members or all(m["bytes"] < starts[best_start] for m in report["population"])
+    for m in report["population"]:
+        assert evolve.evaluate(m["recipe"], tables)[1] == m["sizes"]
+    assert len(report["population"]) <= 4
+
+
+def test_a_clock_that_is_set_back_does_not_damage_the_search(monkeypatch):
+    """The computer's clock may be set back while a search runs (by the network time, or by hand): the time a
+    search has worked is measured with a clock that only goes forward, so its state stays valid."""
+    import time as real_time
+
+    class Clock:
+        def __init__(self):
+            self.calls = 0
+
+        def time(self):
+            self.calls += 1
+            return real_time.time() - (0.0 if self.calls == 1 else 120.0)
+
+        monotonic = staticmethod(real_time.monotonic)
+        perf_counter = staticmethod(real_time.perf_counter)
+        sleep = staticmethod(real_time.sleep)
+
+    monkeypatch.setattr(evolve, "time", Clock())
+    report = _search(_samples(), max_evaluations=10)
     state = evolve.check_state(report["state"])
-    assert evolve._key(calls[-1]) not in state["seen"]                       # ... it does not count as tried
-    assert all(evolve._key(rec) in state["seen"] for rec in calls[:8])
-    # and the search can be continued from there
-    assert _search(samples, resume=state, max_evaluations=10, population=None)["evaluations"] == 18
+    assert report["seconds"] >= 0 and state["seconds"] >= 0
+    assert all(h["seconds"] >= 0 for h in state["history"]) and all(g["seconds"] >= 0 for g in state["generations"])
 
 
 def test_a_long_search_forgets_the_oldest_recipes_it_has_tried(monkeypatch):

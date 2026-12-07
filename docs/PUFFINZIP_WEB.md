@@ -174,11 +174,14 @@ today can become a search of hours over the week.
 - **With the same files it goes on exactly where it stopped**, as if it had
   never been stopped (with the same version of PuffinZip). Choose the search
   under *Evolve → What to do* - or press *Continue this search* when it ends,
-  or *Continue* on the Models tab -, drop the same files and press *Continue
-  the search*. The charts go on, and so does the count of generations.
+  or *Continue* on the Models tab -, drop the same files (in any order) and
+  press *Continue the search*. The charts go on, and so does the count of
+  generations. That holds after *Stop* too: a recipe whose measurement was
+  cut short is measured again first.
 - **With other files it learns those.** It first measures its recipes on the
-  new samples - sizes on the old ones say nothing about the new ones - and
-  goes on from there. The charts begin anew.
+  new samples - sizes on the old ones say nothing about the new ones -, and
+  the models it started from as well, which join it again: so it never ends
+  worse than those. Then it goes on from there. The charts begin anew.
 - **What stays as it was:** the models it started from (it still has to beat
   them), *May become slower by*, the random seed, and how the samples are cut
   from your files. The minutes and the population can be changed every time.
@@ -186,9 +189,10 @@ today can become a search of hours over the week.
   model it saved before. If it does, the better model takes its place under
   the same name; if not, the old one stays. A model that you have changed or
   deleted since is left alone: a better result is then saved under a new name.
-- **A new search under the name of a kept one** asks first, and then replaces
-  the kept search (not the model that search saved). To keep both, give the
-  new search another name.
+- **A new search under the name of a kept one** asks first - also when the
+  kept one cannot be continued any more -, and then replaces the kept search
+  (not the model that search saved). To keep both, give the new search
+  another name.
 - **Train further** (Models tab, for a model of your own) continues the search
   that made the model, if it is kept. Otherwise it prepares a new search that
   starts from the model, so that the result has to beat it.
@@ -201,9 +205,11 @@ models. A long search keeps a few megabytes: it remembers the recipes it has
 tried (the last 250,000), so that it does not try one twice.
 
 On the command line it is the same: `puffinzip evolve FOLDER` keeps its search
-in `evolved/search.json` (next to `best.json`), `--continue` goes on with it,
-`--new` starts a new one in its place, and `--population N` sets the
-population.
+in `evolved/search.json` (next to `best.json`) and prints the command that
+goes on with it, the same one with `--continue`. `--new` starts a new search
+in its place, and `--population N` sets the population. Ctrl-C stops a search
+the way *Stop* does. Files in the output folder are never used as samples,
+so a search does not learn from its own results.
 
 ## Is it safe?
 
@@ -273,7 +279,7 @@ puffinzip web [--port 8765] [--no-browser] [--data-dir FOLDER] [--max-upload-mb 
 | "slow mode: Numba is missing" at the top | `pip install numba` inside the private environment, then start it again. Without Numba everything works, about a thousand times slower, and the search is switched off. |
 | A `.pz` file is refused with "more than 65536 frames" or "more than 64 different models" | No file that PuffinZip writes has that many parts, or more than one model of its own, so the file is damaged or was made to waste your computer's time and memory. If it really was joined from very many compressed files, the command line can read it: `puffinzip decompress --max-frames 0 FILE`. |
 | "Nothing better was found" after a search | That is the usual outcome for small files and short searches: the built-in models are themselves the result of long searches, and a model of your own has to earn the bytes it adds to every file. See *What a search can and cannot do*. |
-| "A search called NAME is kept from before" | You started a new search under the name of a kept one. Continue the kept search (*What to do*), let the new search take its place, or give the new one another name. |
+| "A search called NAME is kept from before" | You started a new search under the name of a kept one. Continue the kept search (*What to do*), let the new search take its place, or give the new one another name. If the message adds that the kept search cannot be continued (its file is damaged, or was written by a newer version of PuffinZip), let the new search take its place. |
 | "The search NAME cannot be continued: ..." | Its file is damaged, or was written by a newer version of PuffinZip. Delete it on the Models tab (your models are not affected) and start a new search. |
 | A folder cannot be dropped | PuffinZip compresses single files. Make one file of the folder first: `tar -cf folder.tar folder`. |
 | `puffinzip: command not found` | The private environment is not active in this terminal: `source .venv/bin/activate`. |
