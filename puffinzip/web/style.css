@@ -282,6 +282,13 @@ select, input[type="text"], input[type="number"] {
 
 .check { display: flex; gap: 8px; align-items: flex-start; }
 .check input { margin: 4px 0 0; width: 16px; height: 16px; accent-color: var(--button); flex: none; }
+.check input:disabled + span { color: var(--text-2); }
+
+/* the archive programs of a comparison */
+fieldset.programs { border: 0; padding: 0; margin: 14px 0 0; min-width: 0; max-width: 720px; }
+fieldset.programs legend { padding: 0; }
+fieldset.programs .hint { color: var(--text-2); font-size: 13px; margin: 2px 0 8px; }
+.checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px 16px; }
 
 /* ---- choosing files ----------------------------------------------------------------- */
 
@@ -451,6 +458,18 @@ figcaption { color: var(--text-2); font-size: 13px; margin-top: 10px; max-width:
 .legend .key.line.quiet { border-top: 2px dashed var(--series-quiet); }
 .legend .key.band { height: 10px; border-radius: 2px; background: var(--wash); border: 1px solid var(--axis); }
 .plot:focus-visible { outline-offset: 4px; }
+
+/* size against time: a dot per compressor */
+.plot .dot.quiet { fill: var(--series-quiet); }
+.plot .dot-label { fill: var(--text-2); font-size: 12px; }
+.plot .dot-label.ours { fill: var(--text); font-size: 13px; font-weight: 650; }
+.plot .ring { fill: none; stroke: var(--text); stroke-width: 1.5; }
+.plot .hit-dot { fill: transparent; }
+.legend .key.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--series-1); }
+.legend .key.dot.quiet { background: var(--series-quiet); }
+.pair { display: grid; gap: 6px; }
+.pair-head { font-size: 13px; font-weight: 550; color: var(--text-2); margin-top: 8px; }
+td.failed { color: var(--bad-text); }
 
 .tip {
   position: fixed;

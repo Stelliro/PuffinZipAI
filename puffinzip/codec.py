@@ -53,7 +53,13 @@ M_RECIPE = 3
 METHOD_NAMES = {M_STORED: "stored", M_FILL: "fill", M_PRESET: "model", M_RECIPE: "model+recipe"}
 
 MAX_FRAME_SIZE = 1 << 30              # original bytes per frame
-DEFAULT_BLOCK_SIZE = 64 << 20         # inputs larger than this are split into frames
+# Inputs larger than this are split into frames, which are compressed independently - on as many cores as
+# there are.  Smaller blocks would keep more cores busy, but every block starts learning from scratch: on six
+# large validation files of one kind each (C headers, Python sources, three programs, a tar of two Python
+# installations; 43 to 107 MB) 16 MiB blocks made the result 3.1 % larger on average (from 2.0 % smaller to
+# 9.0 % larger), 32 MiB blocks 2.0 %.  On mixes of unrelated files smaller blocks can win a little, because each
+# part gets the model that suits it.
+DEFAULT_BLOCK_SIZE = 64 << 20
 # Frames a decoder accepts in one stream unless the caller says otherwise.  Every frame costs the reader a
 # little time and memory before anything is decoded, and an empty frame is only a few bytes long: without a
 # limit, a small hostile file could claim millions of them.  The encoder never writes more than this.
@@ -172,6 +178,8 @@ def _frame_header(method: int, check_code: int, n: int, crc: int, *, filt: int =
 
 
 _STOP = np.zeros(1, np.int64)           # see interrupt()
+_STOP_LOCK = threading.Lock()
+_LIVE_FLAGS: Dict[int, np.ndarray] = {}  # the stop flag of every kernel run in progress
 
 
 def interrupt(stop: bool = True) -> None:
@@ -187,7 +195,13 @@ def interrupt(stop: bool = True) -> None:
     The command line uses this for Ctrl-C; a program with a "Cancel" button
     can call it from another thread.
     """
-    _STOP[0] = 1 if stop else 0
+    with _STOP_LOCK:
+        _STOP[0] = 1 if stop else 0
+        if stop:
+            # Every run has a flag of its own (so that one run can also be stopped alone, see
+            # _FrameEncoder); this reaches all of them.
+            for flag in _LIVE_FLAGS.values():
+                flag[0] = 1
 
 
 class _FrameMeter:
@@ -242,7 +256,7 @@ class Meter:
     """Lets another thread see how far a ``compress_file`` or ``decompress_file`` call has got.
 
     The ``progress`` callback of those functions fires when a whole frame is
-    finished, and a frame holds up to 64 MiB - a minute of work or more.  A
+    finished, and a frame holds up to 64 MiB (by default) - a minute of work or more.  A
     meter looks *into* the frames that are being worked on (the kernel notes
     its position every 2048 bytes), so it can be asked at any moment::
 
@@ -293,23 +307,34 @@ class Meter:
 
 
 def _run(mode: int, src: np.ndarray, n: int, dst: np.ndarray, comp: _recipe.Compiled,
-         clen: int, dcap: int, fm: Optional[_FrameMeter] = None, skip: int = 0) -> int:
+         clen: int, dcap: int, fm: Optional[_FrameMeter] = None, skip: int = 0,
+         flag: Optional[np.ndarray] = None) -> int:
+    """Run the kernel once.  ``flag``: this run's stop flag (a new one if ``None``); setting
+    ``flag[0]`` from another thread stops just this run, :func:`interrupt` stops all of them."""
     P = comp.P
     P[kernel.P_CLEN] = clen
     P[kernel.P_DCAP] = dcap
     P[kernel.P_POS] = P[kernel.P_START]
+    if flag is None:
+        flag = np.zeros(1, np.int64)
+    with _STOP_LOCK:
+        if _STOP[0]:
+            flag[0] = 1
+        _LIVE_FLAGS[id(flag)] = flag
     if fm is not None:
         fm.watch(P, skip, n - skip)
     try:
         if _jit.HAVE_NUMBA:
-            result = int(kernel.cm_run(mode, src, n, dst, P, *comp.args, _STOP))
+            result = int(kernel.cm_run(mode, src, n, dst, P, *comp.args, flag))
         else:
             # Pure-Python reference path: memoryviews hand out plain Python integers,
             # so the arithmetic is exact and identical to the compiled kernel.
             args = tuple(memoryview(a) for a in comp.args)
             result = int(kernel.cm_run(mode, memoryview(src), n, memoryview(dst), memoryview(P), *args,
-                                       memoryview(_STOP)))
+                                       memoryview(flag)))
     finally:
+        with _STOP_LOCK:
+            _LIVE_FLAGS.pop(id(flag), None)
         if fm is not None:
             fm.unwatch(P)
     if result == -2:
@@ -338,12 +363,12 @@ _SNAPSHOTS: "OrderedDict[Any, Tuple[np.ndarray, ...]]" = OrderedDict()
 
 
 def _instantiate(key: Any, rec: Dict[str, Any], n: int, shrink: int, primer_id: int,
-                 reclen: int) -> Tuple[_recipe.Compiled, np.ndarray, int]:
+                 reclen: int, flag: Optional[np.ndarray] = None) -> Tuple[_recipe.Compiled, np.ndarray, int]:
     """Fresh model state for ``n`` data bytes, already trained on the primer if one is used.
 
     Training on the primer is deterministic, so its result can be cached and
     copied instead of recomputed (``key`` identifies the recipe; ``None``
-    disables the cache).
+    disables the cache).  ``flag``: see :func:`_run`.
     """
     prim = primer.get(primer_id)
     skip = int(prim.size)
@@ -368,7 +393,7 @@ def _instantiate(key: Any, rec: Dict[str, Any], n: int, shrink: int, primer_id: 
             for a, saved in zip(comp.state(), snap):
                 a[...] = saved
         else:
-            _run(0, prim, skip, np.zeros(1, np.uint8), comp, 0, 0)       # learn only: nothing is coded
+            _run(0, prim, skip, np.zeros(1, np.uint8), comp, 0, 0, flag=flag)    # learn only: nothing is coded
             if ck is not None:
                 saved_state = tuple(a.copy() for a in comp.state())
                 with _SNAP_LOCK:
@@ -380,14 +405,15 @@ def _instantiate(key: Any, rec: Dict[str, Any], n: int, shrink: int, primer_id: 
 
 
 def _model_encode(arr: np.ndarray, n: int, key: Any, rec: Dict[str, Any], shrink: int, dcap: int,
-                  primer_id: int = 0, reclen: int = 0, fm: Optional[_FrameMeter] = None) -> Optional[bytes]:
-    """Run the kernel; ``None`` if the result would not fit into ``dcap`` bytes."""
+                  primer_id: int = 0, reclen: int = 0, fm: Optional[_FrameMeter] = None,
+                  flag: Optional[np.ndarray] = None) -> Optional[bytes]:
+    """Run the kernel; ``None`` if the result would not fit into ``dcap`` bytes.  ``flag``: see :func:`_run`."""
     if dcap <= 0:
         return None
-    comp, prim, skip = _instantiate(key, rec, n, shrink, primer_id, reclen)
+    comp, prim, skip = _instantiate(key, rec, n, shrink, primer_id, reclen, flag)
     src = arr if skip == 0 else np.concatenate((prim, arr[:n]))
     dst = np.zeros(dcap, np.uint8)
-    used = _run(0, src, n + skip, dst, comp, 0, dcap, fm, skip)
+    used = _run(0, src, n + skip, dst, comp, 0, dcap, fm, skip, flag)
     if used < 0:
         return None
     return dst[:used].tobytes()
@@ -516,11 +542,36 @@ def _candidate_presets(n: int, text: bool, effort: int, family: Optional[str] = 
 _Config = Tuple[Optional[int], Dict[str, Any], bool, int, int]
 
 
+class _Ahead:
+    """A kernel run started before the choice in :meth:`_FrameEncoder.run` asks for it."""
+
+    __slots__ = ("future", "flag", "speculative", "amount")
+
+    def __init__(self, future: Any, flag: np.ndarray, speculative: bool, amount: int) -> None:
+        self.future = future
+        self.flag = flag                  # setting flag[0] stops the run (it is not needed after all)
+        self.speculative = speculative    # a guess: the choice may never ask for it
+        self.amount = amount              # bytes it codes (for the progress meter)
+
+
 class _FrameEncoder:
-    """Finds a good configuration for one block of data and codes it."""
+    """Finds a good configuration for one block of data and codes it.
+
+    Choosing means trying: several models are run on a sample of the data (or,
+    for a small input, on all of it), and the smallest result decides.  With
+    ``par`` > 1 those runs are started *ahead* on ``par`` threads, side by side,
+    while the choice itself stays the same code, which asks for one result after
+    the other.  An answer that was worked out ahead was computed without the size
+    limit that the choice would have given the run (a limit only lets a run give
+    up early, when it can no longer win), and the limit is applied afterwards.
+    That gives exactly the same answer, so the output does not depend on the
+    number of threads.  The final run of the configuration that will most likely
+    be chosen is started at once as well; if the choice ends elsewhere, that run
+    is stopped and the right one is made.
+    """
 
     def __init__(self, arr: np.ndarray, n: int, crc: int, check: int, opts: _Options, with_len: bool,
-                 stored_total: int, fm: Optional[_FrameMeter] = None):
+                 stored_total: int, fm: Optional[_FrameMeter] = None, par: int = 1):
         self.arr = arr
         self.n = n
         self.crc = crc
@@ -531,6 +582,10 @@ class _FrameEncoder:
         self.fm = fm                               # progress is reported here, if anyone is watching
         self.best: Optional[bytes] = None          # smallest complete frame found so far
         self._filtered: Optional[np.ndarray] = None
+        # (threads only help the compiled kernel, which runs without holding the GIL)
+        self.par = max(1, int(par)) if _jit.HAVE_NUMBA else 1
+        self._pool: Optional[ThreadPoolExecutor] = None
+        self._ahead: Dict[Any, _Ahead] = {}
 
     def source(self, x86: bool) -> np.ndarray:
         if not x86:
@@ -551,8 +606,108 @@ class _FrameEncoder:
         if self.fm is not None:
             self.fm.tick(amount)
 
+    # ---- runs started ahead ---------------------------------------------------------------
+
+    def _full_key(self, cfg: _Config) -> Any:
+        pid, _rec, x86, prim, reclen = cfg
+        return ("full", self.opts.key(pid), x86, prim, reclen)
+
+    def _sample_key(self, cfg: _Config, tag: Any, prim: int) -> Any:
+        pid, _rec, _x86_, _prim, reclen = cfg
+        return ("sample", self.opts.key(pid), reclen, tag, prim)
+
+    def _free(self) -> int:
+        """Threads not busy with a run that was started ahead and is not finished yet."""
+        return self.par - sum(1 for a in self._ahead.values() if not a.future.done())
+
+    def _start(self, key: Any, work: Callable[..., Any], args: Tuple[Any, ...], amount: int,
+               speculative: bool) -> None:
+        if self._pool is None or key in self._ahead:
+            return
+        flag = np.zeros(1, np.int64)
+        if speculative and self.fm is not None:
+            self.fm.plan(amount)                  # not part of the plan: the choice may never need it
+        self._ahead[key] = _Ahead(self._pool.submit(work, *args, flag), flag, speculative, amount)
+
+    def _take(self, key: Any) -> Optional[_Ahead]:
+        return self._ahead.pop(key, None)
+
+    def _settle(self, ahead: _Ahead) -> None:
+        """The choice has used the result of ``ahead`` in place of a run of its own."""
+        if ahead.speculative:
+            self._tick(ahead.amount)              # it stands for a planned run, which is therefore done
+
+    def _discard(self, ahead: _Ahead) -> None:
+        """Stop a run started ahead whose result is not needed."""
+        ahead.flag[0] = 1
+        if ahead.future.cancel():
+            self._tick(ahead.amount)              # it never started; a started one counts itself when it ends
+
+    def _drop(self, keep: Any = None) -> None:
+        """Stop and forget every run started ahead (except ``keep``): none of them will be needed.
+
+        Waits until they have stopped (within a few thousand bytes each), so that the run that comes next
+        never shares the memory with them: no more than ``par`` models are in memory at once.
+        """
+        dropped = []
+        for key in list(self._ahead):
+            if key != keep:
+                ahead = self._ahead.pop(key)
+                self._discard(ahead)
+                dropped.append(ahead.future)
+        for fut in dropped:
+            if not fut.cancelled():
+                fut.exception()                   # (waits; what a stopped run raised does not matter)
+
+    def ahead_full(self, cfgs: List[_Config], speculative: bool = False) -> None:
+        """Start coding everything with each of ``cfgs`` (see :meth:`full`)."""
+        for cfg in cfgs:
+            pid, rec, x86, prim, reclen = cfg
+            if speculative and self._free() <= 0:
+                return
+            shrink = _pick_shrink(rec, self.n + primer.length(prim), self.opts.memory)
+            if shrink is None:
+                continue                          # full() turns it down without a run
+            # the most room the run could ever be given (no frame found yet)
+            dcap = min(self.n, self.stored_total - 1 - len(self.header(cfg, shrink, self.n)))
+            self._start(self._full_key(cfg), self._work_full, (cfg, self.source(x86), shrink, dcap),
+                        self.n, speculative)
+
+    def _work_full(self, cfg: _Config, src: np.ndarray, shrink: int, dcap: int, flag: np.ndarray) -> Optional[bytes]:
+        pid, rec, _x86_, prim, reclen = cfg
+        try:
+            return _model_encode(src, self.n, self.opts.key(pid), rec, shrink, dcap, prim, reclen, self.fm, flag)
+        finally:
+            self._tick(self.n)
+
+    def ahead_sampled(self, items: List[Tuple[_Config, np.ndarray, Any, int]], speculative: bool = False) -> None:
+        """Start the sample runs ``(cfg, sample, tag, prim)`` (see :meth:`sampled`)."""
+        for cfg, samp, tag, prim in items:
+            if speculative and self._free() <= 0:
+                return
+            sn = int(samp.size)
+            shrink = _pick_shrink(cfg[1], sn + primer.length(prim), self.opts.memory)
+            if shrink is None:
+                continue
+            self._start(self._sample_key(cfg, tag, prim), self._work_sample, (cfg, samp, prim, shrink),
+                        sn, speculative)
+
+    def _work_sample(self, cfg: _Config, samp: np.ndarray, prim: int, shrink: int,
+                     flag: np.ndarray) -> Optional[int]:
+        pid, rec, _x86_, _prim, reclen = cfg
+        sn = int(samp.size)
+        try:
+            payload = _model_encode(samp, sn, self.opts.key(pid) if prim else None, rec, shrink, sn,
+                                    prim, reclen, self.fm, flag)
+            return len(payload) if payload is not None else None
+        finally:
+            self._tick(sn)
+
+    # ---- the runs the choice asks for -------------------------------------------------------
+
     def full(self, cfg: _Config) -> bool:
         """Code everything with ``cfg``; keep the frame if it is the smallest so far."""
+        ahead = self._take(self._full_key(cfg))
         try:
             pid, rec, x86, prim, reclen = cfg
             shrink = _pick_shrink(rec, self.n + primer.length(prim), self.opts.memory)
@@ -560,8 +715,14 @@ class _FrameEncoder:
                 return False
             limit = (len(self.best) if self.best is not None else self.stored_total) - 1
             dcap = min(self.n, limit - len(self.header(cfg, shrink, self.n)))
-            payload = _model_encode(self.source(x86), self.n, self.opts.key(pid), rec, shrink, dcap, prim, reclen,
-                                    self.fm)
+            if ahead is not None:
+                payload = ahead.future.result()
+                self._settle(ahead)
+                if dcap <= 0 or payload is None or len(payload) > dcap:
+                    payload = None                # what a run with the limit ``dcap`` would have said
+            else:
+                payload = _model_encode(self.source(x86), self.n, self.opts.key(pid), rec, shrink, dcap, prim,
+                                        reclen, self.fm)
             if payload is None:
                 return False
             frame = self.header(cfg, shrink, len(payload)) + payload
@@ -570,25 +731,34 @@ class _FrameEncoder:
             self.best = frame
             return True
         finally:
-            self._tick(self.n)
+            if ahead is None:
+                self._tick(self.n)
 
-    def sampled(self, cfg: _Config, samp: np.ndarray, cap: int, prim: int = 0) -> Optional[int]:
+    def sampled(self, cfg: _Config, samp: np.ndarray, cap: int, prim: int = 0, tag: Any = None) -> Optional[int]:
         """Payload size of ``cfg`` on a sample, or ``None`` if above ``cap``.
 
         Samples are coded without the primer unless ``prim`` says otherwise
-        (the primer in ``cfg`` is what the final run will use).
+        (the primer in ``cfg`` is what the final run will use).  ``tag`` names
+        the sample, so that a run started ahead on it can be found.
         """
         pid, rec, _x86_, _prim, reclen = cfg
         sn = int(samp.size)
+        ahead = self._take(self._sample_key(cfg, tag, prim)) if tag is not None else None
         try:
             shrink = _pick_shrink(rec, sn + primer.length(prim), self.opts.memory)
             if shrink is None:
                 return None
+            if ahead is not None:
+                size = ahead.future.result()
+                self._settle(ahead)
+                room = min(sn, cap)
+                return size if (room > 0 and size is not None and size <= room) else None
             payload = _model_encode(samp, sn, self.opts.key(pid) if prim else None, rec, shrink, min(sn, cap),
                                     prim, reclen, self.fm)
             return len(payload) if payload is not None else None
         finally:
-            self._tick(sn)
+            if ahead is None:
+                self._tick(sn)
 
     def candidates(self, text: bool, total: int) -> List[Tuple[Optional[int], Dict[str, Any]]]:
         """The models to try, all of which fit into the memory budget."""
@@ -624,6 +794,17 @@ class _FrameEncoder:
         return cands
 
     def run(self) -> Optional[bytes]:
+        if self.par <= 1:
+            return self._choose()
+        self._pool = ThreadPoolExecutor(max_workers=self.par)
+        try:
+            return self._choose()
+        finally:
+            self._drop()
+            self._pool.shutdown(wait=True)        # (stopped runs end within milliseconds)
+            self._pool = None
+
+    def _choose(self) -> Optional[bytes]:
         o = self.opts
         n = self.n
         arr = self.arr
@@ -657,21 +838,31 @@ class _FrameEncoder:
             if self.fm is not None:
                 self.fm.plan(n * (len(cands) + (1 if toggle_x86 else 0) + len(rec_cands) * len(cands)
                                   + (1 if small and retry_plain else 0)))
+            first = [(pid, rec, want_x86, prim, reclen) for pid, rec in cands]
+            self.ahead_full(first)
+            # threads to spare: guess that the first candidate stays the best and start its next step
+            if toggle_x86:
+                self.ahead_full([(first[0][0], first[0][1], not want_x86, prim, reclen)], speculative=True)
+            elif small and retry_plain and not rec_cands:
+                self.ahead_full([(first[0][0], first[0][1], want_x86, 0, reclen)], speculative=True)
             cur: Optional[_Config] = None
-            for pid, rec in cands:
-                cfg = (pid, rec, want_x86, prim, reclen)
+            for cfg in first:
                 if self.full(cfg) or cur is None:
                     cur = cfg
             if toggle_x86:
                 cfg = (cur[0], cur[1], not cur[2], cur[3], cur[4])
+                self.ahead_full([cfg])
                 if self.full(cfg):
                     cur = cfg
             for r in rec_cands:
-                for cfg in with_records(cur, r):
+                cfgs = with_records(cur, r)
+                self.ahead_full(cfgs)
+                for cfg in cfgs:
                     if self.full(cfg):
                         cur = cfg
             if small and retry_plain:
                 cfg = (cur[0], cur[1], cur[2], 0, cur[4])
+                self.ahead_full([cfg])
                 if self.full(cfg):
                     cur = cfg
             return self.best
@@ -691,42 +882,64 @@ class _FrameEncoder:
         if self.fm is not None:
             trials = len(cands) + (1 if toggle_x86 else 0) + (len(cands) if rec_cands else 0)
             self.fm.plan(trials * (best_score - 1) + (2 * min(n, PRIMER_TRIAL) if retry_plain else 0) + n)
-        for pid, rec in cands:
-            cfg = (pid, rec, want_x86, prim, reclen)
-            sc = self.sampled(cfg, samp(want_x86), best_score - 1)
+
+        def heads(cfg: _Config) -> List[Tuple[_Config, np.ndarray, Any, int]]:
+            # the two primer trials below: the start of the input without and with the primer
+            head = self.source(cfg[2])[:min(n, PRIMER_TRIAL)]
+            return [(cfg, head, ("head", cfg[2]), 0), (cfg, head, ("head", cfg[2]), cfg[3])]
+
+        first = [(pid, rec, want_x86, prim, reclen) for pid, rec in cands]
+        self.ahead_sampled([(cfg, samp(want_x86), ("sample", want_x86), 0) for cfg in first])
+        # threads to spare: guess that the first candidate wins and start its final run (and, when
+        # nothing else can change the choice, its primer trials) right away
+        self.ahead_full([best_cfg], speculative=True)
+        if retry_plain and not toggle_x86 and not rec_cands:
+            self.ahead_sampled(heads(best_cfg), speculative=True)
+        for cfg in first:
+            sc = self.sampled(cfg, samp(want_x86), best_score - 1, tag=("sample", want_x86))
             if sc is not None:
                 best_cfg, best_score = cfg, sc
         if toggle_x86:
             cfg = (best_cfg[0], best_cfg[1], not best_cfg[2], best_cfg[3], best_cfg[4])
-            sc = self.sampled(cfg, samp(cfg[2]), best_score - 1)
+            self.ahead_sampled([(cfg, samp(cfg[2]), ("sample", cfg[2]), 0)])
+            sc = self.sampled(cfg, samp(cfg[2]), best_score - 1, tag=("sample", cfg[2]))
             if sc is not None:
                 best_cfg, best_score = cfg, sc
         if rec_cands:
-            for cfg in with_records(best_cfg, rec_cands[0]):
-                sc = self.sampled(cfg, samp(cfg[2]), int(best_score * RECORD_GAIN))
+            cfgs = with_records(best_cfg, rec_cands[0])
+            self.ahead_sampled([(cfg, samp(cfg[2]), ("sample", cfg[2]), 0) for cfg in cfgs])
+            for cfg in cfgs:
+                sc = self.sampled(cfg, samp(cfg[2]), int(best_score * RECORD_GAIN), tag=("sample", cfg[2]))
                 if sc is not None:
                     best_cfg, best_score = cfg, sc
         if retry_plain:
             # The primer is text and source code; on other kinds of data it can cost space.  Its effect is
             # concentrated at the start, so the first part of the input shows whether it pays.
-            head = self.source(best_cfg[2])[:min(n, PRIMER_TRIAL)]
-            plain = self.sampled(best_cfg, head, int(head.size))
+            (_c, head, tag, _p), second = heads(best_cfg)
+            self.ahead_sampled([(_c, head, tag, _p), second])
+            plain = self.sampled(best_cfg, head, int(head.size), tag=tag)
             if plain is None:
-                self._tick(int(head.size))             # the second trial is not needed
-            elif self.sampled(best_cfg, head, plain - 1, prim=best_cfg[3]) is None:
+                ahead = self._take(self._sample_key(best_cfg, tag, best_cfg[3]))
+                if ahead is None:
+                    self._tick(int(head.size))         # the second trial is not needed
+                else:
+                    self._discard(ahead)
+            elif self.sampled(best_cfg, head, plain - 1, prim=best_cfg[3], tag=tag) is None:
                 best_cfg = (best_cfg[0], best_cfg[1], best_cfg[2], 0, best_cfg[4])
+        self._drop(keep=self._full_key(best_cfg))      # guesses that missed: stop them now
         self.full(best_cfg)
         return self.best
 
 
-def _encode_frame(data, opts: _Options, with_len: bool, fm: Optional[_FrameMeter] = None) -> bytes:
-    frame = _frame_for(data, opts, with_len, fm)
+def _encode_frame(data, opts: _Options, with_len: bool, fm: Optional[_FrameMeter] = None, par: int = 1) -> bytes:
+    """One frame for ``data``; ``par`` threads may work on it (the result is the same with any number)."""
+    frame = _frame_for(data, opts, with_len, fm, par)
     if fm is not None:
         fm.close()
     return frame
 
 
-def _frame_for(data, opts: _Options, with_len: bool, fm: Optional[_FrameMeter]) -> bytes:
+def _frame_for(data, opts: _Options, with_len: bool, fm: Optional[_FrameMeter], par: int = 1) -> bytes:
     n = len(data)
     if n > MAX_FRAME_SIZE:
         raise ValueError("frame too large")
@@ -742,7 +955,7 @@ def _frame_for(data, opts: _Options, with_len: bool, fm: Optional[_FrameMeter]) 
 
     stored_hdr = _frame_header(M_STORED, check, n, crc, payload_len=n if with_len else None)
     arr = np.array(view)                      # private, writable copy for the kernel
-    frame = _FrameEncoder(arr, n, crc, check, opts, with_len, len(stored_hdr) + n, fm).run()
+    frame = _FrameEncoder(arr, n, crc, check, opts, with_len, len(stored_hdr) + n, fm, par).run()
     return frame if frame is not None else stored_hdr + bytes(data)
 
 
@@ -1052,7 +1265,10 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
         default output differs between the two kernels.
     block_size : larger inputs are split into independent frames of this size
         (64 MiB by default).  Bigger blocks compress better because the model
-        keeps what it has learned; smaller blocks let more threads work at once.
+        keeps what it has learned; smaller blocks let more threads work at
+        once (16 MiB blocks made large files of one kind about 3 % larger).
+        The block size is part of the result: the same input and options give
+        the same bytes on any computer, with any number of threads.
         An input may be split into at most 65,536 frames (``ValueError``
         otherwise): that is what a decoder accepts by default.
     memory : model memory (bytes) the encoder may use per frame; the decoder
@@ -1062,7 +1278,11 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
         you asked for cannot fit.  ``decompress`` accepts frames of up to
         2 GiB by default, so pass it a matching ``memory_limit`` if you allow
         more than that here.
-    threads : frames are compressed in parallel when more than one is given.
+    threads : how many threads may work at the same time.  They compress
+        several frames at once, and they run the trials that choose the model
+        side by side (and start the final run early), which also makes a
+        single frame faster.  Each thread may use up to ``memory``.  The output
+        is exactly the same for any number of threads.
     """
     mv = memoryview(data)
     if mv.ndim != 1 or mv.itemsize != 1:
@@ -1071,13 +1291,16 @@ def compress(data, preset: Union[str, int, None] = "auto", *, recipe: Optional[D
         raise ValueError("block_size must be between 4096 and %d" % MAX_FRAME_SIZE)
     opts = _Options(preset, recipe, effort, checksum, memory, filter, records, primer)
     n = len(mv)
+    threads = max(1, int(threads)) if _jit.HAVE_NUMBA else 1
     if n <= block_size:
-        return _encode_frame(mv, opts, False)
+        return _encode_frame(mv, opts, False, None, threads)
     _too_many_blocks(n, block_size)
     blocks = [mv[i:i + block_size] for i in range(0, n, block_size)]
-    if threads > 1 and _jit.HAVE_NUMBA:
-        with ThreadPoolExecutor(max_workers=min(threads, len(blocks))) as pool:
-            frames = list(pool.map(lambda b: _encode_frame(b, opts, True), blocks))
+    if threads > 1:
+        workers = min(threads, len(blocks))
+        par = threads // workers                  # threads left over help inside each frame
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            frames = list(pool.map(lambda b: _encode_frame(b, opts, True, None, par), blocks))
     else:
         frames = [_encode_frame(b, opts, True) for b in blocks]
     return b"".join(frames)
@@ -1177,21 +1400,20 @@ def compress_file(src: str, dst: str, preset: Union[str, int, None] = "auto", *,
     _too_many_blocks(total, block_size)
     done = 0
     written = 0
-    workers = max(1, threads if _jit.HAVE_NUMBA else 1)
+    workers = max(1, int(threads)) if _jit.HAVE_NUMBA else 1
     if meter is not None:
         meter._begin(total)
     with open(src, "rb") as fin, open(dst, "wb") as fout:
         if total <= block_size:
             # one frame: exactly the bytes compress() would return for this content
             data = fin.read()
-            if meter is None:
-                frame = _encode_frame(data, opts, False)
-            else:
-                frame = _encode_frame(data, opts, False, meter._frame(len(data)))
+            frame = _encode_frame(data, opts, False, None if meter is None else meter._frame(len(data)), workers)
             fout.write(frame)
             if progress:
                 progress(total, total)
             return total, len(frame)
+        blocks = -(-total // block_size)
+        par = workers // min(workers, blocks)     # threads left over help inside each frame
         with ThreadPoolExecutor(max_workers=workers) as pool:
             pending = []
 
@@ -1210,10 +1432,8 @@ def compress_file(src: str, dst: str, preset: Union[str, int, None] = "auto", *,
                 block = fin.read(block_size)
                 if not block:
                     break
-                if meter is None:
-                    job = pool.submit(_encode_frame, block, opts, True)
-                else:
-                    job = pool.submit(_encode_frame, block, opts, True, meter._frame(len(block)))
+                job = pool.submit(_encode_frame, block, opts, True,
+                                  None if meter is None else meter._frame(len(block)), par)
                 pending.append((len(block), job))
                 drain(workers - 1 if workers > 1 else 0)
             drain(0)

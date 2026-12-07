@@ -48,7 +48,7 @@ as the engine is ready.
 |-----|-------------------|
 | **Compress** | Drop one file. You get a `.pz` file to download, the size before and after, and a chart of what gzip, bzip2 and xz (and zstd and brotli, if their Python packages are installed) make of the same file. With *Check the result* ticked - the default - the file is only offered after it has been unpacked again and compared with the original. |
 | **Unpack** | Drop a `.pz` file and download the original. The page shows what is inside the file before you start. |
-| **Compare** | Drop several files. Every compressor runs on every file at its strongest setting; you get a table with all sizes in bytes and a chart of the totals. Each PuffinZip result is unpacked and compared with the original before it counts. Under *Model* you can choose another model than *Automatic* - one of your own, for example; then *Automatic* is measured beside it (unless you untick that), so you see at once whether your model pays off. |
+| **Compare** | Drop several files. Every compressor runs on every file at its strongest setting, packing and unpacking; you get a table with all sizes in bytes and the time each took, a chart of the total sizes, and a chart of size against time (*Size and speed*), once for packing and once for unpacking. Every result is unpacked and compared with the original before it counts. Under *Archive programs* you can add the strongest compressors there are as separate programs - 7-Zip, zpaq, lrzip, bzip3 and zstd's long-range mode - if they are installed (see *The archive programs* below). Under *Model* you can choose another model than *Automatic* - one of your own, for example; then *Automatic* is measured beside it (unless you untick that), so you see at once whether your model pays off. |
 | **Evolve** | Drop a handful of files of the kind you want to compress, say how many minutes the search may take, and start it. Under *What to do* you start a new search or continue one that is kept from before; *Population* is how many recipes the search keeps and breeds from (8 unless you change it). One chart shows the size of your samples with the best recipe found so far, a second one the population generation by generation: its best recipe, its average, and the range from its best to its worst. Below them are the population itself and the way from a starting model to the best recipe, change by change. At the end the best recipes are put to the test: your samples are compressed as files, with each of them and with what you would use otherwise (*Automatic* and the built-in models). Only a recipe that beats all of those is saved under the name you gave; then it can be chosen under *Compress → Options → Model*. The search itself is kept too: *Continue this search* goes on with it, see *Continuing a search* below. |
 | **Models** | The built-in models and your own: what each is for, how fast it is on your computer, and what is inside it. Models can be saved as a file, deleted, and added from a file (for example `best.json` written by `puffinzip evolve`). *Benchmark* measures a model on files of your choice, with *Automatic* beside it; *Train further* lets the search go on from a model of your own. Below the models are the searches that can be continued, to continue or to delete. |
 | **Files** | Everything the page currently keeps - what you gave it and what it made - to download or remove. |
@@ -98,14 +98,63 @@ value.
   *Compare → Options → Model*.
 - **Speed.** PuffinZip handles roughly half a megabyte per second on one
   processor core (the small models `fast` and `tiny` about three times as
-  much), and unpacking takes as long as compressing. The page measures the
-  speed of your computer when it starts and uses it for the "this will take
-  about ..." estimates. The others are faster: when compressing, gzip and
-  bzip2 20 to 30 times and xz about 5 times (brotli at its strongest setting
-  hardly at all); when unpacking, all of them by a factor of about a hundred
-  to a thousand, because PuffinZip has to make every prediction a second time
-  (measured on a 4 MB text file, see [RESULTS.md](RESULTS.md)). The smaller
-  file is paid for with time.
+  much), and unpacking takes as long as compressing. Several cores share the
+  work: the models that *Automatic* tries run side by side, and a file larger
+  than 64 MiB is cut into blocks that are packed side by side - the result is
+  the same byte for byte, whatever the number of cores.
+  The page measures the speed of your computer when it starts and uses it for
+  the "this will take about ..." estimates. The others are faster: when
+  compressing, gzip and bzip2 20 to 30 times and xz about 5 times (brotli at
+  its strongest setting hardly at all); when unpacking, all of them by a
+  factor of about a hundred to a thousand, because PuffinZip has to make every
+  prediction a second time (measured on a 4 MB text file, see
+  [RESULTS.md](RESULTS.md)). The smaller file is paid for with time. The
+  closest relatives among the archive programs, zpaq at `-m5` and lrzip, work
+  the same way and are about as slow, in both directions.
+- **Times in the Compare tab** are measured on this computer, with as many
+  threads for every program as the page uses for PuffinZip (the number is in
+  the caption of the chart). The *Size and speed* chart puts every compressor
+  at its total time (across, on a scale where each step is ten times longer)
+  and its total size (up and down; lower is better), so that you see which
+  ones are small *and* fast. Every time includes reading the file and
+  writing the result; for the archive programs also starting the program,
+  which shows on small files only.
+
+## The archive programs
+
+<p align="center">
+  <img src="assets/puffinzip-web-compare.png" alt="The Compare tab after comparing three files of this project with every compressor, the archive programs included: a bar chart of the total sizes, in which PuffinZip's is the shortest, and two charts of size against time, for compressing and for unpacking, in which PuffinZip is the lowest dot and one of the slowest" width="820">
+</p>
+
+The compressors that come with Python are not the strongest there are. The
+page can compare PuffinZip with these programs as well, once they are
+installed (on Pop!_OS, Ubuntu and Debian):
+
+```bash
+sudo apt install 7zip zpaq lrzip bzip3 zstd
+```
+
+(On older systems the 7-Zip package is called `p7zip-full`, and bzip3 may be
+missing; leave out what `apt` cannot find.) The page notices a program
+installed while it runs within half a minute. Each one runs at its strongest
+setting:
+
+| program | how it works | setting |
+|---|---|---|
+| 7-Zip LZMA2 | dictionary (LZ), like xz | `-mx=9`, dictionary as large as the file (64 to 256 MiB) |
+| 7-Zip PPMd | context modelling (PPM) | `-m0=PPMd -mx=9` |
+| bzip3 | block sorting (BWT) | the whole file in one block (up to 511 MiB) |
+| zstd --long | dictionary (LZ), long range | `--ultra -22 --long=31` |
+| lrzip | long-range matches, then ZPAQ | `-z -L 9` |
+| zpaq -m4, -m5 | context mixing, like PuffinZip | `-m4`, `-m5` |
+
+Each program gets a copy of the file called `data`, in a private folder that
+is removed afterwards; it is started directly with a fixed list of arguments
+(no shell, and no name or path from the page is ever handed to it). Its
+archive is unpacked again and compared with the original byte for byte
+before the size counts. If a program fails, the table says "failed" in its
+place, what the program said is shown below the table, and the other results
+still count.
 
 ## What a search can and cannot do
 

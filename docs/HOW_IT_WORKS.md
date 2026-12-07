@@ -458,24 +458,44 @@ about a tenth of a second, however small the file is.
 
 Context mixing buys compression with computing time.
 
-| | PuffinZip | xz -9e | zstd -22 |
-|---|---|---|---|
-| compress speed | 0.4-0.7 MB/s per core | 1-3 MB/s | 1-4 MB/s |
-| decompress speed | 0.4-0.7 MB/s per core | about 100 MB/s | 500-1300 MB/s |
-| memory | up to 512 MiB by default, the same to decompress | 65 MiB to decompress | up to 128 MiB to decompress |
+| | PuffinZip | zpaq -m5 | xz -9e | zstd -22 |
+|---|---|---|---|---|
+| compress speed | 0.3-0.6 MB/s per core | 0.25-0.6 MB/s | 0.8-4 MB/s | 0.8-2.6 MB/s |
+| decompress speed | 0.3-0.6 MB/s per core | 0.25-0.6 MB/s | 50-300 MB/s | 500-2000 MB/s |
+| memory | up to 512 MiB by default, the same to decompress | up to about 1 GiB, the same to decompress | 65 MiB to decompress | up to 128 MiB to decompress |
 
-(measured on one core of a 2.7 GHz server processor with files of 1 MB and
-more; details in [RESULTS.md](RESULTS.md). Small files take longer per byte,
-because several models are tried: about a third of a second for a 10 KB
-file.)
+(measured on one core of a 2.7 GHz server processor with the 17 benchmark
+files of 1 MB and more; details in [RESULTS.md](RESULTS.md), section 4.
+Small files take longer per byte, because several models are tried: about a
+third of a second for a 10 KB file.) zpaq at its strongest method is the
+closest relative among the archive programs: it also mixes the predictions
+of many models, and it is about as slow in both directions. Its output is
+larger than PuffinZip's on 38 of the 45 benchmark files (1.1 % for all of
+them together) and a little smaller on the other seven: the four largest
+English texts, two medical images and a database ([RESULTS.md](RESULTS.md),
+sections 1 and 3).
 
 * The two hand-written presets are quicker: `fast` runs at about 1.2 MB/s
   and `tiny` at about 1.5 MB/s with only 4 MiB of memory, for outputs 4 %
   and 12 % larger than the default on a 4 MB text.
-* Files larger than 64 MiB are split into blocks that are compressed
-  independently, so several cores can work at once (`--threads`). Smaller
-  blocks (`--block-mb 16`) give more parallel speed and cost a few percent
-  of compression, because every block starts learning from scratch.
+* Several processor cores work at once (`--threads`; by default as many as
+  the memory allows). The models that the automatic choice tries (section 5)
+  run side by side, and the final run of the most likely winner starts
+  before the trials are over; if another model wins after all, that run is
+  stopped. Files larger than 64 MiB are split into blocks that are
+  compressed independently, one per core. None of this changes the result:
+  the same file gives exactly the same bytes with one thread or with
+  sixteen, on any computer.
+* Smaller blocks (`--block-mb 16`) let more cores work on one large file,
+  but every block starts learning from scratch. On six large files of one
+  kind each (43 to 107 MB: C headers, Python sources, three programs, a tar
+  of two Python installations) 16 MiB blocks made the result 3 % larger on
+  average, and 9 % larger where distant parts of a file repeat each other
+  (the tar). A mix of unrelated files can come out a little smaller, because
+  each part gets the model that suits it. So 64 MiB is the default, and
+  `--block-mb 16` is there for when time matters more than size. Bigger
+  blocks work the other way: enwik8 (100 MB) in one block instead of two
+  comes out 1.2 % smaller, but then only one core can work on it.
 * The speed above needs [Numba](https://numba.pydata.org), which compiles the
   kernel to machine code (`pip install numba`). Without it the same code runs
   in plain Python, about a thousand times slower. Given the same options it
@@ -486,8 +506,8 @@ file.)
   is predicted from everything that came before it, so the work is one long
   chain of small steps that cannot be done side by side, the opposite of
   what graphics cards are good at. What can run side by side does, each on
-  its own processor core: the blocks of a large file, and the candidates of
-  an evolution search.
+  its own processor core: the blocks of a large file, the models tried for
+  each block, and the candidates of an evolution search.
 * Because runs are long, they are easy to stop: Ctrl-C ends the program
   within a moment and removes what it had written so far. An output file gets
   its final name only when it is complete (while it is being written it is

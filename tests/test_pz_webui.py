@@ -12,12 +12,13 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from urllib.parse import quote
 
 import pytest
 
 import puffinzip
-from puffinzip import codec, presets, recipe, webui
+from puffinzip import archivers, codec, presets, recipe, webui
 
 from pz_samples import noise, records, text
 
@@ -457,8 +458,8 @@ def test_unpacking_keeps_to_a_memory_budget(site, monkeypatch):
     # decoder a budget for everything it works on at once
     app = site.app
     assert app.unpack_memory == app.threads * (app.memory + 4 * codec.DEFAULT_BLOCK_SIZE)
-    # ... which is enough to decode on all threads whatever this page writes: a part of the usual size that
-    # hardly got smaller, with a model that uses all the memory a model may use here
+    # ... which is enough to decode on all threads whatever this page writes, and wrote before: a part of the
+    # usual size that hardly got smaller, with a model that uses all the memory a model may use here
     part = codec.FrameInfo()
     part.method, part.n, part.payload_len = codec.M_RECIPE, codec.DEFAULT_BLOCK_SIZE, codec.DEFAULT_BLOCK_SIZE
     part.primer, part.shrink, part.recipe = 0, 0, None
@@ -642,7 +643,112 @@ def test_compare_measures_every_file_with_every_tool(site):
         assert totals["baselines"][key]["size"] == sum(r["baselines"][key]["size"] for r in res["rows"])
         assert 0 <= totals["baselines"][key]["wins"] <= 3
     assert 0 <= totals["wins_all"] <= min(t["wins"] for t in totals["baselines"].values())
+    # every result was unpacked again, and how long that took is known
+    unpacked = [t.key for t in webui.baseline_tools() if t.unmake is not None]
+    assert {"gzip", "bzip2", "xz"} <= set(unpacked)
+    for key in unpacked:
+        assert totals["baselines"][key]["unpack_seconds"] > 0
+        assert all(r["baselines"][key]["unpack_seconds"] > 0 for r in res["rows"])
+    assert totals["unpack_seconds"] == pytest.approx(sum(r["puffinzip"]["unpack_seconds"] for r in res["rows"]))
+    assert res["threads"] == site.app.threads and not any(t["program"] for t in res["tools"])
     # the compressed files of a comparison are not kept
+    assert sorted(os.listdir(site.app.work_dir)) == sorted(f["id"] for f in site.state()["files"])
+
+
+def test_the_standard_compressors_unpack_a_bit_at_a_time():
+    # (what a compressor unpacks is read in pieces of a limited size, also from a tiny archive of a large file)
+    data = b"\0" * (8 << 20) + text(5000, 70)
+    for tool in webui.baseline_tools():
+        if tool.unmake is None:
+            continue
+        comp = tool.make(len(data))
+        packed = comp.compress(data) + comp.flush()
+        import io
+        reader = tool.unmake(io.BytesIO(packed))
+        pieces = []
+        while True:
+            piece = reader.read(webui.CHUNK)
+            if not piece:
+                break
+            assert len(piece) <= 2 * webui.CHUNK, tool.key
+            pieces.append(piece)
+        assert b"".join(pieces) == data, tool.key
+        try:                                           # a cut-off archive is noticed
+            reader = tool.unmake(io.BytesIO(packed[:len(packed) // 2]))
+            while reader.read(webui.CHUNK):
+                pass
+        except Exception:
+            pass
+        else:
+            pytest.fail("%s did not notice that its data was cut off" % tool.key)
+
+
+def _stand_in(key, pack=None, unpack=None, installed=True):
+    """An archive program for the tests: a small Python program (by default it packs with zlib)."""
+    pack = pack or ("import zlib; open('archive', 'wb').write(zlib.compress(open('data', 'rb').read(), 9))")
+    unpack = unpack or ("import zlib, os; open(os.path.join('out', 'data'), 'wb').write("
+                        "zlib.decompress(open('archive', 'rb').read()))")
+    arch = archivers.Archiver(key, "program " + key, "dictionary (LZ)", "A program for the tests.", "test-" + key,
+                              ["python3"], "archive", lambda n, t: ["-I", "-c", pack], False,
+                              lambda t: ["-I", "-c", unpack], False, 0.1)
+    arch.program = sys.executable if installed else None
+    return arch
+
+
+def test_compare_with_archive_programs(site, monkeypatch):
+    # one that works, one that fails on one of the files, one that is not installed
+    fine = _stand_in("fine")
+    fussy = _stand_in("fussy", pack="import sys, zlib; d = open('data', 'rb').read(); sys.stderr.write('not this one'); "
+                                   "sys.exit(5) if d[:1] == b'B' else open('archive', 'wb').write(zlib.compress(d))")
+    absent = _stand_in("absent", installed=False)
+    monkeypatch.setattr(archivers, "catalogue", lambda max_age=None: [fine, fussy, absent])
+    st = site.state()
+    assert [(a["key"], a["installed"]) for a in st["archivers"]] == [("fine", True), ("fussy", True), ("absent", False)]
+    assert st["archivers_install"] == archivers.INSTALL_HINT
+    datas = {"a.txt": text(SMALL, 74), "b.bin": b"B" + records(SMALL, 12, 75)}
+    ids = [site.upload(name, data)["id"] for name, data in datas.items()]
+    for bad, why in ((["absent"], "not installed"), (["nope"], "no archive program called"), ("fine", "must be a list"),
+                     ([1], "must be a list"), (["fine"] * 65, "must be a list")):
+        status, out = site.json("POST", "/api/jobs", {"kind": "compare", "files": ids, "archivers": bad})
+        assert status == 400 and why in out["error"], (bad, out)
+    job = site.start(kind="compare", files=ids, archivers=["fussy", "fine", "fussy"])
+    assert job["params"]["archivers"] == ["fine", "fussy"]                  # each once, in the order of the list
+    done = site.wait(job["id"])
+    assert done["state"] == "done", done
+    res = done["result"]
+    assert [(t["key"], t["program"]) for t in res["tools"][-2:]] == [("fine", True), ("fussy", True)]
+    for row in res["rows"]:
+        data = datas[row["name"]]
+        cell = row["baselines"]["fine"]
+        assert cell["size"] == len(zlib.compress(data, 9)) and cell["seconds"] > 0 and cell["unpack_seconds"] > 0
+    a, b = res["rows"]
+    assert a["baselines"]["fussy"]["size"] == len(zlib.compress(datas["a.txt"]))
+    assert "exit status 5" in b["baselines"]["fussy"]["error"] and "not this one" in b["baselines"]["fussy"]["error"]
+    assert any("program fussy" in line or "exit status 5" in line for line in done["log"])
+    totals = res["totals"]
+    assert totals["baselines"]["fine"]["size"] == sum(r["baselines"]["fine"]["size"] for r in res["rows"])
+    assert totals["baselines"]["fine"]["wins"] == 2
+    assert totals["baselines"]["fussy"]["failed"] == 1 and "exit status 5" in totals["baselines"]["fussy"]["error"]
+    assert "size" not in totals["baselines"]["fussy"]
+    assert totals["wins_all"] == sum(1 for r in res["rows"] if all(
+        r["puffinzip"]["size"] < c["size"] for c in r["baselines"].values() if "size" in c))
+    # nothing is left behind by the programs
+    assert sorted(os.listdir(site.app.work_dir)) == sorted(f["id"] for f in site.state()["files"])
+
+
+def test_an_archive_program_is_stopped_with_the_comparison(site, monkeypatch):
+    slow = _stand_in("slow", pack="import time; time.sleep(120)")
+    monkeypatch.setattr(archivers, "catalogue", lambda max_age=None: [slow])
+    fid = site.upload("c.txt", text(2000, 76))["id"]
+    job = site.start(kind="compare", files=[fid], archivers=["slow"])
+    deadline = time.time() + 120
+    while time.time() < deadline and "program slow" not in site.job(job["id"])["stage"]:
+        time.sleep(0.02)
+    assert "program slow" in site.job(job["id"])["stage"]
+    t0 = time.time()
+    site.json("POST", "/api/jobs/%s/cancel" % job["id"], expect=200)
+    done = site.wait(job["id"], 60)
+    assert done["state"] == "cancelled" and time.time() - t0 < 20
     assert sorted(os.listdir(site.app.work_dir)) == sorted(f["id"] for f in site.state()["files"])
 
 

@@ -2,7 +2,7 @@
 
 **AI-driven compression research.** Two things live in this repository:
 
-1. **PuffinZip** ([`puffinzip/`](puffinzip)) — a compressor that *learns while it compresses*. It predicts every bit of a file with many small models whose opinions are combined by an online-trained neural mixer, and the model designs ("recipes") were found by evolutionary search. On five public benchmark sets it produces smaller files than gzip, bzip2, xz, zstd and brotli on **every one of the 45 files**.
+1. **PuffinZip** ([`puffinzip/`](puffinzip)) — a compressor that *learns while it compresses*. It predicts every bit of a file with many small models whose opinions are combined by an online-trained neural mixer, and the model designs ("recipes") were found by evolutionary search. On five public benchmark sets it produces smaller files than gzip, bzip2, xz, zstd and brotli on **every one of the 45 files**, and smaller than the strongest archive programs (7-Zip, zpaq, lrzip, bzip3, zstd's long mode) on 38 of them. On the other seven, four long English texts and three of the Silesia files, zpaq at its strongest setting is up to 1.6 % smaller (and on one of them bzip3 3.2 %).
 2. **The original research platform** ([`puffinzip_ai/`](puffinzip_ai), with its own Web UI) — populations of Q-learning and Dueling-DQN agents that explore compression strategies, breed across dual gene pools, and are scored against real baselines. It is described [further down](#the-original-research-platform).
 
 > [PolyForm Noncommercial 1.0.0](LICENSE)
@@ -19,9 +19,19 @@ Compressed size as a percentage of the original (lower is better):
 | Silesia | 31.9 % | 25.7 % | 22.9 % | 24.7 % | 23.4 % | **18.1 %** | 20.9 % smaller |
 | enwik8 | 36.5 % | 29.0 % | 24.8 % | 25.3 % | 25.7 % | **19.8 %** | 20.3 % smaller |
 
+The same against the strongest archive programs, each at its strongest setting:
+
+| benchmark set | 7-Zip LZMA2 | 7-Zip PPMd | bzip3 | zstd --long | lrzip | zpaq -m4 | zpaq -m5 | **PuffinZip** | PuffinZip smallest on |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Canterbury | 17.6 % | 20.5 % | 16.3 % | 18.5 % | 13.6 % | 15.5 % | 12.9 % | **12.1 %** | 11 of 11 files |
+| Calgary | 27.3 % | 24.9 % | 24.7 % | 28.4 % | 22.5 % | 23.6 % | 22.1 % | **20.6 %** | 18 of 18 files |
+| Large Canterbury | 22.9 % | 20.8 % | 20.2 % | 22.8 % | 19.9 % | 20.1 % | 19.3 % | **19.1 %** | 2 of 3 files |
+| Silesia | 23.0 % | 22.5 % | 21.9 % | 24.8 % | 20.4 % | 20.1 % | 18.5 % | **18.1 %** | 7 of 12 files |
+| enwik8 | 24.8 % | 23.2 % | 20.7 % | 25.3 % | 19.9 % | 20.7 % | 19.6 % | **19.8 %** | 0 of 1 files |
+
 Sizes in bytes, every file, speed, and how the numbers were obtained: **[docs/RESULTS.md](docs/RESULTS.md)**.
 
-The price is time. PuffinZip handles roughly half a megabyte per second per processor core, for compressing *and* for decompressing, and needs up to 512 MiB of memory. Use it when size matters more than speed.
+The price is time. PuffinZip handles roughly half a megabyte per second per processor core, for compressing *and* for decompressing, and needs up to 512 MiB of memory. zpaq at its strongest setting, the archive program that comes closest in size, is a little slower still; bzip3 is twenty times faster for files 15 % larger, and 7-Zip compresses three times and unpacks 160 times faster for files 26 % larger (all 45 files, one core each). Use it when size matters more than speed.
 
 ### Try it
 
@@ -36,6 +46,7 @@ puffinzip selftest               # check that everything works on this machine
 puffinzip compress myfile        # writes myfile.pz
 puffinzip decompress myfile.pz   # restores myfile
 puffinzip bench some_folder      # compare with gzip, bzip2 and xz on your own files
+puffinzip bench some_folder --archivers   # ... and with 7-Zip, zpaq, lrzip, bzip3 and zstd, if installed
 puffinzip evolve some_folder     # evolve a model for your own kind of data
 puffinzip evolve some_folder --continue   # later: go on with that search where it stopped
 puffinzip show text-code         # look inside a built-in model
@@ -58,7 +69,7 @@ It needs Python 3.8 or newer. It was tested with 3.8, 3.9, 3.10, 3.12, 3.13 and 
 |-----|--------------|
 | **Compress** | drop a file, download the `.pz` file, and see what gzip, bzip2 and xz make of the same file |
 | **Unpack** | drop a `.pz` file, download the original |
-| **Compare** | several files at once: every compressor on every file, as a table and a chart; with a model of your own, *Automatic* beside it |
+| **Compare** | several files at once: every compressor on every file, as a table and charts of size and speed; also the strongest archive programs (7-Zip, zpaq, lrzip, bzip3, zstd) if they are installed; with a model of your own, *Automatic* beside it |
 | **Evolve** | let the search look for a model that fits your own kind of files, and watch its population improve generation by generation; the model is kept only if it really beats the built-in models on your files, and the search itself is kept too, so it can be continued later |
 | **Models** | the built-in models and your own, how fast each is on your computer, and what is inside; *Train further* and *Benchmark* for a model, and the searches you can continue |
 

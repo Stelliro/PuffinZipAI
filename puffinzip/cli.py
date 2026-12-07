@@ -5,7 +5,7 @@ Commands
 compress    FILE [-o OUT]      write FILE.pz
 decompress  FILE.pz [-o OUT]   restore the original
 info        FILE.pz            show what is inside a compressed file
-bench       PATH ...           compare with gzip / bzip2 / xz / zstd / brotli on your files
+bench       PATH ...           compare with gzip / bzip2 / xz / zstd / brotli (and 7-Zip, zpaq, ...) on your files
 evolve      PATH ...           search for a model recipe tuned to your files
 show        [PRESET | FILE]    print a preset or a recipe in readable form
 selftest                       quick check that this installation works
@@ -343,15 +343,52 @@ def cmd_info(a: argparse.Namespace) -> int:
     return 0
 
 
+def _archivers_arg(value: Optional[str]) -> List[str]:
+    """``--archivers``: all the archive programs that are installed, or the ones named (comma-separated)."""
+    if value is None:
+        return []
+    from . import archivers
+
+    known = archivers.catalogue()
+    if value == "all":
+        found = [x.key for x in known if x.program is not None]
+        missing = sorted({x.package for x in known if x.program is None})
+        if not found:
+            raise SystemExit("puffinzip: none of the archive programs is installed. " + archivers.INSTALL_NOTE)
+        if missing:
+            print("puffinzip: not installed, so not measured: %s (%s)" % (", ".join(missing), archivers.INSTALL_NOTE),
+                  file=sys.stderr)
+        return found
+    keys: List[str] = []
+    for key in (k.strip() for k in value.split(",")):
+        if not key:
+            continue
+        arch = next((x for x in known if x.key == key), None)
+        if arch is None:
+            raise SystemExit("puffinzip: there is no archive program called %r; the ones there are: %s"
+                             % (key, ", ".join(x.key for x in known)))
+        if arch.program is None:
+            raise SystemExit("puffinzip: %s is not installed. %s" % (arch.label, archivers.INSTALL_NOTE))
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
 def cmd_bench(a: argparse.Namespace) -> int:
     from . import bench
 
     _warn_slow()
     memory = a.memory_mb << 20
-    result = bench.run(a.paths, preset=a.preset, recipe=_load_recipe(a.recipe), effort=a.effort,
-                       threads=a.threads or default_threads(memory), block_size=a.block_mb << 20, memory=memory,
-                       limit=a.limit, baselines=[] if a.no_baselines else None, cache_path=a.cache,
-                       progress=None if a.quiet else (lambda line: print(line, flush=True)))
+    from .archivers import ArchiverError
+
+    programs = _archivers_arg(a.archivers)
+    try:
+        result = bench.run(a.paths, preset=a.preset, recipe=_load_recipe(a.recipe), effort=a.effort,
+                           threads=a.threads or default_threads(memory), block_size=a.block_mb << 20, memory=memory,
+                           limit=a.limit, baselines=[] if a.no_baselines else None, cache_path=a.cache,
+                           progress=None if a.quiet else (lambda line: print(line, flush=True)), archivers=programs)
+    except ArchiverError as exc:
+        raise SystemExit("puffinzip: %s" % exc)
     if not a.quiet:
         print()
     print(bench.format_report(result, markdown=a.markdown))
@@ -651,6 +688,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", metavar="FILE", help="also write the full results as JSON")
     sp.add_argument("--cache", metavar="FILE", help="remember baseline results in this file")
     sp.add_argument("--no-baselines", action="store_true", help="only run PuffinZip")
+    sp.add_argument("--archivers", nargs="?", const="all", metavar="LIST",
+                    help="also measure the strongest archive programs, as far as they are installed: all of them, "
+                         "or the ones named (comma-separated): 7z-lzma2, 7z-ppmd, bzip3, zstd-long, lrzip, zpaq-m4, "
+                         "zpaq-m5. They get --threads threads (sudo apt install 7zip zpaq lrzip bzip3 zstd)")
     sp.add_argument("-q", "--quiet", action="store_true")
     common(sp, True)
     sp.set_defaults(func=cmd_bench)

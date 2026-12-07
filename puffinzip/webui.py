@@ -2,9 +2,11 @@
 
 The command starts a small web server on this computer and opens its page in
 the browser.  The page can compress and unpack files, compare PuffinZip with
-gzip, bzip2 and xz on your own files, and run the evolution search with a
-live chart.  Only the Python standard library is used - nothing extra has to
-be installed, and the page loads nothing from the internet.
+gzip, bzip2 and xz - and with the strongest archive programs, 7-Zip, zpaq,
+lrzip, bzip3 and zstd, where they are installed - on your own files, and run
+the evolution search with a live chart.  Only the Python standard library is
+used - nothing extra has to be installed, and the page loads nothing from the
+internet.
 
 How it is kept private
 ----------------------
@@ -49,8 +51,9 @@ POST   /api/session               ``{"key": the key the browser was started with
                                   answers ``{"token": the secret}``, once.  The
                                   only request that needs no secret.
 GET    /api/state                 everything the page shows: engine, files, jobs,
-                                  models, the other compressors, limits.  Files
-                                  and models come with their download link.
+                                  models, the other compressors and archive
+                                  programs, limits.  Files and models come with
+                                  their download link.
 POST   /api/files?name=NAME       the body is the file itself; answers 201 and
                                   the file's entry
 GET    /api/files/ID/download     the file (not JSON); the secret, or ``?k=KEY``
@@ -99,7 +102,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import __version__, _jit, codec, presets, primer
+from . import __version__, _jit, archivers, codec, presets, primer
 from . import recipe as _recipe
 
 DEFAULT_PORT = 8765
@@ -111,6 +114,7 @@ MAX_FILES = 500
 MAX_JSON = 256 << 10
 MAX_FINISHED_JOBS = 40
 MAX_COMPARE_FILES = 64
+ARCHIVER_RESCAN = 30.0                  # seconds after which the archive programs are looked for again
 MAX_EVOLVE_FILES = 500
 CHUNK = 1 << 18
 LOG_LINES = 400
@@ -211,11 +215,79 @@ def _frame_summary(frames: List[Dict[str, Any]]) -> Dict[str, Any]:
 class _Tool:
     """One of the standard compressors PuffinZip is compared with."""
 
-    def __init__(self, key: str, label: str, cost: float, make: Callable[[int], Any]) -> None:
+    def __init__(self, key: str, label: str, cost: float, make: Callable[[int], Any],
+                 unmake: Optional[Callable[[Any], Any]] = None) -> None:
         self.key = key
         self.label = label
         self.cost = cost                     # rough share of PuffinZip's own time, for the progress bar
         self.make = make                     # input size -> an object with compress(chunk) and flush()
+        self.unmake = unmake                 # a file opened for reading -> an object whose read(n) unpacks it
+
+
+class _Unzlib:
+    """Reads what ``zlib.compressobj`` wrote, unpacked, a limited amount at a time."""
+
+    def __init__(self, fh: Any) -> None:
+        self._fh = fh
+        self._d = zlib.decompressobj()
+
+    def read(self, n: int) -> bytes:
+        while not self._d.eof:
+            data = self._d.unconsumed_tail or self._fh.read(CHUNK)
+            if not data:
+                raise ValueError("the deflate data ends too early")
+            out = self._d.decompress(data, n)
+            if out:
+                return out
+        return b""
+
+
+class _Unzstd:
+    """Reads zstd data, unpacked, a limited amount at a time.  The zstandard package's own reader simply stops
+    where the data stops; this one compares what came out with the size the data announces at its start."""
+
+    def __init__(self, fh: Any) -> None:
+        import zstandard
+        start = fh.tell()
+        head = fh.read(18)                             # (the longest header a zstd frame can have)
+        fh.seek(start)
+        try:
+            self._size = zstandard.frame_content_size(head)        # -1: the size is not announced
+        except zstandard.ZstdError:
+            raise ValueError("this is not zstd data, or it ends too early") from None
+        self._reader = zstandard.ZstdDecompressor().stream_reader(fh, read_size=CHUNK)
+        self._out = 0
+
+    def read(self, n: int) -> bytes:
+        out = self._reader.read(n)
+        self._out += len(out)
+        if not out and self._size >= 0 and self._out != self._size:
+            raise ValueError("the zstd data ends too early")
+        return out
+
+
+class _Unbrotli:
+    """Reads brotli data, unpacked, a limited amount at a time (needs the brotli package 1.1 or newer)."""
+
+    def __init__(self, fh: Any) -> None:
+        import brotli
+        self._fh = fh
+        self._d = brotli.Decompressor()
+        self._end = False
+
+    def read(self, n: int) -> bytes:
+        d = self._d
+        while not d.is_finished():
+            data = b""
+            if not self._end and d.can_accept_more_data():
+                data = self._fh.read(CHUNK)
+                self._end = not data
+            out = d.process(data, output_buffer_limit=n)
+            if out:
+                return out
+            if self._end and not d.is_finished():
+                raise ValueError("the brotli data ends too early")
+        return b""
 
 
 _TOOLS: Optional[List[_Tool]] = None
@@ -226,7 +298,8 @@ def baseline_tools() -> List[_Tool]:
 
     ``gzip`` is the deflate method as the zlib library writes it (a real
     ``.gz`` file is 12 bytes longer).  zstd and brotli are included when their
-    Python packages are installed (``pip install zstandard brotli``).
+    Python packages are installed (``pip install zstandard brotli``).  The
+    strongest archive programs are separate programs: see ``archivers``.
     """
     global _TOOLS
     if _TOOLS is None:
@@ -236,9 +309,9 @@ def baseline_tools() -> List[_Tool]:
 
 def _find_tools() -> List[_Tool]:
     tools = [
-        _Tool("gzip", "gzip -9", 0.04, lambda n: zlib.compressobj(9)),
-        _Tool("bzip2", "bzip2 -9", 0.10, lambda n: bz2.BZ2Compressor(9)),
-        _Tool("xz", "xz -9e", 0.45, lambda n: lzma.LZMACompressor(preset=9 | lzma.PRESET_EXTREME)),
+        _Tool("gzip", "gzip -9", 0.04, lambda n: zlib.compressobj(9), _Unzlib),
+        _Tool("bzip2", "bzip2 -9", 0.10, lambda n: bz2.BZ2Compressor(9), bz2.BZ2File),
+        _Tool("xz", "xz -9e", 0.45, lambda n: lzma.LZMACompressor(preset=9 | lzma.PRESET_EXTREME), lzma.LZMAFile),
     ]
     try:
         import zstandard
@@ -249,8 +322,8 @@ def _find_tools() -> List[_Tool]:
                 return zstandard.ZstdCompressor(compression_params=params).compressobj(size=n)
             return make
 
-        tools.append(_Tool("zstd-19", "zstd -19", 0.30, zstd(19)))
-        tools.append(_Tool("zstd-22", "zstd --ultra -22", 0.50, zstd(22)))
+        tools.append(_Tool("zstd-19", "zstd -19", 0.30, zstd(19), _Unzstd))
+        tools.append(_Tool("zstd-22", "zstd --ultra -22", 0.50, zstd(22), _Unzstd))
     except Exception:
         pass
     try:
@@ -266,7 +339,12 @@ def _find_tools() -> List[_Tool]:
             def flush(self) -> bytes:
                 return self._c.finish()
 
-        tools.append(_Tool("brotli", "brotli -q 11", 1.0, lambda n: _Brotli()))
+        try:                                 # (older brotli packages cannot unpack a limited amount at a time)
+            brotli.Decompressor().process(b"", output_buffer_limit=1)
+            unbrotli: Optional[Callable[[Any], Any]] = _Unbrotli
+        except (TypeError, AttributeError):
+            unbrotli = None
+        tools.append(_Tool("brotli", "brotli -q 11", 1.0, lambda n: _Brotli(), unbrotli))
     except Exception:
         pass
     return tools
@@ -1001,6 +1079,8 @@ class App:
                        "max_evolve_files": MAX_EVOLVE_FILES, "free_space": self._free_space()},
             "files": files, "jobs": jobs, "models": builtin + saved, "searches": self.kept_searches(),
             "tools": [{"key": t.key, "label": t.label, "cost": t.cost} for t in baseline_tools()],
+            "archivers": [a.public() for a in archivers.catalogue(ARCHIVER_RESCAN)],
+            "archivers_install": archivers.INSTALL_HINT,
             "folders": {"work": self.work_dir, "models": self.models_dir, "searches": self.searches_dir},
         }
 
@@ -1224,12 +1304,31 @@ class App:
         return {"file": entry.id, "name": entry.name, "min_check": min_check}, [entry.id], "Unpack " + entry.name
 
     def _params_compare(self, body: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str], str]:
+        """``files``, ``model``, ``effort``, ``also_auto`` (a model of one's own is measured against Automatic,
+        too) and ``archivers``: the keys of the archive programs that take part (installed ones only)."""
         entries = self._many_files(body, MAX_COMPARE_FILES)
         params = {"files": [e.id for e in entries], "model": self._model_param(body),
                   "effort": self._int(body, "effort", 1, 0, 2)}
         # a model of one's own is measured against what one would use otherwise, too: Automatic
         params["also_auto"] = self._flag(body, "also_auto", False) and params["model"] != "auto"
+        params["archivers"] = self._archivers_param(body)
         return params, params["files"], "Compare on %d file%s" % (len(entries), "" if len(entries) == 1 else "s")
+
+    @staticmethod
+    def _archivers_param(body: Dict[str, Any]) -> List[str]:
+        keys = body.get("archivers")
+        if keys is None:
+            return []
+        if not isinstance(keys, list) or len(keys) > 64 or not all(isinstance(k, str) for k in keys):
+            raise WebError(400, "'archivers' must be a list of the names of archive programs.")
+        known = {a.key: a for a in archivers.catalogue(ARCHIVER_RESCAN)}
+        for key in keys:
+            arch = known.get(key)
+            if arch is None:
+                raise WebError(400, "There is no archive program called %r here." % key[:40])
+            if arch.program is None:
+                raise WebError(400, "%s is not installed on this computer. %s" % (arch.label, archivers.INSTALL_NOTE))
+        return [key for key in known if key in keys]   # each once, in the order of the list
 
     def _params_evolve(self, body: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str], str]:
         """A new search (the name must not be that of a kept search, unless ``new`` says to replace it), or one
@@ -1325,22 +1424,78 @@ class App:
             raise RuntimeError("the compressed file did not unpack to the original")
         return seconds
 
-    def _baseline(self, job: Job, tool: _Tool, entry: FileEntry, stage: str) -> Dict[str, Any]:
+    def _baseline(self, job: Job, tool: _Tool, entry: FileEntry, stage: str, unpack: bool = False) -> Dict[str, Any]:
+        """Compress ``entry`` with one of the standard compressors.  With ``unpack`` the result is written to a
+        temporary file and unpacked again into another one, which is compared with the original (as is done
+        with PuffinZip's): ``unpack_seconds`` is then part of the answer - when the compressor can unpack a
+        limited amount at a time."""
+        unpack = unpack and tool.unmake is not None
         job.begin(stage, entry.size * tool.cost)
         comp = tool.make(entry.size)
         size = 0
         done = 0
+        packed = None
+        if unpack:
+            self._need_space(entry.size + (entry.size >> 3) + (1 << 20), "the result of " + tool.label)
+            packed = self._tmp(job)
         t0 = time.perf_counter()
-        with open(entry.path, "rb") as fh:
+        with open(entry.path, "rb") as fh, open(packed or os.devnull, "wb") as out:
             while True:
                 chunk = fh.read(CHUNK)
                 if not chunk:
                     break
-                size += len(comp.compress(chunk))
+                piece = comp.compress(chunk)
+                size += len(piece)
+                if packed:
+                    out.write(piece)
                 done += len(chunk)
                 job.advance(done / float(max(1, entry.size)))
-        size += len(comp.flush())
-        return {"key": tool.key, "label": tool.label, "size": size, "seconds": time.perf_counter() - t0}
+            piece = comp.flush()
+            size += len(piece)
+            if packed:
+                out.write(piece)
+        result: Dict[str, Any] = {"key": tool.key, "label": tool.label, "size": size,
+                                  "seconds": time.perf_counter() - t0}
+        if packed:
+            self._need_space(entry.size, "checking the result of " + tool.label)
+            back = self._tmp(job)
+            t0 = time.perf_counter()
+            with open(packed, "rb") as fh, open(back, "wb") as out:
+                reader = tool.unmake(fh)
+                while True:
+                    chunk = reader.read(CHUNK)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    job.check()
+            result["unpack_seconds"] = time.perf_counter() - t0
+            same = _same_content(entry.path, back)
+            for path in (packed, back):
+                _remove(path)
+                job.temps.remove(path)
+            if not same:
+                raise RuntimeError("the result of %s did not unpack to the original" % tool.label)
+        return result
+
+    def _archiver(self, job: Job, arch: "archivers.Archiver", entry: FileEntry, stage: str) -> Dict[str, Any]:
+        """Pack ``entry`` with an archive program and unpack it again (see ``archivers.measure``).  A program
+        that fails gives ``{"error": what it said}`` instead of a size: the other results still count."""
+        # the copy it packs, the archive and what it unpacks: three times the file at most
+        self._need_space(3 * entry.size + (1 << 20), "running " + arch.label)
+        job.begin(stage, entry.size * arch.cost)
+        speed = self.engine.get("speed") or 500e3          # PuffinZip's bytes per second here
+        expect = max(1.0, 1.5 * entry.size * arch.cost / speed)
+        t0 = time.perf_counter()
+
+        def check() -> None:                               # (the programs say nothing about their progress)
+            job.advance(min(0.95, (time.perf_counter() - t0) / expect))
+
+        try:
+            res = archivers.measure(arch, entry.path, workdir=self.work_dir, threads=self.threads, check=check)
+        except archivers.ArchiverError as exc:
+            job.say("%s: %s" % (entry.name, exc))
+            return {"error": str(exc)}
+        return {"size": res["size"], "seconds": res["seconds"], "unpack_seconds": res["unpack_seconds"]}
 
     def _run_compress(self, job: Job) -> None:
         p = job.params
@@ -1387,14 +1542,27 @@ class App:
         job.share(output=result.public(), size=n, seconds=seconds)
 
     def _run_compare(self, job: Job) -> None:
+        """Every file with PuffinZip (and with Automatic beside a model of one's own), the standard compressors
+        and the chosen archive programs; each result is unpacked again and compared with the original.
+
+        The result: ``tools`` [{key, label, program}] - the others, in the order of the columns; ``threads``,
+        what PuffinZip and the archive programs could use (the standard compressors use one); ``rows``, one
+        per file: {id, name, size, puffinzip: {size, seconds, unpack_seconds, models}, auto: (the same, with
+        also_auto), baselines: {key: {size, seconds, unpack_seconds} or {error}}}; and at the end ``totals``:
+        {size, puffinzip, seconds, unpack_seconds, auto, baselines: {key: {size, seconds, unpack_seconds, wins}
+        or {failed, error}}, wins_all}.  ``unpack_seconds`` is missing where it could not be measured.
+        """
         p = job.params
         entries = [self.file(fid) for fid in p["files"]]
         tools = baseline_tools()
+        programs = [a for a in (archivers.by_key(key) for key in p.get("archivers") or []) if a is not None]
         auto = bool(p.get("also_auto"))                  # the model that was chosen, and Automatic beside it
-        per_byte = 2.0 + sum(t.cost for t in tools) + (2.0 if auto else 0.0)
-        job.plan(sum(e.size for e in entries) * per_byte, len(entries) * (2 + len(tools) + (2 if auto else 0)))
-        job.share(tools=[{"key": t.key, "label": t.label} for t in tools], rows=[], files=len(entries),
-                  model=p["model"], also_auto=auto)
+        per_byte = 2.0 + sum(t.cost for t in tools) + sum(a.cost for a in programs) + (2.0 if auto else 0.0)
+        job.plan(sum(e.size for e in entries) * per_byte,
+                 len(entries) * (2 + len(tools) + len(programs) + (2 if auto else 0)))
+        job.share(tools=[{"key": t.key, "label": t.label, "program": False} for t in tools] +
+                  [{"key": a.key, "label": a.label, "program": True} for a in programs],
+                  rows=[], files=len(entries), model=p["model"], also_auto=auto, threads=self.threads)
         rows: List[Dict[str, Any]] = []
         for entry in entries:
             packed, size, seconds = self._pack(job, entry, "%s: compressing" % entry.name, p["model"], p["effort"])
@@ -1415,22 +1583,37 @@ class App:
                 job.temps.remove(packed)
                 row["auto"] = {"size": size, "seconds": seconds, "unpack_seconds": unpack_seconds, "models": models}
             for tool in tools:
-                res = self._baseline(job, tool, entry, "%s: %s" % (entry.name, tool.label))
-                row["baselines"][tool.key] = {"size": res["size"], "seconds": res["seconds"]}
+                res = self._baseline(job, tool, entry, "%s: %s" % (entry.name, tool.label), unpack=True)
+                row["baselines"][tool.key] = {k: res[k] for k in ("size", "seconds", "unpack_seconds") if k in res}
+            for arch in programs:
+                row["baselines"][arch.key] = self._archiver(job, arch, entry, "%s: %s" % (entry.name, arch.label))
             rows.append(row)
             job.share(rows=list(rows))
+
+        def total(cells: List[Dict[str, Any]]) -> Dict[str, Any]:
+            failed = [c for c in cells if "error" in c]
+            if failed:
+                return {"failed": len(failed), "error": failed[0]["error"]}
+            out = {"size": sum(c["size"] for c in cells), "seconds": sum(c["seconds"] for c in cells)}
+            if all("unpack_seconds" in c for c in cells):
+                out["unpack_seconds"] = sum(c["unpack_seconds"] for c in cells)
+            return out
+
+        baselines = {}
+        for t in [t.key for t in tools] + [a.key for a in programs]:
+            baselines[t] = total([r["baselines"][t] for r in rows])
+            if "size" in baselines[t]:
+                baselines[t]["wins"] = sum(1 for r in rows if r["puffinzip"]["size"] < r["baselines"][t]["size"])
         totals = {"size": sum(r["size"] for r in rows), "puffinzip": sum(r["puffinzip"]["size"] for r in rows),
                   "seconds": sum(r["puffinzip"]["seconds"] for r in rows),
-                  "baselines": {t.key: {"size": sum(r["baselines"][t.key]["size"] for r in rows),
-                                        "seconds": sum(r["baselines"][t.key]["seconds"] for r in rows),
-                                        "wins": sum(1 for r in rows
-                                                    if r["puffinzip"]["size"] < r["baselines"][t.key]["size"])}
-                                for t in tools},
+                  "unpack_seconds": sum(r["puffinzip"]["unpack_seconds"] for r in rows),
+                  "baselines": baselines,
                   "wins_all": sum(1 for r in rows if all(r["puffinzip"]["size"] < b["size"]
-                                                         for b in r["baselines"].values()))}
+                                                         for b in r["baselines"].values() if "size" in b))}
         if auto:
             totals["auto"] = {"size": sum(r["auto"]["size"] for r in rows),
                               "seconds": sum(r["auto"]["seconds"] for r in rows),
+                              "unpack_seconds": sum(r["auto"]["unpack_seconds"] for r in rows),
                               "wins": sum(1 for r in rows if r["puffinzip"]["size"] < r["auto"]["size"]),
                               "losses": sum(1 for r in rows if r["puffinzip"]["size"] > r["auto"]["size"])}
         job.share(totals=totals)

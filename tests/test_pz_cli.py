@@ -214,6 +214,55 @@ def test_bench_command(tmp_path, capsys):
     assert run("bench", folder, "--no-baselines", "-q", "--limit", "2000") == 0
 
 
+def test_bench_with_archive_programs(tmp_path, capsys, monkeypatch):
+    from puffinzip import archivers
+
+    def stand_in(key, installed=True):          # an "archive program" that packs with zlib
+        arch = archivers.Archiver(
+            key, "program " + key, "dictionary (LZ)", "For the tests.", "test-" + key, ["python3"], "archive",
+            lambda n, t: ["-I", "-c", "import zlib; open('archive', 'wb').write(zlib.compress(open('data', 'rb').read(), 9))"],
+            False, lambda t: ["-I", "-c", "import zlib, os; open(os.path.join('out', 'data'), 'wb').write("
+                                          "zlib.decompress(open('archive', 'rb').read()))"], False, 0.1)
+        arch.program = sys.executable if installed else None
+        return arch
+
+    monkeypatch.setattr(archivers, "catalogue", lambda max_age=None: [stand_in("one"), stand_in("two", False)])
+    folder = tmp_path / "files"
+    folder.mkdir()
+    (folder / "a.txt").write_bytes(text(6000, 5))
+    (folder / "b.bin").write_bytes(records(9000, 12, 6))
+    report = tmp_path / "bench.json"
+    cache = tmp_path / "cache.json"
+    assert run("bench", folder, "--archivers", "--threads", "1", "--json", report, "--cache", cache, "-q") == 0
+    captured = capsys.readouterr()
+    assert "not installed, so not measured: test-two" in captured.err and "one" in captured.out
+    data = json.loads(report.read_text())
+    assert data["baselines"][-1] == "one" and "two" not in data["baselines"]
+    import zlib
+    for row in data["files"]:
+        with open(row["file"], "rb") as fh:
+            original = fh.read()
+        assert row["baselines"]["one"]["size"] == len(zlib.compress(original, 9))
+        assert row["baselines"]["one"]["dec_s"] > 0
+    assert any(key.endswith(":one:t1") for key in json.loads(cache.read_text()))   # (the threads are part of it)
+    # only a part of each file
+    assert run("bench", folder, "--archivers", "one", "--limit", "3000", "--threads", "1", "--json", report, "-q") == 0
+    data = json.loads(report.read_text())
+    assert all(row["baselines"]["one"]["size"] == len(zlib.compress(open(row["file"], "rb").read(3000), 9))
+               for row in data["files"])
+    # programs that cannot be measured, and one that fails
+    for value, said in (("two", "is not installed"), ("one,nope", "no archive program called 'nope'")):
+        with pytest.raises(SystemExit) as stop:
+            cli.main(["bench", str(folder), "--archivers", value])
+        assert said in str(stop.value)
+    broken = stand_in("one")
+    broken.pack = lambda n, t: ["-I", "-c", "import sys; sys.exit(4)"]
+    monkeypatch.setattr(archivers, "catalogue", lambda max_age=None: [broken])
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["bench", str(folder), "--archivers", "one", "--threads", "1", "-q"])
+    assert "exit status 4" in str(stop.value)
+
+
 def test_selftest_and_module_entry_point():
     proc = subprocess.run([sys.executable, "-m", "puffinzip", "selftest"], cwd=ROOT, capture_output=True,
                           text=True, timeout=600)

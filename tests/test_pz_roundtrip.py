@@ -445,7 +445,7 @@ def _watched(fn, *args, **kwargs):
 
 
 @pytest.mark.parametrize("opts", [{}, {"block_size": 8192, "threads": 2}, {"effort": 2}, {"effort": 0},
-                                  {"preset": "fast", "primer": True}])
+                                  {"preset": "fast", "primer": True}, {"threads": 4}, {"effort": 2, "threads": 4}])
 def test_a_meter_follows_the_work_and_changes_nothing(tmp_path, opts):
     data = text(60000, 31) + records(30000, 20, 32) if puffinzip.HAVE_NUMBA else text(700, 31)
     src = tmp_path / "in.bin"
@@ -465,6 +465,26 @@ def test_a_meter_follows_the_work_and_changes_nothing(tmp_path, opts):
         assert fh.read() == data
     assert seen[0] == 0.0 and seen[-1] == 1.0
     assert all(later >= earlier for earlier, later in zip(seen, seen[1:]))
+
+
+def test_a_meter_follows_trials_that_run_side_by_side(tmp_path):
+    """A larger input: its models are tried on samples, several at once, and the final run of the likely winner
+    starts early (and may be stopped again) - the meter must still only go forward, and the bytes stay the same."""
+    if not puffinzip.HAVE_NUMBA:
+        pytest.skip("too slow without the compiled kernel")
+    data = text(200000, 34) + records(200000, 20, 35)
+    src = tmp_path / "in.bin"
+    src.write_bytes(data)
+    one = str(tmp_path / "one.pz")
+    sizes = puffinzip.compress_file(str(src), one, threads=1)
+    for threads in (2, 4):
+        out = str(tmp_path / ("t%d.pz" % threads))
+        result, seen = _watched(puffinzip.compress_file, str(src), out, threads=threads)
+        assert result == sizes
+        with open(one, "rb") as a, open(out, "rb") as b:
+            assert a.read() == b.read()
+        assert seen[0] == 0.0 and seen[-1] == 1.0
+        assert all(later >= earlier for earlier, later in zip(seen, seen[1:]))
 
 
 def test_a_meter_sees_inside_one_block():

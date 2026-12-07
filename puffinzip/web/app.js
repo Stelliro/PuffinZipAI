@@ -29,7 +29,7 @@
 
   const KINDS = ['compress', 'unpack', 'compare', 'evolve'];
   const TABS = ['compress', 'unpack', 'compare', 'evolve', 'models', 'files', 'help'];
-  const BLOCK = 64 * 1024 * 1024;
+  const BLOCK = 64 * 1024 * 1024;   // (codec.DEFAULT_BLOCK_SIZE: larger files are worked on in parallel)
 
   // ---------------------------------------------------------------- small tools
 
@@ -235,6 +235,7 @@
     try {
       localStorage.setItem('pz.sel', JSON.stringify(S.sel));
       localStorage.setItem('pz.current', JSON.stringify(S.current));
+      localStorage.setItem('pz.archivers', JSON.stringify(S.archivers));
     } catch (err) { /* private mode: nothing is remembered, nothing breaks */ }
   }
 
@@ -243,6 +244,7 @@
     details: {},                     // job id -> the job with its results
     sel: Object.assign({ compress: null, unpack: null, compare: [], evolve: [] }, recall('pz.sel', {})),
     current: Object.assign({ compress: null, unpack: null, compare: null, evolve: null }, recall('pz.current', {})),
+    archivers: recall('pz.archivers', []),   // the archive programs ticked on the Compare tab (their keys)
     sending: { compress: [], unpack: [], compare: [], evolve: [] },
     table: {},                       // figure id -> shown as a table?
     tab: 'compress',
@@ -251,6 +253,7 @@
   };
   if (!Array.isArray(S.sel.compare)) S.sel.compare = [];
   if (!Array.isArray(S.sel.evolve)) S.sel.evolve = [];
+  if (!Array.isArray(S.archivers)) S.archivers = [];
 
   const fileById = (id) => (S.state && id ? S.state.files.find((f) => f.id === id) : null) || null;
   const filesOf = (ids) => ids.map(fileById).filter(Boolean);
@@ -715,7 +718,8 @@
       withTip(row, {
         value: num(r.size) + ' bytes', name: r.name, accent: r.accent,
         more: (original ? pct(100 * r.size / original, 2) + ' of the original' : '') +
-          (r.seconds !== undefined ? ' · took ' + secs(r.seconds) : ''),
+          (typeof r.unpack === 'number' ? ' · compressed in ' + secs(r.seconds) + ', unpacked in ' + secs(r.unpack)
+            : r.seconds !== undefined ? ' · took ' + secs(r.seconds) : ''),
       });
       return row;
     }));
@@ -723,16 +727,170 @@
 
   function sizeTable(rows, original) {
     const sorted = rows.slice().sort((a, b) => a.size - b.size);
+    const unpacking = rows.some((r) => typeof r.unpack === 'number');
     return h('table', {},
       h('thead', {}, h('tr', {}, h('th', { text: 'Compressor' }), h('th', { class: 'num', text: 'Size in bytes' }),
-        h('th', { class: 'num', text: 'Of the original' }), h('th', { class: 'num', text: 'Time' }))),
+        h('th', { class: 'num', text: 'Of the original' }), h('th', { class: 'num', text: unpacking ? 'Compressing' : 'Time' }),
+        unpacking && h('th', { class: 'num', text: 'Unpacking' }))),
       h('tbody', {}, sorted.map((r) => {
         const cls = r.accent ? ' ours' : '';
         return h('tr', {},
           h('td', { class: cls.trim() }, r.accent ? h('strong', { text: r.name }) : r.name),
           h('td', { class: 'num' + cls, text: num(r.size) }),
           h('td', { class: 'num' + cls, text: original ? pct(100 * r.size / original, 2) : '–' }),
-          h('td', { class: 'num' + cls, text: r.seconds !== undefined ? secs(r.seconds) : '–' }));
+          h('td', { class: 'num' + cls, text: r.seconds !== undefined ? secs(r.seconds) : '–' }),
+          unpacking && h('td', { class: 'num' + cls, text: typeof r.unpack === 'number' ? secs(r.unpack) : '–' }));
+      })));
+  }
+
+  /** Seconds on a logarithmic axis, one mark for each power of ten: "1 ms", "10 ms", "0.1 s", "1 s", "10 s", ... */
+  const decade = (v) => (v < 0.09 ? Math.round(v * 1000) + ' ms' : v < 1 ? v.toFixed(1) + ' s' : num(v) + ' s');
+
+  /** How fast: the bytes of the original handled per second ("2.5 MB/s"). */
+  const rate = (n, s) => (s > 0 ? bytes(n / s) + '/s' : '–');
+
+  /** A time that may be a small fraction of a second: "0.4 ms", "35 ms", "1.2 s". */
+  const brief = (s) => (s >= 0.1 ? secs(s) : s >= 0.01 ? Math.round(s * 1000) + ' ms' : (s * 1000).toFixed(1) + ' ms');
+
+  /**
+   * Size against time, one dot per compressor: further left is faster, lower is smaller.  `rows`
+   * [{name, size, seconds, unpack, accent}]; `which` is 'seconds' (compressing) or 'unpack' (unpacking).  The
+   * time axis is logarithmic - each mark is ten times the one before - because the compressors differ a
+   * thousandfold in speed.  Names stand beside the dots where there is room; every dot has its numbers on
+   * hover, and the arrow keys step through them from the fastest to the slowest.
+   */
+  function speedPlot(rows, original, which) {
+    const shown = rows.filter((r) => typeof r[which] === 'number')
+      .map((r) => Object.assign({}, r, { t: Math.max(0.001, r[which]) }))
+      .sort((a, b) => a.t - b.t || (a.accent ? 1 : 0) - (b.accent ? 1 : 0));
+    const box = h('div', { class: 'plot', tabindex: '0', role: 'img' });
+    const doing = which === 'unpack' ? 'unpack' : 'compress';
+    let placed = [];
+    let at = -1;
+    let ring = null;
+    const mark = (i) => {
+      at = i;
+      if (!ring) return;
+      if (i < 0 || !placed[i]) { ring.setAttribute('visibility', 'hidden'); hideTip(); return; }
+      const p = shown[i];
+      ring.setAttribute('cx', placed[i].x);
+      ring.setAttribute('cy', placed[i].y);
+      ring.setAttribute('visibility', 'visible');
+      const r = box.getBoundingClientRect();
+      showTip(r.left + placed[i].x, r.top + placed[i].y, {
+        value: pct(100 * p.size / original, 2) + ' of the original', name: p.name, accent: p.accent,
+        more: num(p.size) + ' bytes · ' + doing + 'ed in ' + brief(p[which]) + ' (' + rate(original, p[which]) + ')',
+      });
+    };
+    const draw = () => {
+      if (!box.isConnected || !shown.length) return;
+      mark(-1);
+      const W = Math.max(320, box.clientWidth || 640);
+      const H = 250;
+      const values = shown.map((p) => 100 * p.size / original);
+      let lo = Math.min(...values);
+      let hi = Math.max(...values);
+      if (hi - lo < 0.5) { hi += 0.25; lo = Math.max(0, lo - 0.25); }
+      const step = niceStep(hi - lo, 4, false);
+      lo = Math.max(0, Math.floor(lo / step + 1e-9) * step);
+      hi = Math.ceil(hi / step - 1e-9) * step;
+      let digits = 0;
+      while (digits < 3 && Math.abs(step * Math.pow(10, digits) - Math.round(step * Math.pow(10, digits))) > 1e-9) digits += 1;
+      const label = (v) => v.toFixed(digits) + ' %';
+      const ticks = [];
+      for (let i = 0; i <= Math.round((hi - lo) / step); i += 1) ticks.push(lo + i * step);
+      const d0 = Math.floor(Math.log10(shown[0].t) + 1e-9);
+      const d1 = Math.max(d0 + 1, Math.ceil(Math.log10(shown[shown.length - 1].t) - 1e-9));
+      const m = { left: 14 + 7.2 * Math.max(...ticks.map((v) => label(v).length)), right: 16, top: 12, bottom: 44 };
+      const pw = W - m.left - m.right;
+      const ph = H - m.top - m.bottom;
+      const X = (t) => m.left + pw * ((Math.log10(t) - d0) / (d1 - d0));
+      const Y = (v) => m.top + ph * (1 - (v - lo) / (hi - lo));
+      const g = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, height: H, 'aria-hidden': 'true' });
+      for (const v of ticks) {
+        g.append(svg('line', { class: v === lo ? 'axis' : 'grid', x1: m.left, x2: m.left + pw, y1: Y(v), y2: Y(v) }),
+          svg('text', { class: 'tick', x: m.left - 8, y: Y(v) + 4, 'text-anchor': 'end', text: label(v) }));
+      }
+      for (let d = d0; d <= d1; d += 1) {
+        const x = X(Math.pow(10, d));
+        g.append(svg('line', { class: d === d0 ? 'axis' : 'grid', x1: x, x2: x, y1: m.top, y2: m.top + ph }),
+          svg('text', { class: 'tick', x, y: m.top + ph + 18, 'text-anchor': d === d0 ? 'start' : d === d1 ? 'end' : 'middle',
+            text: decade(Math.pow(10, d)) }));
+      }
+      g.append(svg('text', { class: 'tick', x: m.left + pw, y: H - 4, 'text-anchor': 'end',
+        text: 'time to ' + doing + ' – each mark ten times the one before →' }));
+      placed = shown.map((p) => ({ x: X(p.t), y: Y(100 * p.size / original), r: p.accent ? 6 : 5 }));
+      // names beside the dots, PuffinZip's first, where they overlap neither a dot nor another name
+      const taken = placed.map((q) => ({ x0: q.x - q.r, x1: q.x + q.r, y0: q.y - q.r, y1: q.y + q.r }));
+      const free = (b) => b.x0 >= m.left + 2 && b.x1 <= W && b.y0 >= 0 && b.y1 <= m.top + ph + 2 &&
+        !taken.some((o) => b.x0 < o.x1 && o.x0 < b.x1 && b.y0 < o.y1 && o.y0 < b.y1);
+      const names = [];
+      const order = shown.map((p, i) => i).sort((a, b) => (shown[b].accent ? 1 : 0) - (shown[a].accent ? 1 : 0));
+      for (const i of order) {
+        const q = placed[i];
+        const w = shown[i].name.length * (shown[i].accent ? 7.6 : 6.6);
+        for (const [x, y, anchor] of [[q.x + q.r + 5, q.y + 4, 'start'], [q.x - q.r - 5, q.y + 4, 'end'],
+          [q.x, q.y - q.r - 5, 'middle'], [q.x, q.y + q.r + 14, 'middle']]) {
+          const x0 = anchor === 'start' ? x : anchor === 'end' ? x - w : x - w / 2;
+          const b = { x0, x1: x0 + w, y0: y - 11, y1: y + 3 };
+          if (!free(b)) continue;
+          taken.push(b);
+          names.push(svg('text', { class: 'dot-label' + (shown[i].accent ? ' ours' : ''), x, y, 'text-anchor': anchor, text: shown[i].name }));
+          break;
+        }
+      }
+      g.append(...names);
+      for (const i of order.slice().reverse()) {        // PuffinZip's dot last: on top
+        g.append(svg('circle', { class: 'dot' + (shown[i].accent ? '' : ' quiet'), cx: placed[i].x, cy: placed[i].y, r: placed[i].r }));
+      }
+      ring = svg('circle', { class: 'ring', r: 10, visibility: 'hidden' });
+      g.append(ring);
+      shown.forEach((p, i) => {
+        const hit = svg('circle', { class: 'hit-dot', cx: placed[i].x, cy: placed[i].y, r: 12 });
+        hit.addEventListener('pointerenter', () => mark(i));
+        hit.addEventListener('pointerleave', () => mark(-1));
+        g.append(hit);
+      });
+      box.replaceChildren(g);
+      const ours = shown.find((p) => p.accent);
+      const fastest = shown[0];
+      const smallest = shown.reduce((a, b) => (b.size < a.size ? b : a));
+      box.setAttribute('aria-label', 'Scatter chart: size against the time to ' + doing + ', one dot per compressor; further left is ' +
+        'faster, lower is smaller.' + (ours ? ' ' + ours.name + ': ' + pct(100 * ours.size / original, 2) + ' in ' + brief(ours[which]) + '.' : '') +
+        ' The fastest: ' + fastest.name + ', ' + brief(fastest[which]) + '. The smallest: ' + smallest.name + ', ' +
+        pct(100 * smallest.size / original, 2) + '. The arrow keys step through the compressors; the same numbers are in the table view.');
+    };
+    box.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { mark(-1); return; }
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      const start = Math.max(0, shown.findIndex((p) => p.accent));
+      mark(at < 0 ? start : Math.max(0, Math.min(shown.length - 1, at + (e.key === 'ArrowRight' ? 1 : -1))));
+    });
+    box.addEventListener('focus', () => { if (box.matches(':focus-visible')) mark(Math.max(0, shown.findIndex((p) => p.accent))); });
+    box.addEventListener('blur', () => mark(-1));
+    box._draw = draw;
+    requestAnimationFrame(draw);
+    return box;
+  }
+
+  /** The numbers of the size-and-speed chart. */
+  function speedTable(rows, original) {
+    const sorted = rows.slice().sort((a, b) => a.size - b.size);
+    return h('table', {},
+      h('thead', {}, h('tr', {}, h('th', { text: 'Compressor' }), h('th', { class: 'num', text: 'Of the original' }),
+        h('th', { class: 'num', text: 'Compressing' }), h('th', { class: 'num', text: 'Speed' }),
+        h('th', { class: 'num', text: 'Unpacking' }), h('th', { class: 'num', text: 'Speed' }))),
+      h('tbody', {}, sorted.map((r) => {
+        const cls = r.accent ? ' ours' : '';
+        const has = typeof r.unpack === 'number';
+        return h('tr', {},
+          h('td', { class: cls.trim() }, r.accent ? h('strong', { text: r.name }) : r.name),
+          h('td', { class: 'num' + cls, text: pct(100 * r.size / original, 2) }),
+          h('td', { class: 'num' + cls, text: brief(r.seconds) }),
+          h('td', { class: 'num' + cls, text: rate(original, r.seconds) }),
+          h('td', { class: 'num' + cls, text: has ? brief(r.unpack) : '–' }),
+          h('td', { class: 'num' + cls, text: has ? rate(original, r.unpack) : '–' }));
       })));
   }
 
@@ -1104,9 +1262,12 @@
   function estimate(size, effort, verify, compare, model) {
     const speed = speedOf(model);
     if (!speed || !size) return 0;
+    const threads = Math.max(1, S.state.threads || 1);
     const blocks = Math.max(1, Math.ceil(size / BLOCK));
-    const parallel = Math.max(1, Math.min(S.state.threads || 1, blocks));
-    const passes = (effort === 2 ? 3 : 1.05) + (verify ? 1 : 0);
+    const parallel = Math.min(threads, blocks);
+    // ("thorough" tries the models on all of each block: side by side, on the threads the blocks leave over)
+    const trials = effort === 2 ? 3 / Math.min(3, Math.max(1, Math.floor(threads / parallel))) : 1.05;
+    const passes = Math.max(1.05, trials) + (verify ? 1 : 0);
     const others = compare ? S.state.tools.reduce((sum, t) => sum + (t.cost || 0.5), 0) : 0;
     return (size / S.state.engine.speed) * others + (size / speed) * (passes / parallel);
   }
@@ -1244,10 +1405,36 @@
     return model ? model.name : String(id || '').replace(/^saved:/, '');
   }
 
+  /** The archive programs that are ticked and installed, in the order of the list. */
+  function chosenArchivers() {
+    return (S.state.archivers || []).filter((a) => a.installed && S.archivers.includes(a.key));
+  }
+
+  function renderArchivers() {
+    const list = S.state.archivers || [];
+    put($('compare-archivers'), [list, S.archivers], () => list.map((a) => h('label', { class: 'check', title: a.about },
+      h('input', {
+        type: 'checkbox', 'data-k': 'archiver:' + a.key, checked: a.installed && S.archivers.includes(a.key), disabled: !a.installed,
+        onchange: (e) => {
+          S.archivers = S.archivers.filter((k) => k !== a.key).concat(e.target.checked ? [a.key] : []);
+          remember();
+          render();
+        },
+      }),
+      h('span', {}, a.label, h('span', { class: 'muted', text: ' · ' + (a.installed ? a.kind : 'not installed') })))));
+    const missing = [...new Set(list.filter((a) => !a.installed).map((a) => a.package))];
+    put($('compare-archivers-hint'), missing, () => (missing.length
+      ? ['To add the ones that are missing, on Pop!_OS, Ubuntu or Debian type ', h('code', { text: 'sudo apt install ' + missing.join(' ') }),
+        ' in a terminal; they appear here half a minute later. If apt cannot find one of them, leave it out' +
+        (missing.includes('7zip') ? ' (older systems call 7zip “p7zip-full”).' : '.')]
+      : 'Each runs at its strongest setting, on a copy of the file; its result is unpacked again and compared with the original.'));
+  }
+
   function renderCompare(force) {
     const files = chosen($('compare-files'), 'compare');
     const job = jobOf('compare');
     modelOptions($('compare-model'), 'auto');
+    renderArchivers();
     const chosenModel = $('compare-model').value || 'auto';
     const model = S.state.models.find((m) => m.id === chosenModel);
     $('compare-model-hint').textContent = model ? model.description : '';
@@ -1256,8 +1443,10 @@
     const busy = active(job) || S.sending.compare.length > 0;
     $('compare-go').disabled = !files.length || busy;
     const effort = Number($('compare-effort').value);
+    const programs = chosenArchivers().reduce((sum, a) => sum + (a.cost || 1), 0);
     const t = busy ? 0 : files.reduce((sum, f) => sum + estimate(f.size, effort, true, true, chosenModel) +
-      (withAuto ? estimate(f.size, effort, true, false, 'auto') : 0), 0);
+      (withAuto ? estimate(f.size, effort, true, false, 'auto') : 0) +
+      (S.state.engine.speed ? programs * f.size / S.state.engine.speed : 0), 0);
     $('compare-estimate').textContent = t >= 4 ? 'This will take about ' + about(t) + ' on this computer.' : '';
     const res = job && job.result;
     progress($('compare-progress'), job, 'Stop', res && res.rows && res.rows.length
@@ -1265,48 +1454,58 @@
     const el = $('compare-result');
     if (!res || !res.rows || !res.rows.length) { put(el, null, () => null); return; }
     if (force) el._key = null;
-    put(el, [job.id, job.state, res, S.table.compare], () => {
+    put(el, [job.id, job.state, res, S.table.compare, S.table['compare-speed']], () => {
       const tools = res.tools;
       const auto = !!res.also_auto;                    // a model of one's own, with Automatic beside it
       const ourName = res.model && res.model !== 'auto' ? 'PuffinZip with “' + modelName(res.model) + '”' : 'PuffinZip';
-      const versus = (ours, row) => {
-        const best = Math.min(...tools.map((t) => row[t.key].size));
+      const ok = (c) => !!c && typeof c.size === 'number';     // (an archive program that failed has no size)
+      const sizesOf = (others) => tools.map((t) => others[t.key]).filter(ok).map((c) => c.size);
+      const versus = (ours, others) => {
+        const sizes = sizesOf(others);
+        const best = sizes.length ? Math.min(...sizes) : 0;
         if (!best) return '–';
         const diff = 100 * (ours / best - 1);
         if (diff === 0) return 'equal';
         return (diff > 0 ? '+' : '−') + Math.abs(diff).toFixed(Math.abs(diff) < 0.095 ? 2 : 1) + ' %';
       };
+      const cell = (c, least) => (ok(c)
+        ? h('td', { class: 'num' + (c.size === least ? ' best' : ''), text: num(c.size) })
+        : h('td', { class: 'num failed', title: (c && c.error) || '', text: 'failed' }));
       const line = (name, size, ours, others, cls, autoSize) => {
-        const least = Math.min(ours, ...(auto ? [autoSize] : []), ...tools.map((t) => others[t.key].size));
+        const least = Math.min(ours, ...(auto ? [autoSize] : []), ...sizesOf(others));
         return h('tr', { class: cls || '' },
           h('td', { class: 'name', title: name, text: name }),
           h('td', { class: 'num', text: num(size) }),
           h('td', { class: 'num ours' + (ours === least ? ' best' : ''), text: num(ours) }),
           h('td', { class: 'num ours', text: versus(ours, others) }),
           auto && h('td', { class: 'num' + (autoSize === least ? ' best' : ''), text: num(autoSize) }),
-          tools.map((t) => h('td', { class: 'num' + (others[t.key].size === least ? ' best' : ''), text: num(others[t.key].size) })));
+          tools.map((t) => cell(others[t.key], least)));
       };
       const table = h('div', { class: 'table-wrap' }, h('table', { class: 'marks' },
         h('thead', {}, h('tr', {}, h('th', { text: 'File' }), h('th', { class: 'num', text: 'Original' }),
           h('th', { class: 'num ours', text: ourName }),
           h('th', { class: 'num ours', title: 'PuffinZip against the best of the other compressors for this file', text: 'vs. best other' }),
           auto && h('th', { class: 'num', text: 'PuffinZip Automatic' }),
-          tools.map((t) => h('th', { class: 'num', text: t.label })))),
+          tools.map((t) => h('th', { class: 'num', title: t.program ? 'an archive program' : null, text: t.label })))),
         h('tbody', {},
           res.rows.map((r) => line(r.name, r.size, r.puffinzip.size, r.baselines, '', r.auto && r.auto.size)),
           res.totals && res.rows.length > 1
             ? line('Total', res.totals.size, res.totals.puffinzip, res.totals.baselines, 'total', res.totals.auto && res.totals.auto.size) : null)));
+      const failed = tools.map((t) => ({ t, bad: res.rows.filter((r) => !ok(r.baselines[t.key])) })).filter((x) => x.bad.length);
       const parts = [h('div', { class: 'result-head' },
         h('h2', { text: active(job) ? 'Results so far (' + res.rows.length + ' of ' + res.files + ' files)'
           : job.state === 'cancelled' ? 'Results (stopped after ' + res.rows.length + ' of ' + res.files + ' files)' : 'Results' })),
       table,
-      h('p', { class: 'muted', text: 'Sizes in bytes; the smallest in each row is marked ◀. A minus under “vs. best other” means PuffinZip’s file is that much smaller than with the best of the other compressors.' })];
+      h('p', { class: 'muted', text: 'Sizes in bytes; the smallest in each row is marked ◀. A minus under “vs. best other” means PuffinZip’s file is that much smaller than with the best of the other compressors.' }),
+      failed.map((x) => statusLine('warn', x.t.label + ' failed on ' + (x.bad.length === 1 ? x.bad[0].name : x.bad.length + ' files') +
+        ' and is left out of the totals. It said: ' + x.bad[0].baselines[x.t.key].error))];
       if (res.totals) {
         const tot = res.totals;
-        const rows = [{ name: ourName, size: tot.puffinzip, seconds: tot.seconds, accent: true }]
-          .concat(auto && tot.auto ? [{ name: 'PuffinZip Automatic', size: tot.auto.size, seconds: tot.auto.seconds }] : [])
-          .concat(tools.map((t) => ({ name: t.label, size: tot.baselines[t.key].size, seconds: tot.baselines[t.key].seconds })));
         const n = res.rows.length;
+        const rows = [{ name: ourName, size: tot.puffinzip, seconds: tot.seconds, unpack: tot.unpack_seconds, accent: true }]
+          .concat(auto && tot.auto ? [{ name: 'PuffinZip Automatic', size: tot.auto.size, seconds: tot.auto.seconds, unpack: tot.auto.unpack_seconds }] : [])
+          .concat(tools.filter((t) => ok(tot.baselines[t.key])).map((t) => ({ name: t.label, size: tot.baselines[t.key].size,
+            seconds: tot.baselines[t.key].seconds, unpack: tot.baselines[t.key].unpack_seconds })));
         let mine = '';
         if (auto && tot.auto) {
           const diff = 100 * (1 - tot.puffinzip / tot.auto.size);
@@ -1314,11 +1513,27 @@
             (diff > 0 ? pct(diff, 2) + ' smaller than' : diff < 0 ? pct(-diff, 2) + ' larger than' : 'exactly as large as') +
             ' with Automatic' + (n > 1 ? '; ' + tot.auto.wins + ' of the ' + n + ' files came out smaller, ' + tot.auto.losses + ' larger' : '') + '. ';
         }
+        const checked = rows.every((r) => typeof r.unpack === 'number') ? 'every result' : 'every result with a time for unpacking';
         const caption = mine + verdict(rows[0], rows.slice(auto && tot.auto ? 2 : 1), n > 1 ? 'files are together' : 'file is') + ' ' +
           (n > 1 ? 'PuffinZip made the smallest file for ' + tot.wins_all + ' of the ' + n + ' files. ' : '') +
-          'PuffinZip took ' + secs(tot.seconds) + ' in total; every one of its results was unpacked again and compared with the original.';
+          'PuffinZip took ' + secs(tot.seconds) + ' to compress' + (typeof tot.unpack_seconds === 'number' ? ' and ' + secs(tot.unpack_seconds) + ' to unpack' : '') +
+          '; ' + checked + ' was unpacked again and compared with the original.';
         parts.push(figure('compare', n > 1 ? 'All ' + n + ' files together' : 'Size after compression', 'in bytes – shorter bars are better',
           () => sizeBars(rows, tot.size), () => sizeTable(rows, tot.size), caption));
+        const threads = res.threads || S.state.threads || 1;
+        const programs = tools.some((t) => t.program);
+        parts.push(figure('compare-speed', 'Size and speed', 'further left is faster, lower is smaller' + (n > 1 ? ' – all ' + n + ' files together' : ''),
+          () => h('div', { class: 'pair' },
+            h('div', { class: 'legend' },
+              h('span', { class: 'legend-item' }, h('span', { class: 'key dot' }), 'PuffinZip'),
+              h('span', { class: 'legend-item' }, h('span', { class: 'key dot quiet' }), 'the other compressors')),
+            h('div', { class: 'pair-head', text: 'Compressing' }), speedPlot(rows, tot.size, 'seconds'),
+            h('div', { class: 'pair-head', text: 'Unpacking' }), speedPlot(rows, tot.size, 'unpack')),
+          () => speedTable(rows, tot.size),
+          'Times on this computer. PuffinZip' + (programs ? ' and the archive programs' : '') + ' could use ' + threads +
+          (threads === 1 ? ' thread' : ' threads') + '; gzip, bzip2, xz, zstd and brotli use one. PuffinZip unpacks at about the speed it ' +
+          'compresses - it has to repeat every prediction - while the dictionary methods (gzip, xz, zstd, brotli, 7-Zip LZMA2) unpack ' +
+          'many times faster than they compress.'));
       }
       return h('div', { class: 'card' }, parts);
     });
@@ -1978,6 +2193,7 @@
     const model = $('compare-model').value || 'auto';
     startJob('compare', {
       files: S.sel.compare, model, effort: Number($('compare-effort').value), also_auto: model !== 'auto' && $('compare-auto').checked,
+      archivers: chosenArchivers().map((a) => a.key),
     });
   });
 

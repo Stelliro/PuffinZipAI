@@ -12,7 +12,9 @@ Format version: **0**. All multi-byte numbers are little-endian.
 A stream is one or more **frames**, one after another, with nothing before,
 between or after them. Each frame holds one block of the input (64 MiB by
 default, at most 1 GiB) and can be decoded on its own, which is what allows
-several frames to be processed in parallel.
+several frames to be processed in parallel. The block size is the encoder's
+choice and is not written anywhere: every frame states its own number of
+bytes (`n`, below).
 
 A frame either stores the length of its payload or it does not. A frame that
 does not store it extends to the end of the stream, so it must be the last

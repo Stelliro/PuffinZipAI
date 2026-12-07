@@ -126,8 +126,9 @@
 <section id="panel-compare" role="tabpanel" aria-labelledby="tab-compare" hidden>
   <h1>Compare with other compressors</h1>
   <p class="lead">An honest test on your own files: each file is compressed by PuffinZip and by the standard
-    tools at their strongest settings. Sizes are those of the complete output files, and every PuffinZip
-    result is unpacked again and compared with the original before it counts.</p>
+    tools at their strongest settings - and, if you like, by the strongest archive programs. Sizes are those
+    of the complete output files, and every result is unpacked again and compared with the original before
+    it counts.</p>
 
   <div class="card">
     <h2><span class="step">1</span> Choose files</h2>
@@ -152,6 +153,13 @@
       <span>Also compress every file with <em>Automatic</em>, to see whether this model does better
         <span class="muted">(takes about twice as long)</span></span>
     </label>
+    <fieldset class="programs">
+      <legend class="label">Also compare with the strongest archive programs</legend>
+      <p class="hint">gzip, bzip2, xz, zstd and brotli are always compared. These programs compress harder,
+        and some take as long as PuffinZip.</p>
+      <div id="compare-archivers" class="checks"></div>
+      <p class="hint" id="compare-archivers-hint"></p>
+    </fieldset>
     <details class="options">
       <summary>Options <span class="muted">(the defaults are fine)</span></summary>
       <div class="fields">
@@ -304,8 +312,9 @@
       makes files clearly smaller than gzip, bzip2 and xz.</p>
     <h2>What does it cost?</h2>
     <p>Time. PuffinZip handles roughly half a megabyte per second on one processor core<span id="help-speed"></span>,
-      and unpacking takes as long as compressing. Files larger than 64 MB are split into blocks that are
-      worked on in parallel. Use it where size matters more than speed.</p>
+      and unpacking takes as long as compressing. Several cores help: the models that Automatic tries run side by
+      side, and files larger than 64 MiB are split into blocks that are worked on side by side. The result is the
+      same whatever the number of cores. Use it where size matters more than speed.</p>
     <h2>Is my data safe?</h2>
     <p>Nothing leaves this computer. The page talks only to the PuffinZip program you started, which listens
       on this computer alone and answers only to the link it printed. Every compressed file carries a check
@@ -315,8 +324,9 @@
     <dl>
       <dt>Compress</dt><dd>One file in, one <code>.pz</code> file out, with a comparison against the standard tools.</dd>
       <dt>Unpack</dt><dd>A <code>.pz</code> file in, the original out.</dd>
-      <dt>Compare</dt><dd>Several files, every compressor, a table and a chart of the result – also for a model of
-        your own, with Automatic beside it.</dd>
+      <dt>Compare</dt><dd>Several files, every compressor, a table and charts of size and speed – also for a model
+        of your own, with Automatic beside it, and with the strongest archive programs (7-Zip, zpaq, lrzip, bzip3,
+        zstd) if they are installed.</dd>
       <dt>Evolve</dt><dd>Search for a model that fits your own kind of files; it is kept only if it really
         makes them smaller. A search can be continued later, and a model of your own can be trained further.</dd>
       <dt>Models</dt><dd>The built-in models and your own, with what is inside them; train a model of your own
